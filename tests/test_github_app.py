@@ -363,9 +363,10 @@ def test_push_env_removes_every_inherited_git_trace_variable():
     or a configured trace file — removing it is the mechanism, not a style
     choice (see the module's own `push_env` docstring)."""
     base = {"GIT_TRACE": "1", "GIT_TRACE_PACKET": "2", "GIT_TRACE_CURL": "3",
-           "PATH": "/usr/bin"}
+           "GIT_CURL_VERBOSE": "1", "PATH": "/usr/bin"}
     env = GA.push_env("ghs_tok", "https://github.com/x/y.git", base=base)
     assert not any(k.startswith("GIT_TRACE") for k in env)
+    assert "GIT_CURL_VERBOSE" not in env
     assert env["PATH"] == "/usr/bin"
 
 
@@ -395,6 +396,60 @@ def test_push_env_does_not_mutate_the_base_dict_or_os_environ(monkeypatch):
     os_before = dict(os.environ)
     GA.push_env("ghs_tok", "https://github.com/x/y.git")
     assert dict(os.environ) == os_before
+
+
+# --- run_git_config_pairs (CQ·506 slice S8, platform/specs/github-credential-seam) --
+
+
+def test_run_git_config_pairs_scopes_the_header_to_exactly_the_repo_url():
+    pairs = GA.run_git_config_pairs("ghs_tok", "example-org/example-repo")
+    by_key = dict(pairs)
+    basic = base64.b64encode(b"x-access-token:ghs_tok").decode()
+    assert by_key["http.https://github.com/example-org/example-repo.git.extraHeader"] \
+        == f"Authorization: Basic {basic}"
+    # No other github.com URL carries a header — only the one key above does.
+    header_keys = [k for k in by_key if k.startswith("http.") and k.endswith(".extraHeader")]
+    assert header_keys == ["http.https://github.com/example-org/example-repo.git.extraHeader"]
+
+
+def test_run_git_config_pairs_sets_credential_helper_empty():
+    pairs = GA.run_git_config_pairs("ghs_tok", "example-org/example-repo")
+    assert dict(pairs)["credential.helper"] == ""
+
+
+def test_run_git_config_pairs_includes_the_instead_of_rewrite():
+    pairs = GA.run_git_config_pairs("ghs_tok", "example-org/example-repo")
+    assert dict(pairs)["url.https://github.com/.insteadOf"] == "git@github.com:"
+
+
+def test_run_git_config_pairs_omits_the_header_when_no_token():
+    pairs = GA.run_git_config_pairs(None, "example-org/example-repo")
+    by_key = dict(pairs)
+    assert not any(k.startswith("http.") and k.endswith(".extraHeader") for k in by_key)
+    # The rewrite and the closed credential helper still apply with no token.
+    assert by_key["url.https://github.com/.insteadOf"] == "git@github.com:"
+    assert by_key["credential.helper"] == ""
+
+
+def test_run_git_config_pairs_token_appears_in_no_key_only_the_header_value():
+    pairs = GA.run_git_config_pairs("ghs_super_secret_tok", "example-org/example-repo")
+    assert all("ghs_super_secret_tok" not in key for key, _ in pairs)
+    basic = base64.b64encode(b"x-access-token:ghs_super_secret_tok").decode()
+    values_with_token = [v for _, v in pairs if basic in v]
+    assert len(values_with_token) == 1  # only the Authorization header carries it
+
+
+def test_push_env_header_pair_matches_run_git_config_pairs_header_format():
+    """`push_env` and `run_git_config_pairs` must build the identical header
+    pair for the same (token, url) — the one format `_authorization_header_pair`
+    is factored out to guarantee, so the two call sites can never drift onto two
+    shapes of the same header."""
+    url = "https://github.com/example-org/example-repo.git"
+    push_pairs = {k: v for k, v in
+                 [("credential.helper", ""), GA._authorization_header_pair("ghs_tok", url)]}
+    run_pairs = dict(GA.run_git_config_pairs("ghs_tok", "example-org/example-repo"))
+    header_key = "http.https://github.com/example-org/example-repo.git.extraHeader"
+    assert push_pairs[header_key] == run_pairs[header_key]
 
 
 # --- installed_app(): the install's own GitHub App, never a literal ---------

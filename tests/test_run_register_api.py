@@ -2217,8 +2217,17 @@ def test_a_session_row_built_through_the_real_session_state_leaks_neither_agent_
     log = transcript_dir / "hooks.jsonl"
     log.write_text('{"event": "UserPromptSubmit"}\n', encoding="utf-8")
 
-    monkeypatch.setattr(session_state.TT, "claude_pane", lambda n: ("%1", 4242))
-    monkeypatch.setattr(session_state.TT, "meta_for_pid", lambda pid, days=3: {
+    # Accepts (and ignores) `table`/`panes_table`/`process_table` too: this
+    # test drives both the direct, single-session call below (table/panes_
+    # table/process_table all unset) and `_sessions_payload`'s own batched
+    # call (all three resolved), and the stub must answer the same way for
+    # either call shape.
+    monkeypatch.setattr(session_state.TT, "claude_pane",
+                        lambda n, table=None, panes_table=None, process_table=None: ("%1", 4242))
+    # Same for `meta_for_pid`'s own `process_table` (CQ·699 round 2): the
+    # batched call now passes it alongside `index`.
+    monkeypatch.setattr(session_state.TT, "meta_for_pid",
+                        lambda pid, days=3, index=None, process_table=None: {
         "session_id": session_id, "cwd": str(project_home), "transcript_path": str(transcript)})
     monkeypatch.setattr(session_state, "_pid_alive", lambda pid: True)
     monkeypatch.setattr(session_state, "_hook_logs", lambda sid, cwd=None, days=3: [log])
@@ -2250,6 +2259,312 @@ def test_a_session_row_built_through_the_real_session_state_leaks_neither_agent_
     raw = json.dumps(payload)
     assert agent_runs_task not in raw
     assert dispatch_task not in raw
+
+
+def test_sessions_payload_reads_each_run_record_once_per_request(
+        run_register_api, fake_home, tmp_path, projects_registry, monkeypatch):
+    """issue_01M7GGWPY0469DPG7W25FM215T: each row's `session_state()` ->
+    `TT.meta_for_pid` used to re-glob and re-parse every `co-*/meta.json` in
+    its own search window, so an N-row response rescanned the same shared
+    day bucket N times. This drives the REAL `session_state()`/`meta_for_pid`
+    (only the tmux pane resolution and the hook log are stubbed, the same
+    seams `test_a_session_row_built_through_the_real_session_state_leaks_
+    neither_agent_runs_nor_derived_text` above stubs) over three sessions
+    sharing one day bucket with two unrelated run dirs standing in for the
+    ~5,750 the occurrence measured, and counts actual `meta.json` reads.
+
+    AT MAIN (BEFORE THIS FIX) THIS TEST FAILS: each of the three rows
+    rescans all five files in the shared bucket, 15 reads instead of 5 —
+    verified by reverting lib/agent-platform/tmux_transcript.py and
+    session_state.py to their pre-change contents and running this test
+    alone, which then fails on the `len(reads) == 5` assertion with
+    `len(reads) == 15`.
+    """
+    private_registry = tmp_path / "private-crew-registry.json"
+    private_registry.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(private_crew, "_REGISTRY", str(private_registry))
+
+    runs_root = fake_home / "Convivy" / "agent-runs"
+    monkeypatch.setattr(session_state.TT, "RUNS_ROOT", runs_root)
+    monkeypatch.setattr(session_state.TT.PC, "private_homes", lambda: [])
+    monkeypatch.setattr(session_state.TT, "_run", lambda argv, stdin=None: None)
+    monkeypatch.setattr(session_state, "_hook_log_root",
+                        lambda cwd: (None, "no hook log in this fixture"))
+    monkeypatch.setattr(session_state, "ACTIVE_JSON", tmp_path / "does-not-exist-active.json")
+
+    today = datetime.date.today().isoformat()
+    day_dir = runs_root / today
+    day_dir.mkdir(parents=True)
+
+    names = ["test-crew-echo", "test-crew-foxtrot", "test-crew-golf"]
+    registry_entries = {}
+    homes = {}
+    pids = {}
+    for i, name in enumerate(names):
+        pid = 9101 + i
+        session_id = f"synthetic-session-{i}"
+        home = fake_home / "Convivy" / name
+        home.mkdir(parents=True)
+        d = day_dir / f"co-{session_id}"
+        d.mkdir()
+        (d / "meta.json").write_text(json.dumps(
+            {"kind": "co-session", "session_id": session_id, "ppid": pid, "cwd": str(home)}))
+        registry_entries[name] = {"home_dir": f"~/Convivy/{name}"}
+        homes[name] = home
+        pids[name] = pid
+    # Unrelated neighbours in the SAME shared day bucket, standing in for the
+    # ~5,750 the occurrence measured: every row's search scans past these
+    # regardless, which is exactly the repeated cost the index removes.
+    for j in range(2):
+        d = day_dir / f"co-decoy-{j}"
+        d.mkdir()
+        (d / "meta.json").write_text(json.dumps(
+            {"kind": "co-session", "session_id": f"decoy-{j}", "ppid": 7700 + j}))
+
+    projects_registry(registry_entries)
+    monkeypatch.setattr(session_lifecycle, "sessions", lambda: {"sessions": [
+        {"name": n, "path": str(homes[n]), "windows": 1, "attached": True} for n in names
+    ]})
+    monkeypatch.setattr(session_state.TT, "claude_pane",
+                        lambda n, table=None, panes_table=None, process_table=None: ("%1", pids[n]))
+    monkeypatch.setattr(session_state, "_pid_alive", lambda pid: True)
+
+    reads = []
+    real_read_text = Path.read_text
+
+    def _counting_read_text(self, *a, **kw):
+        if self.name == "meta.json" and str(self).startswith(str(runs_root)):
+            reads.append(str(self))
+        return real_read_text(self, *a, **kw)
+    monkeypatch.setattr(Path, "read_text", _counting_read_text)
+
+    payload = run_register_api._sessions_payload(_snapshot(run_register_api))
+
+    assert {row["session"] for row in payload["sessions"]} == set(names)
+    assert len(reads) == len(set(reads)), \
+        "each co-*/meta.json must be read at most once per /sessions request"
+    assert len(reads) == 5
+
+
+def _register_synthetic_sessions(fake_home, day_dir, projects_registry, monkeypatch, names):
+    """Registers one tmux session + registered project + `co-*/meta.json`
+    record per name in `names`, all sharing `day_dir`. Returns `{name: pid}`.
+    Shared by the two subprocess-batching tests below, which each call this
+    twice (once for one row, once for several) and need the same shape both
+    times."""
+    registry_entries = {}
+    homes = {}
+    pids = {}
+    for i, name in enumerate(names):
+        pid = 9301 + i
+        session_id = f"synthetic-cq699-{name}"
+        home = fake_home / "Convivy" / name
+        home.mkdir(parents=True, exist_ok=True)
+        d = day_dir / f"co-{session_id}"
+        d.mkdir(exist_ok=True)
+        (d / "meta.json").write_text(json.dumps(
+            {"kind": "co-session", "session_id": session_id, "ppid": pid, "cwd": str(home)}))
+        registry_entries[name] = {"home_dir": f"~/Convivy/{name}"}
+        homes[name] = home
+        pids[name] = pid
+    projects_registry(registry_entries)
+    monkeypatch.setattr(session_lifecycle, "sessions", lambda: {"sessions": [
+        {"name": n, "path": str(homes[n]), "windows": 1, "attached": True} for n in names
+    ]})
+    return pids
+
+
+def _batched_tmux_world(names, pids, calls=None):
+    """A fake `TT._run` answering exactly the five one-per-request calls
+    `_sessions_payload` now makes (`list-sessions`, `list-clients`,
+    `list-panes -a`, and the two whole-machine `ps` calls `process_table()`
+    makes — pid/ppid/command, then pid/lstart) for every name in `names` at
+    once. Each synthetic session's single pane IS its own claude process
+    (`claude_pids_for_pane` matches on the pane pid directly, the `exec
+    claude` shape — see `tmux_transcript.claude_pids_for_pane`'s docstring),
+    so no per-node `ps` call is ever needed to find it, and every row's own
+    `meta_for_pid` reads its start time from the same `pid=,lstart=` table
+    rather than shelling out again. `calls`, when given, records every argv
+    this answers, for counting. Any call this does not recognise returns
+    `None` rather than silently matching something — a stray per-row call
+    this fixture was never written to answer must read as "no answer",
+    not as an accidental match."""
+    def fake_run(argv, stdin=None):
+        if calls is not None:
+            calls.append(argv)
+        if argv[:2] == ["tmux", "list-sessions"]:
+            return "\n".join(f"${i + 1} {n}" for i, n in enumerate(names))
+        if argv[:2] == ["tmux", "list-clients"]:
+            return ""
+        if argv[:3] == ["tmux", "list-panes", "-a"]:
+            return "\n".join(f"{n}|%1|{pids[n]}" for n in names)
+        if argv == ["ps", "-axo", "pid=,ppid=,command="]:
+            return "\n".join(f"{pids[n]} 1 claude" for n in names)
+        if argv == ["ps", "-axo", "pid=,lstart="]:
+            return "\n".join(f"{pids[n]} Mon Jul 20 22:30:05 2026" for n in names)
+        return None
+    return fake_run
+
+
+# The exact five calls `_sessions_payload` now makes once per request,
+# regardless of row count: one `tmux list-sessions` (`table`), one `tmux
+# list-clients` (`client_table`), one `tmux list-panes -a` (`panes_table`),
+# and the two whole-machine `ps` calls `process_table()` makes — one for
+# pid/ppid/command, one for pid/lstart (CQ·699 round 2,
+# issue_01M7GGWPY0469DPG7W25FM215T's meta.json half: `meta_for_pid`'s own
+# per-pid `ps -o lstart=` call, round 1 left this list at four and excluded
+# that call as "already addressed" by the merged `MetaIndex` fix — it was
+# not; `MetaIndex` batches the file reads, not this `ps` call, which kept
+# running once per row until this round).
+_BATCHED_SNAPSHOT_CALLS = [
+    ["tmux", "list-sessions", "-F", "#{session_id} #{session_name}"],
+    ["tmux", "list-clients", "-F", "#{client_session}|#{client_pid}"],
+    ["tmux", "list-panes", "-a", "-F", "#{session_name}|#{pane_id}|#{pane_pid}"],
+    ["ps", "-axo", "pid=,ppid=,command="],
+    ["ps", "-axo", "pid=,lstart="],
+]
+
+
+def test_sessions_payload_issues_a_constant_number_of_subprocesses_per_request(
+        run_register_api, fake_home, tmp_path, projects_registry, monkeypatch):
+    """issue_01M7GGWPY0469DPG7W25FM215T, both halves of the tmux/process fix
+    (the meta.json-read-count half is pinned by the test above).
+
+    COUNTS EVERY SUBPROCESS CALL, UNFILTERED — round 1's version of this
+    test filtered the recorded calls down to the five it expected before
+    comparing (`[c for c in calls if c in _BATCHED_SNAPSHOT_CALLS]`), which
+    would still have passed with a stray per-row call left in `calls`
+    alongside the expected ones (round 1 reviewer finding). This version
+    takes the RAW list `TT._run` was actually called with, for a one-row
+    and a five-row request, and asserts the two have the same length and
+    both equal `_BATCHED_SNAPSHOT_CALLS` outright — which only holds when
+    NOTHING about the request's subprocess cost scales with row count.
+
+    AT THIS PR'S HEAD (BEFORE THIS COMMIT) THIS TEST FAILS: `meta_for_pid`
+    still calls `ps -o lstart= -p <pid>` once per row to find each
+    session's claude process's start time, so `calls_one` carries one such
+    call and `calls_many` carries five — `len(calls_one) == len(calls_many)`
+    fails (6 vs. 10), and neither raw list equals `_BATCHED_SNAPSHOT_CALLS`
+    either, since each also carries the extra per-pid call(s) interleaved
+    with the five batched ones. Verified by running this test alone against
+    this commit's parent (`git show HEAD^:lib/agent-platform/tmux_transcript.py`
+    and `:lib/agent-platform/session_state.py`, copied over the working
+    tree and restored after).
+
+    Drives the REAL `session_state()` -> `TT.claude_pane`/`TT.meta_for_pid`
+    path (only `TT._run` itself is stubbed), through the module's own run
+    seam every `tmux`/`ps` call in this request passes through.
+    """
+    private_registry = tmp_path / "private-crew-registry.json"
+    private_registry.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(private_crew, "_REGISTRY", str(private_registry))
+
+    runs_root = fake_home / "Convivy" / "agent-runs"
+    monkeypatch.setattr(session_state.TT, "RUNS_ROOT", runs_root)
+    monkeypatch.setattr(session_state.TT.PC, "private_homes", lambda: [])
+    monkeypatch.setattr(session_state, "_hook_log_root",
+                        lambda cwd: (None, "no hook log in this fixture"))
+    monkeypatch.setattr(session_state, "ACTIVE_JSON", tmp_path / "does-not-exist-active.json")
+    monkeypatch.setattr(session_state, "_pid_alive", lambda pid: True)
+
+    today = datetime.date.today().isoformat()
+    day_dir = runs_root / today
+    day_dir.mkdir(parents=True)
+
+    one_name = ["test-crew-cq699-solo"]
+    pids = _register_synthetic_sessions(fake_home, day_dir, projects_registry, monkeypatch, one_name)
+    calls_one: list = []
+    monkeypatch.setattr(session_state.TT, "_run", _batched_tmux_world(one_name, pids, calls_one))
+    one_payload = run_register_api._sessions_payload(_snapshot(run_register_api))
+    assert {row["session"] for row in one_payload["sessions"]} == set(one_name)
+
+    many_names = [f"test-crew-cq699-many-{i}" for i in range(5)]
+    pids = _register_synthetic_sessions(fake_home, day_dir, projects_registry, monkeypatch, many_names)
+    calls_many: list = []
+    monkeypatch.setattr(session_state.TT, "_run", _batched_tmux_world(many_names, pids, calls_many))
+    many_payload = run_register_api._sessions_payload(_snapshot(run_register_api))
+    assert {row["session"] for row in many_payload["sessions"]} == set(many_names)
+
+    assert len(calls_one) == len(calls_many), (
+        f"a five-row request must cost the SAME number of subprocess calls "
+        f"as a one-row request, not scale with row count: "
+        f"{len(calls_one)} vs {len(calls_many)}\none: {calls_one!r}\nmany: {calls_many!r}")
+    assert calls_one == _BATCHED_SNAPSHOT_CALLS, \
+        f"the one-row request must make exactly these five calls, nothing else: {calls_one!r}"
+    assert calls_many == _BATCHED_SNAPSHOT_CALLS, \
+        f"the five-row request must make the SAME five calls, not five of any of them: {calls_many!r}"
+
+
+def test_sessions_payload_batched_rows_match_the_unbatched_reading(
+        run_register_api, fake_home, tmp_path, projects_registry, monkeypatch):
+    """The batching above is an internal cost fix, never a behaviour change:
+    the row `_sessions_payload` serves through the new `table`/`client_table`/
+    `panes_table`/`process_table` snapshot must be identical, field for
+    field, to what `_session_row` serves calling `SS.session_state` the old,
+    unbatched way (every one of those four left unset) against the exact
+    same fixture.
+
+    Both paths' start-time reads answer the SAME `lstart`, dated today so
+    `meta_for_pid`'s own search window lands on the day bucket this test
+    writes the record into either way: the batched path reads it from
+    `process_table`'s own `ps -axo pid=,lstart=` call, the unbatched path
+    from `meta_for_pid`'s per-pid `ps -o lstart= -p <pid>` fallback — CQ·699
+    round 2, so this test exercises the table-fed path rather than both
+    sides merely agreeing on an unreadable one.
+    """
+    private_registry = tmp_path / "private-crew-registry.json"
+    private_registry.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(private_crew, "_REGISTRY", str(private_registry))
+
+    runs_root = fake_home / "Convivy" / "agent-runs"
+    monkeypatch.setattr(session_state.TT, "RUNS_ROOT", runs_root)
+    monkeypatch.setattr(session_state.TT.PC, "private_homes", lambda: [])
+    monkeypatch.setattr(session_state, "_hook_log_root",
+                        lambda cwd: (None, "no hook log in this fixture"))
+    monkeypatch.setattr(session_state, "ACTIVE_JSON", tmp_path / "does-not-exist-active.json")
+    monkeypatch.setattr(session_state, "_pid_alive", lambda pid: True)
+
+    today = datetime.date.today().isoformat()
+    day_dir = runs_root / today
+    day_dir.mkdir(parents=True)
+    lstart = datetime.date.today().strftime("%a %b %d 09:00:00 %Y")
+
+    name = "test-crew-cq699-compare"
+    pids = _register_synthetic_sessions(fake_home, day_dir, projects_registry, monkeypatch, [name])
+    pid = pids[name]
+
+    def fake_run(argv, stdin=None):
+        if argv[:2] == ["tmux", "list-sessions"]:
+            return f"$1 {name}"
+        if argv[:2] == ["tmux", "list-clients"]:
+            return ""
+        if argv[:3] == ["tmux", "list-panes", "-a"]:
+            return f"{name}|%1|{pid}"
+        # The unbatched path's own per-session/per-node calls, answered the
+        # same way so the two readings have no reason to differ.
+        if argv[:2] == ["tmux", "list-panes"] and "-t" in argv and argv[-1] == "#{pane_id} #{pane_pid}":
+            return f"%1 {pid}"
+        if argv == ["ps", "-axo", "pid=,ppid=,command="]:
+            return f"{pid} 1 claude"
+        if argv == ["ps", "-axo", "pid=,ppid="]:
+            return f"{pid} 1"
+        if argv[:2] == ["ps", "-o"] and "command=" in argv:
+            return "claude"
+        # The batched path's own whole-machine start-time read.
+        if argv == ["ps", "-axo", "pid=,lstart="]:
+            return f"{pid} {lstart}"
+        # The unbatched path's per-pid start-time fallback, same clock.
+        if argv == ["ps", "-o", "lstart=", "-p", str(pid)]:
+            return lstart
+        return None
+    monkeypatch.setattr(session_state.TT, "_run", fake_run)
+
+    batched_payload = run_register_api._sessions_payload(_snapshot(run_register_api))
+    [batched_row] = batched_payload["sessions"]
+
+    unbatched_row = run_register_api._session_row(name, batched_row["crew"])
+
+    assert batched_row == unbatched_row
 
 
 def _do_get(run_register_api, path: str) -> dict:

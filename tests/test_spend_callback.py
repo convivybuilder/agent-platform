@@ -13,6 +13,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -40,7 +41,12 @@ def test_the_pinned_gateway_copy_imports_its_resolver(tmp_path):
     a repo-relative import named nothing in the pinned copy)."""
     text = (REPO / "install.sh").read_text()
     start = text.index('for src in "$REPO"/gateway/*.py')
-    loop = text[start:text.index("\ndone", start) + len("\ndone")]
+    # The loop's own closing "done" may be indented any amount (it sits inside
+    # install.sh's sessions-only `if`, E12·2 S6) — anchor on the line being
+    # "done" alone, not on a fixed column, so a reindent can't walk the cut
+    # past this loop into whatever unrelated "done" comes next.
+    end_match = re.search(r"\n[ \t]*done\b", text[start:])
+    loop = text[start:start + end_match.end()]
     pinned = tmp_path / "llm-gateway"
     pinned.mkdir()
     subprocess.run(["bash", "-c", f'REPO="{REPO}"; GATEWAY_LIB="{pinned}"\n{loop}'],
@@ -88,7 +94,7 @@ class _MockResponse:
         self.usage = usage or _MockUsage()
 
 
-def _make_kwargs(*, run_dir="", run_id="", agent="", task="", cost=0.001):
+def _make_kwargs(*, run_dir="", run_id="", agent="", task="", cost=0.001, consumer=None):
     headers = {}
     if run_dir:
         headers["x-agentctl-run-dir"] = run_dir
@@ -98,10 +104,13 @@ def _make_kwargs(*, run_dir="", run_id="", agent="", task="", cost=0.001):
         headers["x-agentctl-agent"] = agent
     if task:
         headers["x-agentctl-task"] = task
+    metadata = {"headers": headers}
+    if consumer is not None:
+        metadata["user_api_key_metadata"] = {"consumer": consumer}
     return {
         "response_cost": cost,
         "model": "deepseek/deepseek-v4-flash",
-        "litellm_params": {"metadata": {"headers": headers}},
+        "litellm_params": {"metadata": metadata},
     }
 
 
@@ -241,6 +250,57 @@ def test_record_never_raises(spend_callback_mod, tmp_path):
     cb = spend_callback_mod.SpendCallback()
     cb._record({}, None)
     cb._record(None, None)
+
+
+# --- Consumer attribution (E17·3: which consumer's key made the request) ---
+
+def test_consumer_from_kwargs_metadata_container(spend_callback_mod):
+    kwargs = {
+        "litellm_params": {"metadata": {"user_api_key_metadata": {"consumer": "consumer-a"}}},
+    }
+    assert spend_callback_mod._consumer_from_kwargs(kwargs) == "consumer-a"
+
+
+def test_consumer_from_kwargs_litellm_metadata_container(spend_callback_mod):
+    """The /v1/messages path carries key metadata in litellm_metadata rather
+    than metadata — the same container split _correlation_from_kwargs handles
+    for headers."""
+    kwargs = {
+        "litellm_params": {
+            "metadata": {"headers": {}},
+            "litellm_metadata": {"user_api_key_metadata": {"consumer": "consumer-msg"}},
+        }
+    }
+    assert spend_callback_mod._consumer_from_kwargs(kwargs) == "consumer-msg"
+
+
+def test_consumer_from_kwargs_missing_litellm_params(spend_callback_mod):
+    assert spend_callback_mod._consumer_from_kwargs({}) is None
+
+
+def test_record_names_two_different_consumers(spend_callback_mod, tmp_path):
+    """Two requests whose kwargs carry different consumer metadata produce two
+    rows, each naming its own consumer — a consumer-a request must not read
+    back as consumer-b's spend or vice versa."""
+    cb = spend_callback_mod.SpendCallback()
+    kwargs_a = _make_kwargs(run_dir=str(tmp_path), run_id="run-a", consumer="consumer-a")
+    cb._record(kwargs_a, _MockResponse(request_id="req-a"))
+    kwargs_b = _make_kwargs(run_dir=str(tmp_path), run_id="run-b", consumer="consumer-b")
+    cb._record(kwargs_b, _MockResponse(request_id="req-b"))
+
+    lines = (tmp_path / "gateway_spend.jsonl").read_text().strip().splitlines()
+    rows = [json.loads(line) for line in lines]
+    assert rows[0]["consumer"] == "consumer-a"
+    assert rows[1]["consumer"] == "consumer-b"
+
+
+def test_record_consumer_null_when_absent(spend_callback_mod, tmp_path):
+    cb = spend_callback_mod.SpendCallback()
+    kwargs = _make_kwargs(run_dir=str(tmp_path))
+    cb._record(kwargs, _MockResponse())
+
+    row = json.loads((tmp_path / "gateway_spend.jsonl").read_text().strip())
+    assert row["consumer"] is None
 
 
 # --- Cache hit/miss split capture (auditability of real cost) ---
@@ -388,10 +448,15 @@ def test_fallback_prices_kimi_code_from_pinned_table(spend_callback_mod, tmp_pat
 
 
 def _config_deployments():
-    """(model_name, litellm_params.model, model_info-rates-or-None) per config.yaml
-    model_list deployment. Pure regex parse — no yaml dep, runs in any venv."""
+    """(model_name, litellm_params.model, model_info-rates-or-None) per
+    deployment in gateway/config.yaml's model_list plus every
+    gateway/providers/*.yaml fragment's (CQ·670 / E34: every other provider's
+    model groups moved out of config.yaml into its own fragment). Pure regex
+    parse — no yaml dep, runs in any venv."""
     import re
     cfg = (REPO / "gateway" / "config.yaml").read_text()
+    for frag_path in sorted((REPO / "gateway" / "providers").glob("*.yaml")):
+        cfg += "\n" + frag_path.read_text()
     out = []
     for block in re.split(r"\n  - model_name: ", cfg)[1:]:
         name = block.split("\n", 1)[0].strip()

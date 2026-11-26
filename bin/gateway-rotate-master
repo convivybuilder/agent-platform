@@ -1,0 +1,359 @@
+#!/usr/bin/env python3
+"""gateway-rotate-master — rotate the LiteLLM gateway's master key (E17·2).
+
+Each consumer now holds its own virtual key in litellm-keys.json (E17·1,
+bin/gateway-mint-keys), so the master key itself can be rotated without
+cutting a consumer off. This refuses to rotate while any stored key still
+equals the master key, generates a new master key, rewrites only the
+LITELLM_MASTER_KEY= line of llm-gateway.env, restarts the gateway and
+verifies against the running proxy that the old key is refused, the new key
+is accepted, and a stored consumer key still authenticates. Any failure
+restores the previous env file and restarts again.
+
+Never prints a key, the env file's contents, or a request carrying a key.
+Keys are named only by a sha256 prefix.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import secrets
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+DEFAULT_BASE_URL = "http://127.0.0.1:4000"
+PREFIX_LEN = 12
+GATEWAY_LABEL = "com.convivy.llm-gateway"
+# GET /key/list takes any authenticated key (it is in LiteLLM's info_routes,
+# not master_key_only_routes: a non-admin virtual key can call it too, scoped
+# to itself) -- route gating alone would not distinguish the master key. What
+# proves it here is that `new_master` (_generate_master_key) is freshly
+# generated and never registered as a virtual key, so a 200 for it on
+# /key/list can only come from user_api_key_auth's direct
+# secrets.compare_digest(key, master_key) check, never from a virtual-key
+# lookup. GET /key/info would admit a key to inspect itself and would not
+# tell a consumer key from the master key either way, so it would not prove
+# the same thing.
+ADMIN_PATH = "/key/list"
+CONSUMER_PATH = "/v1/models"
+HEALTH_PATH = "/health/readiness"
+HEALTH_TIMEOUT = 30
+HEALTH_INTERVAL = 1
+
+
+class RotateError(Exception):
+    """A refusal or failure. The message names an entry or a route, never a key."""
+
+
+def _digest(key):
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+
+# Copied from bin/gateway-mint-keys' _read_master_key (E17·1) rather than
+# imported: that script is under its own open change (#1216) and this one
+# must not edit it.
+def _read_master_key(env_file):
+    with open(env_file, encoding="utf-8") as fh:
+        for line in fh:
+            name, sep, value = line.strip().partition("=")
+            if sep and name == "LITELLM_MASTER_KEY":
+                value = value.strip().strip("\"'")
+                if value:
+                    return value
+    raise RotateError(f"{env_file} defines no LITELLM_MASTER_KEY")
+
+
+def _load_rotation_entries(path):
+    """Every litellm-keys.json entry that holds a non-empty `key` string, or
+    refuse. Rotating while the file holds no consumer key at all would cut
+    off whichever consumer still presents the master key."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        raise RotateError(
+            f"{path} does not exist; run gateway-mint-keys before rotating the master key"
+        ) from None
+    except ValueError:
+        raise RotateError(f"{path} is not valid JSON") from None
+    if not isinstance(data, dict) or not data:
+        raise RotateError(
+            f"{path} holds no consumer key; run gateway-mint-keys before rotating the master key")
+    valid = {service: entry for service, entry in data.items()
+             if isinstance(entry, dict) and isinstance(entry.get("key"), str) and entry.get("key")}
+    if not valid:
+        raise RotateError(
+            f"{path} holds no entry with a key; run gateway-mint-keys before rotating the master key")
+    return valid
+
+
+def _check_no_consumer_holds_master(entries, master_key):
+    master_digest = _digest(master_key)
+    for service, entry in entries.items():
+        if _digest(entry["key"]) == master_digest:
+            raise RotateError(
+                f"entry {service} authenticates with the master key; mint it its own key "
+                f"(gateway-mint-keys) before rotating")
+
+
+def _generate_master_key(taken_digests):
+    """A new key in LiteLLM's master-key shape, distinct from every digest in
+    `taken_digests`. token_urlsafe(32) draws 32 bytes of entropy; a collision
+    with any stored key is not a case this loop will ever actually take twice."""
+    while True:
+        candidate = "sk-" + secrets.token_urlsafe(32)
+        if _digest(candidate) not in taken_digests:
+            return candidate
+
+
+def _rewrite_master_key_line(content, new_key):
+    """Replace only the LITELLM_MASTER_KEY= line's value, keeping its quoting
+    style (single, double, or none) and every other line byte for byte."""
+    lines = content.splitlines(keepends=True)
+    for i, line in enumerate(lines):
+        body = line.rstrip("\r\n")
+        name, sep, value = body.strip().partition("=")
+        if sep and name == "LITELLM_MASTER_KEY":
+            quote = ""
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+                quote = value[0]
+            newline = line[len(body):]
+            lines[i] = f"LITELLM_MASTER_KEY={quote}{new_key}{quote}{newline}"
+            return "".join(lines)
+    raise RotateError("no LITELLM_MASTER_KEY line found to rewrite")
+
+
+# Same pattern as bin/gateway-mint-keys' _write_atomic (E17·1): temp file in
+# the same directory, fchmod 0600 before any content is written, fsync, then
+# an atomic rename.
+def _write_atomic_text(path, content):
+    directory = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".llm-gateway-env.", suffix=".tmp")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def _launchctl(*args):
+    return subprocess.run(["launchctl", *args], capture_output=True, text=True, timeout=30)
+
+
+def _gateway_domain():
+    """Probes the system domain first, then the operator's own gui/<uid>
+    domain — the same order sbin/model-provider's restart_gateway uses to
+    find whichever domain actually holds the job, without assuming the
+    install shape. Returns the domain string, or None if the job is loaded
+    in neither."""
+    try:
+        if _launchctl("print", f"system/{GATEWAY_LABEL}").returncode == 0:
+            return f"system/{GATEWAY_LABEL}"
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    uid = os.getuid()
+    try:
+        if _launchctl("print", f"gui/{uid}/{GATEWAY_LABEL}").returncode == 0:
+            return f"gui/{uid}/{GATEWAY_LABEL}"
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+def _restart_gateway():
+    domain = _gateway_domain()
+    if domain is None:
+        raise RotateError(
+            f"{GATEWAY_LABEL} is not loaded in the system or gui/{os.getuid()} domain")
+    try:
+        result = _launchctl("kickstart", "-k", domain)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        # A hung launchctl is a failed restart, not a crash: it has to reach
+        # the restore path the same way a non-zero exit does.
+        raise RotateError(f"launchctl kickstart -k {domain} failed: {exc}") from None
+    if result.returncode != 0:
+        raise RotateError(f"launchctl kickstart -k {domain} failed")
+    return domain
+
+
+def _wait_for_health(base_url, timeout=HEALTH_TIMEOUT, interval=HEALTH_INTERVAL):
+    deadline = time.monotonic() + timeout
+    url = base_url.rstrip("/") + HEALTH_PATH
+    while True:
+        try:
+            with urllib.request.urlopen(url, timeout=5) as resp:
+                if resp.status == 200:
+                    return
+        except (urllib.error.HTTPError, urllib.error.URLError, OSError):
+            pass
+        if time.monotonic() >= deadline:
+            raise RotateError(f"{HEALTH_PATH} did not answer 200 within {timeout}s of the restart")
+        time.sleep(interval)
+
+
+def _authed_get(base_url, path, key, timeout=10):
+    """GET `path` with `key` as a bearer token. Returns the HTTP status, never
+    anything from the response body or the request itself."""
+    req = urllib.request.Request(
+        base_url.rstrip("/") + path, method="GET",
+        headers={"Authorization": f"Bearer {key}"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status
+    except urllib.error.HTTPError as exc:
+        return exc.code
+    except (urllib.error.URLError, OSError):
+        raise RotateError(f"no usable answer from {path} at {base_url}") from None
+
+
+def _restore_and_restart(env_file, old_content, base_url):
+    """Puts the previous env file back and restarts the gateway again.
+
+    Raises OSError if the write-back of `old_content` itself fails — unlike
+    the restart that follows it, that is not a best-effort step, since the
+    caller cannot report "restored the previous master key" truthfully while
+    the env file was never actually rewritten. Returns True if the restart
+    and health check after the restore both succeeded, False otherwise, so
+    the caller's message says which — the original failure the caller is
+    already reporting is not masked by raising a second one for a failed
+    restart here."""
+    _write_atomic_text(env_file, old_content)
+    try:
+        _restart_gateway()
+        _wait_for_health(base_url)
+    except RotateError:
+        return False
+    return True
+
+
+def _restore_or_report(env_file, old_content, base_url, restarted_with_new_key, reason):
+    """Attempts the restore for a failure already named by `reason`, and
+    turns every outcome into the one message this run ends on. Always
+    returns 1: every path through here is a failed rotation, restored or
+    not."""
+    try:
+        restored = _restore_and_restart(env_file, old_content, base_url)
+    except OSError as exc:
+        last_restart = "the new" if restarted_with_new_key else "the old"
+        print(
+            f"gateway-rotate-master: {reason}; restoring the previous master key failed "
+            f"({exc.strerror or exc}: {exc.filename}); {env_file} still holds the new master "
+            f"key; the gateway's last successful restart used {last_restart} master key",
+            file=sys.stderr)
+        return 1
+    if restored:
+        print(f"gateway-rotate-master: {reason}; restored the previous master key and the "
+              "gateway is healthy again", file=sys.stderr)
+    else:
+        print(f"gateway-rotate-master: {reason}; restored the previous master key to the env "
+              "file, but the restart or health check after the restore failed", file=sys.stderr)
+    return 1
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--base-url", default=DEFAULT_BASE_URL,
+                        help="gateway base URL (default: %(default)s)")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="resolve and validate only; write and restart nothing")
+    args = parser.parse_args(argv)
+
+    home = os.path.expanduser("~")
+    config_dir = os.environ.get("LLM_GATEWAY_CONFIG_DIR") or os.path.join(home, ".config", "convivy")
+    env_file = os.environ.get("LLM_GATEWAY_ENV_FILE") or os.path.join(config_dir, "llm-gateway.env")
+    keys_file = os.path.join(config_dir, "litellm-keys.json")
+
+    try:
+        old_master = _read_master_key(env_file)
+        entries = _load_rotation_entries(keys_file)
+        _check_no_consumer_holds_master(entries, old_master)
+        taken = {_digest(old_master)}
+        for entry in entries.values():
+            taken.add(_digest(entry["key"]))
+        new_master = _generate_master_key(taken)
+    except RotateError as exc:
+        print(f"gateway-rotate-master: {exc}", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"gateway-rotate-master: {exc.strerror or exc}: {exc.filename}", file=sys.stderr)
+        return 1
+
+    if args.dry_run:
+        print(
+            "gateway-rotate-master: dry run; would rotate the master key "
+            f"(sha256 {_digest(old_master)[:PREFIX_LEN]} -> {_digest(new_master)[:PREFIX_LEN]})")
+        return 0
+
+    try:
+        with open(env_file, encoding="utf-8") as fh:
+            old_content = fh.read()  # kept in memory only, to restore on failure
+    except OSError as exc:
+        print(f"gateway-rotate-master: {exc.strerror or exc}: {exc.filename}", file=sys.stderr)
+        return 1
+
+    try:
+        new_content = _rewrite_master_key_line(old_content, new_master)
+    except RotateError as exc:
+        print(f"gateway-rotate-master: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        _write_atomic_text(env_file, new_content)
+    except OSError as exc:
+        print(f"gateway-rotate-master: {exc.strerror or exc}: {exc.filename}", file=sys.stderr)
+        return 1
+
+    consumer_service, consumer_entry = next(iter(entries.items()))
+    consumer_key = consumer_entry["key"]
+
+    restarted_with_new_key = False
+    try:
+        _restart_gateway()
+        restarted_with_new_key = True
+        _wait_for_health(args.base_url)
+        old_status = _authed_get(args.base_url, ADMIN_PATH, old_master)
+        new_status = _authed_get(args.base_url, ADMIN_PATH, new_master)
+        consumer_status = _authed_get(args.base_url, CONSUMER_PATH, consumer_key)
+    except RotateError as exc:
+        return _restore_or_report(
+            env_file, old_content, args.base_url, restarted_with_new_key, str(exc))
+
+    failures = []
+    if old_status not in (401, 403):
+        failures.append(f"the old key answered {old_status} on {ADMIN_PATH}, expected 401 or 403")
+    if new_status != 200:
+        failures.append(f"the new key answered {new_status} on {ADMIN_PATH}, expected 200")
+    if consumer_status != 200:
+        failures.append(
+            f"the consumer key for {consumer_service} answered {consumer_status} on "
+            f"{CONSUMER_PATH}, expected 200")
+
+    if failures:
+        return _restore_or_report(
+            env_file, old_content, args.base_url, restarted_with_new_key, "; ".join(failures))
+
+    print(f"gateway-rotate-master: old key sha256 {_digest(old_master)[:PREFIX_LEN]} "
+          f"refused on {ADMIN_PATH} (status {old_status})")
+    print(f"gateway-rotate-master: new key sha256 {_digest(new_master)[:PREFIX_LEN]} "
+          f"accepted on {ADMIN_PATH} (status {new_status})")
+    print(f"gateway-rotate-master: consumer key sha256 {_digest(consumer_key)[:PREFIX_LEN]} "
+          f"({consumer_service}) accepted on {CONSUMER_PATH} (status {consumer_status})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

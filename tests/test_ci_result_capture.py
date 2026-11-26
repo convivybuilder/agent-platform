@@ -45,6 +45,29 @@ def _state_dir(ci_result_capture, tmp_path, monkeypatch):
     monkeypatch.setattr(ci_result_capture, "STATE_DIR", tmp_path / "ci-result-capture-state")
 
 
+@pytest.fixture(autouse=True)
+def _no_real_jobs_fetch(ci_result_capture, monkeypatch):
+    """Every test gets `gh_run_jobs` stubbed to "no jobs found" by default —
+    `capture_workflow`/`capture_reruns` resolve `jobs_fetcher` to this
+    module-level name exactly the way they already resolve `fetcher`/
+    `poster`, so without this, any test that does not pass its own
+    `jobs_fetcher` (almost every one written before CQ-692,
+    issue_01M7ESGSQ1MP2N8X7PB11P0Y01) would make a real GitHub jobs
+    request. A test of the timing fields themselves overrides this with its
+    own fake, directly or through `jobs_fetcher=`."""
+    monkeypatch.setattr(ci_result_capture, "gh_run_jobs", lambda *a, **k: [])
+
+
+@pytest.fixture(scope="session")
+def _real_gh_run_jobs(ci_result_capture):
+    """The un-stubbed `gh_run_jobs`, captured once — session-scoped fixtures
+    are set up before a test's own function-scoped ones, so this runs
+    before `_no_real_jobs_fetch` ever replaces the module attribute — for
+    the tests below that exercise `gh_run_jobs`'s own request shape and
+    deadline handling rather than stubbing it away."""
+    return ci_result_capture.gh_run_jobs
+
+
 class _Resp:
     def __init__(self, status, payload):
         self.status = status
@@ -61,8 +84,8 @@ class _Resp:
 
 
 def _run(run_id=900001, conclusion="success", status="completed",
-        created_at="2026-10-01T12:00:00Z", updated_at=None, run_attempt=1,
-        run_number=42, event="pull_request",
+        created_at="2026-10-01T12:00:00Z", updated_at=None, run_started_at=None,
+        run_attempt=1, run_number=42, event="pull_request",
         head_sha="abc1234567890abc1234567890abc1234567890"):
     """One workflow run, shaped the way `GET
     /repos/.../actions/workflows/.../runs` returns it — the real response
@@ -71,7 +94,14 @@ def _run(run_id=900001, conclusion="success", status="completed",
     so every test written before CQ-533 moved the cursor's own basis to
     `updated_at` keeps behaving exactly as it did when the cursor read
     `created_at`; a test of the re-run fix passes a distinct `updated_at`
-    (and `run_attempt`) explicitly."""
+    (and `run_attempt`) explicitly. `run_started_at` likewise defaults to
+    `created_at` (CQ-679 round 1 — produced_at's own basis, see that
+    module docstring section), which is wrong for two runs that share one
+    `created_at` across a re-run (GitHub resets `run_started_at`, never
+    `created_at`, on re-run): a test of the ordering fix across attempts
+    passes a distinct `run_started_at` for attempt 2 explicitly, the same
+    way a test of the re-run dedup_key fix already passes a distinct
+    `updated_at`."""
     return {
         "id": run_id,
         "head_sha": head_sha,
@@ -82,6 +112,7 @@ def _run(run_id=900001, conclusion="success", status="completed",
         "event": event,
         "created_at": created_at,
         "updated_at": updated_at if updated_at is not None else created_at,
+        "run_started_at": run_started_at if run_started_at is not None else created_at,
         "html_url": f"https://github.com/convivy/widget/actions/runs/{run_id}",
     }
 
@@ -269,17 +300,19 @@ def test_signal_from_run_matches_the_library_fetcher_s_contract_field_for_field(
     }
 
 
-def test_signal_from_run_reads_produced_at_from_updated_at_not_created_at(ci_result_capture):
-    """Security-reviewer round 1 (CQ-533, issue_01M5FM5NFRPHFJVD8XFK85ABHP):
-    a re-run keeps attempt 1's `created_at`, so a `produced_at` read from it
-    would tie a later attempt's row to the wrong attempt's timestamp. Uses
-    distinct `created_at`/`updated_at` values (the contract test above
-    leaves them equal, so it cannot catch a regression back to
-    `created_at`) — `produced_at` must equal `updated_at`, not `created_at`."""
+def test_signal_from_run_reads_produced_at_from_run_started_at(ci_result_capture):
+    """**CQ-679 round 1 (issue_01M74DZB48QEQ8M4BX7ZW3T7NC), superseding
+    CQ-533's choice of `updated_at`** — see the module docstring's "CQ-679
+    ROUND 1" section for the ordering hole `updated_at` left open. Uses
+    three distinct `created_at`/`updated_at`/`run_started_at` values (the
+    contract test above leaves them all equal, so it cannot catch a
+    regression to either of the other two) — `produced_at` must equal
+    `run_started_at`, neither `updated_at` nor `created_at`."""
     run = _run(run_id=900001, created_at="2026-10-01T10:00:00Z",
+              run_started_at="2026-10-01T10:02:00Z",
               updated_at="2026-10-01T10:05:00Z")
     signal = ci_result_capture.signal_from_run(run, "widget", "ci")
-    assert signal["produced_at"] == "2026-10-01T10:05:00Z"
+    assert signal["produced_at"] == "2026-10-01T10:02:00Z"
 
 
 def test_signal_from_run_omits_meta_status_for_an_unmapped_conclusion(ci_result_capture):
@@ -296,15 +329,26 @@ def test_signal_from_run_raises_on_a_missing_id(ci_result_capture):
         ci_result_capture.signal_from_run(run, "widget", "ci")
 
 
-def test_signal_from_run_raises_on_a_missing_updated_at(ci_result_capture):
-    """`produced_at` is read from `updated_at`, not `created_at`, from this
-    PR on (security-reviewer round 1, CQ-533) — the missing-field check
-    follows it: a run missing `updated_at` cannot be dated, whether or not
-    it still has `created_at`."""
+def test_signal_from_run_raises_on_a_missing_run_started_at(ci_result_capture):
+    """`produced_at` is read from `run_started_at` from this PR on (CQ-679
+    round 1, superseding `updated_at`) — the missing-field check follows
+    it: a run missing `run_started_at` cannot be dated, whether or not it
+    still has `created_at` or `updated_at`."""
     run = _run()
-    del run["updated_at"]
+    del run["run_started_at"]
     with pytest.raises(ci_result_capture.CaptureError):
         ci_result_capture.signal_from_run(run, "widget", "ci")
+
+
+def test_signal_from_run_does_not_require_updated_at(ci_result_capture):
+    """Regression boundary for the fix above: `updated_at` is no longer
+    read by this function at all (it was only ever read for `produced_at`,
+    which now comes from `run_started_at`), so a run missing it still
+    produces a signal rather than raising."""
+    run = _run()
+    del run["updated_at"]
+    signal = ci_result_capture.signal_from_run(run, "widget", "ci")
+    assert signal["produced_at"] == run["run_started_at"]
 
 
 def test_signal_from_run_appends_run_attempt_to_dedup_key_from_the_second_attempt_on(
@@ -799,6 +843,205 @@ def test_capture_reruns_an_ordinary_post_failure_does_not_stop_the_batch(ci_resu
         "attempted in this same pass")
 
 
+# --- capture_reruns(): CQ-679 ROUND 2 — a re-run attempt still in flight ----
+#
+# issue_01M74DZB48QEQ8M4BX7ZW3T7NC, revision round 2 (review round 3 of
+# PR #1188). The forward cursor has already moved past a run's `created_at`
+# by the time someone clicks "re-run failed jobs" — measured on
+# convivy/vivy#1538, whose full suite took 19 minutes against this job's own
+# 5-minute `OVERLAP` — so `capture_workflow`'s own forward window can never
+# see the re-run while it runs; only `capture_reruns` fetches it at all, and
+# on origin/main it skips every run that is not `completed`
+# (`if r.get("status") != "completed"): continue`), so no marker is posted
+# and the commit reads the ORIGINAL, failing attempt's conclusion for
+# however long the re-run takes — the exact hazard CQ-679 closed for a
+# first attempt, reopened here for a re-run.
+
+
+def test_capture_reruns_posts_an_in_flight_marker_for_a_running_rerun_attempt(
+        ci_result_capture):
+    """Attempt 1 completed `failure` and was captured on an earlier pass
+    (the forward cursor is already past its `created_at`); attempt 2, a
+    re-run, is still `in_progress`. On origin/main `tally["created"] == 0`
+    and no `:in-flight` row exists, so the modelled Library join still
+    reads attempt 1's stale `failure` — the second and third assertions
+    below are what go red there."""
+    since = "2026-10-08T00:00:00Z"
+    attempt_1 = _run(run_id=42, conclusion="failure", run_attempt=1, status="completed",
+                     created_at="2026-10-01T10:00:00Z", run_started_at="2026-10-01T10:00:00Z",
+                     updated_at="2026-10-01T10:05:00Z")
+    attempt_2_running = _run(run_id=42, conclusion=None, run_attempt=2, status="in_progress",
+                             created_at="2026-10-01T10:00:00Z",
+                             run_started_at="2026-10-08T01:00:00Z",
+                             updated_at="2026-10-08T01:05:00Z")
+    store = _FakeSignalStore()
+    # attempt_1 already landed on an earlier pass.
+    store.post_signal(ci_result_capture.signal_from_run(attempt_1, "testproduct", "ci"))
+    run_started = real_datetime.datetime(2026, 10, 8, 1, 10, tzinfo=real_datetime.timezone.utc)
+
+    tally = ci_result_capture.capture_reruns(
+        "test-owner/test-repo", "ci.yml", "testproduct", since, "ghs_x", "sig_tok",
+        fetcher=fetcher_returning([attempt_2_running]), poster=store.post_signal,
+        run_started=run_started)
+
+    assert tally["errors"] == 0
+    assert tally["created"] == 1
+    assert "ci:testproduct:ci:42:2:in-flight" in store.rows
+    rows = list(store.rows.values())
+    assert _library_winning_conclusion(rows) is None, (
+        "the commit must read in flight, not attempt 1's stale failure, "
+        "while attempt 2 is still running")
+
+
+def test_capture_reruns_rerun_attempt_completion_posts_under_a_different_key_than_its_marker(
+        ci_result_capture):
+    """Continuing the scenario above: attempt 2 completes `success` on a
+    later poll (a fresh `capture_reruns` call, the same way `main()` calls
+    it fresh every pass). Its completion must land as its own row, under a
+    different `dedup_key` than its own in-flight marker, and the modelled
+    Library join must read its conclusion — on origin/main there is no
+    marker to begin with, so this pins the completion still works once the
+    marker exists too, against a regression where the two collide."""
+    since = "2026-10-08T00:00:00Z"
+    attempt_1 = _run(run_id=42, conclusion="failure", run_attempt=1, status="completed",
+                     created_at="2026-10-01T10:00:00Z", run_started_at="2026-10-01T10:00:00Z",
+                     updated_at="2026-10-01T10:05:00Z")
+    attempt_2_running = _run(run_id=42, conclusion=None, run_attempt=2, status="in_progress",
+                             created_at="2026-10-01T10:00:00Z",
+                             run_started_at="2026-10-08T01:00:00Z",
+                             updated_at="2026-10-08T01:05:00Z")
+    store = _FakeSignalStore()
+    store.post_signal(ci_result_capture.signal_from_run(attempt_1, "testproduct", "ci"))
+    run_started_poll_1 = real_datetime.datetime(2026, 10, 8, 1, 10, tzinfo=real_datetime.timezone.utc)
+    ci_result_capture.capture_reruns(
+        "test-owner/test-repo", "ci.yml", "testproduct", since, "ghs_x", "sig_tok",
+        fetcher=fetcher_returning([attempt_2_running]), poster=store.post_signal,
+        run_started=run_started_poll_1)
+
+    attempt_2_done = _run(run_id=42, conclusion="success", run_attempt=2, status="completed",
+                         created_at="2026-10-01T10:00:00Z",
+                         run_started_at="2026-10-08T01:00:00Z",
+                         updated_at="2026-10-08T01:30:00Z")
+    run_started_poll_2 = real_datetime.datetime(2026, 10, 8, 1, 35, tzinfo=real_datetime.timezone.utc)
+    tally_2 = ci_result_capture.capture_reruns(
+        "test-owner/test-repo", "ci.yml", "testproduct", since, "ghs_x", "sig_tok",
+        fetcher=fetcher_returning([attempt_2_done]), poster=store.post_signal,
+        run_started=run_started_poll_2)
+
+    assert tally_2["created"] == 1, (
+        "the completion must not be dropped as a duplicate of its own "
+        "in-flight marker's dedup_key")
+    assert set(store.rows) == {
+        "ci:testproduct:ci:42",              # attempt 1
+        "ci:testproduct:ci:42:2:in-flight",  # attempt 2, while running
+        "ci:testproduct:ci:42:2",            # attempt 2, completed
+    }
+    rows = list(store.rows.values())
+    assert _library_winning_conclusion(rows) == "success"
+
+
+def test_capture_reruns_polling_an_in_flight_rerun_attempt_twice_posts_one_marker(
+        ci_result_capture):
+    """A re-run attempt fetched on two separate passes while still running
+    must post its marker once, not once per poll — the dedup_key is stable
+    across polls for the same attempt, the same idempotency
+    `capture_workflow`'s own in-flight marker already relies on."""
+    since = "2026-10-08T00:00:00Z"
+    store = _FakeSignalStore()
+    poll_1_run = _run(run_id=42, conclusion=None, run_attempt=2, status="in_progress",
+                      created_at="2026-10-01T10:00:00Z",
+                      run_started_at="2026-10-08T01:00:00Z",
+                      updated_at="2026-10-08T01:05:00Z")
+    run_started_poll_1 = real_datetime.datetime(2026, 10, 8, 1, 10, tzinfo=real_datetime.timezone.utc)
+    tally_1 = ci_result_capture.capture_reruns(
+        "test-owner/test-repo", "ci.yml", "testproduct", since, "ghs_x", "sig_tok",
+        fetcher=fetcher_returning([poll_1_run]), poster=store.post_signal,
+        run_started=run_started_poll_1)
+
+    poll_2_run = _run(run_id=42, conclusion=None, run_attempt=2, status="in_progress",
+                      created_at="2026-10-01T10:00:00Z",
+                      run_started_at="2026-10-08T01:00:00Z",
+                      updated_at="2026-10-08T01:08:00Z")
+    run_started_poll_2 = real_datetime.datetime(2026, 10, 8, 1, 15, tzinfo=real_datetime.timezone.utc)
+    tally_2 = ci_result_capture.capture_reruns(
+        "test-owner/test-repo", "ci.yml", "testproduct", since, "ghs_x", "sig_tok",
+        fetcher=fetcher_returning([poll_2_run]), poster=store.post_signal,
+        run_started=run_started_poll_2)
+
+    created_total = tally_1["created"] + tally_2["created"]
+    assert created_total == 1, "the marker must be created once, not once per poll"
+    assert tally_2["duplicate"] == 1
+    assert list(store.rows) == ["ci:testproduct:ci:42:2:in-flight"]
+
+
+# --- capture_reruns(): CQ-679 ROUND 4 — a re-run attempt stuck past the ------
+# staleness ceiling
+#
+# issue_01M74DZB48QEQ8M4BX7ZW3T7NC, revision round 4 (review round 3 of
+# PR #1188 found the round-2 tests above cover only a re-run attempt that is
+# still running; none drives the `run_started - updated_dt > stale_pending_after`
+# branch `capture_reruns` added beside it, judged the same way
+# `capture_workflow` judges its own first-attempt in-flight check.
+
+
+def test_capture_reruns_posts_no_in_flight_marker_for_a_stale_pending_rerun_attempt(
+        ci_result_capture):
+    """A re-run attempt stuck well past `STALE_PENDING_AFTER` is abandoned,
+    not in flight — `capture_reruns` must post no marker for it. A
+    completed re-run fetched in the same batch is unrelated to this check
+    and must still post its own completion."""
+    since = "2026-10-08T00:00:00Z"
+    stale_attempt = _run(run_id=42, conclusion=None, run_attempt=2, status="in_progress",
+                        created_at="2026-10-01T10:00:00Z",
+                        run_started_at="2026-10-01T10:00:00Z",
+                        updated_at="2026-10-01T10:05:00Z")
+    completed_rerun = _run(run_id=99, run_attempt=2,
+                          created_at="2026-10-01T09:00:00Z",
+                          updated_at="2026-10-08T01:00:00Z")
+    run_started = (
+        real_datetime.datetime(2026, 10, 1, 10, 5, tzinfo=real_datetime.timezone.utc)
+        + ci_result_capture.STALE_PENDING_AFTER
+        + real_datetime.timedelta(seconds=1))
+    store = _FakeSignalStore()
+
+    tally = ci_result_capture.capture_reruns(
+        "test-owner/test-repo", "ci.yml", "testproduct", since, "ghs_x", "sig_tok",
+        fetcher=fetcher_returning([stale_attempt, completed_rerun]), poster=store.post_signal,
+        run_started=run_started)
+
+    assert tally["errors"] == 0
+    assert tally["created"] == 1
+    assert set(store.rows) == {"ci:testproduct:ci:99:2"}, (
+        "the stale attempt must post no in-flight marker; the completed "
+        "re-run in the same batch is unaffected and must still post")
+
+
+def test_capture_reruns_posts_an_in_flight_marker_one_second_inside_the_stale_pending_ceiling(
+        ci_result_capture):
+    """One second short of `STALE_PENDING_AFTER`, the same re-run attempt
+    is still in flight, not stale — the marker posts. The twin of the
+    stale case above, pinned on the opposite side of the boundary."""
+    since = "2026-10-08T00:00:00Z"
+    attempt = _run(run_id=42, conclusion=None, run_attempt=2, status="in_progress",
+                  created_at="2026-10-01T10:00:00Z",
+                  run_started_at="2026-10-01T10:00:00Z",
+                  updated_at="2026-10-01T10:05:00Z")
+    run_started = (
+        real_datetime.datetime(2026, 10, 1, 10, 5, tzinfo=real_datetime.timezone.utc)
+        + ci_result_capture.STALE_PENDING_AFTER
+        - real_datetime.timedelta(seconds=1))
+    store = _FakeSignalStore()
+
+    tally = ci_result_capture.capture_reruns(
+        "test-owner/test-repo", "ci.yml", "testproduct", since, "ghs_x", "sig_tok",
+        fetcher=fetcher_returning([attempt]), poster=store.post_signal,
+        run_started=run_started)
+
+    assert tally["errors"] == 0
+    assert tally["created"] == 1
+    assert "ci:testproduct:ci:42:2:in-flight" in store.rows
+
+
 def test_a_rerun_inside_the_lookback_reaches_the_library_end_to_end(ci_result_capture):
     """**The occurrence this fix exists to restore.** A run posted once,
     then re-run days later: `capture_workflow`'s own forward fetch (now
@@ -845,7 +1088,283 @@ def test_capture_workflow_posts_one_signal_per_completed_run(ci_result_capture):
     assert len(store.rows) == 3
 
 
-def test_an_in_progress_run_is_not_posted_and_holds_the_cursor_at_its_created_at(ci_result_capture):
+# --- CQ-692: started_at/completed_at/duration_s from the jobs fetch ---------
+#
+# issue_01M7ESGSQ1MP2N8X7PB11P0Y01. Orient's per-project sites compute median
+# CI duration from these three `meta` fields, so a reader never needs a
+# second GitHub fetch.
+
+
+def _job(job_id=10, completed_at="2026-10-01T12:05:00Z", labels=("ubuntu-latest",)):
+    """One job, shaped the way `GET
+    /repos/.../actions/runs/.../jobs?filter=latest` returns it — only the
+    fields `_run_timing` reads."""
+    return {"id": job_id, "completed_at": completed_at, "labels": list(labels)}
+
+
+def test_a_completed_run_s_signal_carries_started_at_the_latest_completed_at_and_duration_s(
+        ci_result_capture):
+    """One job runs on the self-hosted `convivy-linux` pool and carries the
+    LATEST `completed_at` — proving a self-hosted job's timing counts the
+    same as a GitHub-hosted one's."""
+    run = _run(run_id=1, created_at="2026-10-01T12:00:00Z",
+              run_started_at="2026-10-01T12:00:00Z")
+    jobs = [
+        _job(job_id=10, completed_at="2026-10-01T12:03:00Z", labels=["ubuntu-latest"]),
+        _job(job_id=11, completed_at="2026-10-01T12:05:00Z",
+            labels=["self-hosted", "convivy-linux"]),
+    ]
+
+    def fake_jobs(repo, run_id, run_attempt, token, **k):
+        assert repo == "convivy/widget"
+        assert run_id == 1
+        assert run_attempt == 1
+        return jobs
+
+    store = _FakeSignalStore()
+    tally = ci_result_capture.capture_workflow(
+        "convivy/widget", "ci.yml", "widget", "2026-10-01T00:00:00Z", "ghs_x", "sig_tok",
+        fetcher=fetcher_returning([run]), poster=store.post_signal, jobs_fetcher=fake_jobs)
+    assert tally["created"] == 1
+    meta = store.rows["ci:widget:ci:1"]["meta"]
+    assert meta["started_at"] == "2026-10-01T12:00:00Z"
+    assert meta["completed_at"] == "2026-10-01T12:05:00Z"
+    assert meta["duration_s"] == 300
+
+
+def test_a_failed_jobs_fetch_still_posts_the_signal_with_started_at_alone(
+        ci_result_capture, capsys):
+    run = _run(run_id=2, created_at="2026-10-01T12:00:00Z",
+              run_started_at="2026-10-01T12:00:00Z")
+
+    def failing_jobs(repo, run_id, run_attempt, token, **k):
+        raise ci_result_capture.CaptureError("boom")
+
+    store = _FakeSignalStore()
+    tally = ci_result_capture.capture_workflow(
+        "convivy/widget", "ci.yml", "widget", "2026-10-01T00:00:00Z", "ghs_x", "sig_tok",
+        fetcher=fetcher_returning([run]), poster=store.post_signal, jobs_fetcher=failing_jobs)
+    assert tally["created"] == 1
+    assert tally["errors"] == 0, "a jobs-fetch failure must never fail the pass"
+    meta = store.rows["ci:widget:ci:2"]["meta"]
+    assert meta["started_at"] == "2026-10-01T12:00:00Z"
+    assert "completed_at" not in meta
+    assert "duration_s" not in meta
+    assert "run 2" in capsys.readouterr().err
+
+
+def test_an_in_flight_run_s_marker_carries_no_timing_fields_and_makes_no_jobs_call(
+        ci_result_capture):
+    calls = []
+
+    def spy_jobs(repo, run_id, run_attempt, token, **k):
+        calls.append(run_id)
+        return []
+
+    in_flight = _run(run_id=3, conclusion=None, status="in_progress",
+                     created_at="2026-10-01T10:00:00Z")
+    run_started = real_datetime.datetime(2026, 10, 1, 10, 30, tzinfo=real_datetime.timezone.utc)
+    store = _FakeSignalStore()
+    ci_result_capture.capture_workflow(
+        "convivy/widget", "ci.yml", "widget", "2026-10-01T00:00:00Z", "ghs_x", "sig_tok",
+        fetcher=fetcher_returning([in_flight]), poster=store.post_signal,
+        jobs_fetcher=spy_jobs, run_started=run_started)
+    meta = store.rows["ci:widget:ci:3:in-flight"]["meta"]
+    assert "started_at" not in meta
+    assert "completed_at" not in meta
+    assert "duration_s" not in meta
+    assert calls == [], "an incomplete run must never trigger a jobs fetch"
+
+
+def test_the_jobs_timing_fields_leave_dedup_key_and_produced_at_unchanged(
+        ci_result_capture):
+    run = _run(run_id=4, created_at="2026-10-01T12:00:00Z",
+              run_started_at="2026-10-01T12:00:00Z")
+    jobs = [_job(job_id=20, completed_at="2026-10-01T12:10:00Z")]
+    store = _FakeSignalStore()
+    ci_result_capture.capture_workflow(
+        "convivy/widget", "ci.yml", "widget", "2026-10-01T00:00:00Z", "ghs_x", "sig_tok",
+        fetcher=fetcher_returning([run]), poster=store.post_signal,
+        jobs_fetcher=lambda *a, **k: jobs)
+    row = store.rows["ci:widget:ci:4"]
+    assert row["dedup_key"] == "ci:widget:ci:4"
+    assert row["produced_at"] == "2026-10-01T12:00:00Z"
+
+
+# --- CQ-692 ROUND 2: the jobs fetch is per-attempt and deadline-bounded -----
+#
+# Round 1 review found two gaps: `gh_run_jobs` took no `deadline`, so a
+# slow/large jobs fetch across many runs could spend the pass's whole
+# posting budget before anything posted; and `filter=latest` names the
+# RUN's newest attempt, not the attempt the signal under construction is
+# actually for, so a newer attempt still running could have its jobs
+# credited to an older attempt's completion signal.
+
+
+def test_gh_run_jobs_requests_the_run_s_own_attempt_route(
+        ci_result_capture, _real_gh_run_jobs):
+    """`gh_run_jobs` must name the SPECIFIC attempt it was given in the
+    request path, not GitHub's `filter=latest` shortcut — on origin/main
+    this test's URL assertion fails: there is no `run_attempt` parameter at
+    all, and the path reads `.../jobs?filter=latest&...` instead."""
+    requested = []
+
+    def opener(req, timeout=None):
+        requested.append(req.full_url)
+        return _Resp(200, {"jobs": [_job(job_id=10)]})
+
+    jobs = _real_gh_run_jobs("convivy/widget", 42, 3, "ghs_x", opener=opener)
+    assert jobs == [_job(job_id=10)]
+    assert len(requested) == 1
+    path = urllib.parse.urlparse(requested[0]).path
+    assert path == "/repos/convivy/widget/actions/runs/42/attempts/3/jobs", (
+        f"expected the run's own attempt 3 named in the path, got {path!r}")
+
+
+def test_gh_run_jobs_raises_and_makes_no_request_once_the_deadline_has_passed(
+        ci_result_capture, _real_gh_run_jobs):
+    """On origin/main `gh_run_jobs` takes no `deadline` at all, so this call
+    would make the request below rather than raising before it — `calls`
+    would read `[...]`, not `[]`."""
+    calls = []
+
+    def opener(req, timeout=None):
+        calls.append(req.full_url)
+        return _Resp(200, {"jobs": [_job()]})
+
+    with pytest.raises(ci_result_capture.CaptureError):
+        _real_gh_run_jobs("test-owner/test-repo", 42, 2, "ghs_x", opener=opener,
+                          deadline=-1.0)
+    assert calls == [], "the deadline check must happen before any request"
+
+
+def test_capture_workflow_passes_its_own_deadline_into_the_jobs_fetch(
+        ci_result_capture):
+    """The pass's own `deadline` (as every other GitHub read in this module
+    already takes it) must reach the jobs fetch — on origin/main
+    `_run_timing` calls `jobs_fetcher` with no `deadline` keyword at all
+    (3 positional args: `repo`, `run_id`, `gh_token`), so `seen_deadlines`
+    would read `[None]` (the wrapper's own default), not `[-1.0]`."""
+    seen_deadlines = []
+
+    def jobs_fetcher(repo, run_id, *rest, deadline=None, **k):
+        seen_deadlines.append(deadline)
+        return [_job()]
+
+    run = _run(run_id=6, created_at="2026-10-01T12:00:00Z",
+              run_started_at="2026-10-01T12:00:00Z")
+    store = _FakeSignalStore()
+    tally = ci_result_capture.capture_workflow(
+        "convivy/widget", "ci.yml", "widget", "2026-10-01T00:00:00Z", "ghs_x", "sig_tok",
+        fetcher=fetcher_returning([run]), poster=store.post_signal,
+        jobs_fetcher=jobs_fetcher, deadline=-1.0)
+    assert tally["created"] == 1
+    assert tally["errors"] == 0
+    assert seen_deadlines == [-1.0], (
+        "capture_workflow's own deadline must reach the jobs fetch so a "
+        "slow jobs fetch across many runs cannot spend the pass's whole "
+        "posting budget before anything posts")
+
+
+def test_capture_reruns_rerun_signal_carries_timing_from_its_own_attempt_s_jobs(
+        ci_result_capture):
+    """The re-run case round 2 fixes: the completed re-run's signal must
+    carry timing fetched for THAT attempt (`run_attempt=2`), never the
+    run's first attempt — on origin/main `jobs_fetcher` is called with no
+    `run_attempt` at all, so `captured_attempts` would read
+    `[("test-owner/test-repo", 42, "ghs_x")]` (3 positional args, no
+    attempt), not the 4-tuple asserted below, and this test errors with a
+    `TypeError` from the stub's own signature mismatch."""
+    since = "2026-10-08T00:00:00Z"
+    rerun = _run(run_id=42, created_at="2026-10-01T10:00:00Z", run_attempt=2,
+                updated_at="2026-10-08T01:00:00Z", run_started_at="2026-10-08T00:30:00Z")
+    jobs = [_job(job_id=10, completed_at="2026-10-08T00:45:00Z")]
+    captured_attempts = []
+
+    def fake_jobs(repo, run_id, run_attempt, token, **k):
+        captured_attempts.append((repo, run_id, run_attempt, token))
+        return jobs
+
+    store = _FakeSignalStore()
+    tally = ci_result_capture.capture_reruns(
+        "test-owner/test-repo", "ci.yml", "testproduct", since, "ghs_x", "sig_tok",
+        fetcher=fetcher_returning([rerun]), poster=store.post_signal, jobs_fetcher=fake_jobs)
+
+    assert tally["created"] == 1
+    assert tally["errors"] == 0
+    assert captured_attempts == [("test-owner/test-repo", 42, 2, "ghs_x")]
+    meta = store.rows["ci:testproduct:ci:42:2"]["meta"]
+    assert meta["started_at"] == "2026-10-08T00:30:00Z"
+    assert meta["completed_at"] == "2026-10-08T00:45:00Z"
+    assert meta["duration_s"] == 900
+
+
+def test_capture_reruns_a_failed_jobs_fetch_still_posts_the_signal_with_started_at_alone(
+        ci_result_capture, capsys):
+    """Modelled on `test_a_failed_jobs_fetch_still_posts_the_signal_with_started_at_alone`
+    for `capture_workflow`: a re-run's own completed attempt must not be
+    dropped over a jobs-fetch failure either, the same `_run_timing`
+    fallback `capture_workflow` already relies on."""
+    since = "2026-10-08T00:00:00Z"
+    rerun = _run(run_id=42, created_at="2026-10-01T10:00:00Z", run_attempt=2,
+                updated_at="2026-10-08T01:00:00Z", run_started_at="2026-10-08T00:30:00Z")
+
+    def failing_jobs(repo, run_id, run_attempt, token, **k):
+        raise ci_result_capture.CaptureError("boom")
+
+    store = _FakeSignalStore()
+    tally = ci_result_capture.capture_reruns(
+        "test-owner/test-repo", "ci.yml", "testproduct", since, "ghs_x", "sig_tok",
+        fetcher=fetcher_returning([rerun]), poster=store.post_signal, jobs_fetcher=failing_jobs)
+    assert tally["created"] == 1
+    assert tally["errors"] == 0, "a jobs-fetch failure must never fail the re-run batch"
+    meta = store.rows["ci:testproduct:ci:42:2"]["meta"]
+    assert meta["started_at"] == "2026-10-08T00:30:00Z"
+    assert "completed_at" not in meta
+    assert "duration_s" not in meta
+    assert "run 42" in capsys.readouterr().err
+
+
+def test_capture_reruns_an_in_flight_rerun_attempt_makes_no_jobs_call(ci_result_capture):
+    """Modelled on
+    `test_an_in_flight_run_s_marker_carries_no_timing_fields_and_makes_no_jobs_call`
+    for `capture_workflow`: a re-run attempt that has not completed has no
+    completion to time, so `capture_reruns` must never call `jobs_fetcher`
+    for it, only for the completed re-runs in `reruns`."""
+    calls = []
+
+    def spy_jobs(repo, run_id, run_attempt, token, **k):
+        calls.append(run_id)
+        return []
+
+    since = "2026-10-08T00:00:00Z"
+    attempt_2_running = _run(run_id=42, conclusion=None, run_attempt=2, status="in_progress",
+                             created_at="2026-10-01T10:00:00Z",
+                             run_started_at="2026-10-08T01:00:00Z",
+                             updated_at="2026-10-08T01:05:00Z")
+    run_started = real_datetime.datetime(2026, 10, 8, 1, 10, tzinfo=real_datetime.timezone.utc)
+    store = _FakeSignalStore()
+    tally = ci_result_capture.capture_reruns(
+        "test-owner/test-repo", "ci.yml", "testproduct", since, "ghs_x", "sig_tok",
+        fetcher=fetcher_returning([attempt_2_running]), poster=store.post_signal,
+        jobs_fetcher=spy_jobs, run_started=run_started)
+    assert tally["created"] == 1
+    meta = store.rows["ci:testproduct:ci:42:2:in-flight"]["meta"]
+    assert "started_at" not in meta
+    assert "completed_at" not in meta
+    assert "duration_s" not in meta
+    assert calls == [], "an in-flight re-run attempt must never trigger a jobs fetch"
+
+
+def test_an_in_progress_run_posts_an_in_flight_marker_and_holds_the_cursor_at_its_created_at(
+        ci_result_capture):
+    """**CQ-679 (issue_01M74DZB48QEQ8M4BX7ZW3T7NC) changes this from "not
+    posted" to "posted as an in-flight marker"** — on origin/main (before
+    this fix) `tally["created"] == 0` and `store.rows == {}` both hold, which
+    is the assertion pair this test replaces; after the fix a marker is
+    posted (`tally["created"] == 1`) so a reader joining by commit sees this
+    run's commit as still in flight instead of silence. The cursor-hold
+    invariant this test also pins is unchanged."""
     in_flight = _run(run_id=1, conclusion=None, status="in_progress",
                      created_at="2026-10-01T10:00:00Z")
     run_started = real_datetime.datetime(2026, 10, 1, 10, 30, tzinfo=real_datetime.timezone.utc)
@@ -854,8 +1373,10 @@ def test_an_in_progress_run_is_not_posted_and_holds_the_cursor_at_its_created_at
         "convivy/widget", "ci.yml", "widget", "2026-10-01T00:00:00Z", "ghs_x", "sig_tok",
         fetcher=fetcher_returning([in_flight]), poster=store.post_signal,
         run_started=run_started)
-    assert tally["created"] == 0
-    assert store.rows == {}
+    assert tally["created"] == 1
+    assert list(store.rows) == ["ci:widget:ci:1:in-flight"]
+    assert store.rows["ci:widget:ci:1:in-flight"]["refs"]["conclusion"] is None
+    assert "status" not in store.rows["ci:widget:ci:1:in-flight"]["meta"]
     assert tally["stale_pending"] == 0
     assert tally["next_since"] == "2026-10-01T10:00:00Z", (
         "the cursor must hold back to the in-flight run's own created_at, "
@@ -864,8 +1385,12 @@ def test_an_in_progress_run_is_not_posted_and_holds_the_cursor_at_its_created_at
 
 def test_an_in_flight_run_is_posted_once_a_later_poll_sees_it_complete(ci_result_capture):
     """The sequence the cursor design exists for: poll 1 sees the run still
-    running and holds the cursor at its created_at; poll 2, re-querying
-    from that exact cursor, sees it completed and posts it."""
+    running, posts its in-flight marker (CQ-679) and holds the cursor at its
+    created_at; poll 2, re-querying from that exact cursor, sees it
+    completed and posts the ordinary completion signal under a DIFFERENT
+    dedup_key — on origin/main before CQ-679 this marker does not exist and
+    `store.rows` is empty after poll 1; the first two assertions below are
+    what goes red there."""
     store = _FakeSignalStore()
     poll_1_started = real_datetime.datetime(2026, 10, 1, 10, 30, tzinfo=real_datetime.timezone.utc)
     in_flight = _run(run_id=1, conclusion=None, status="in_progress",
@@ -874,7 +1399,7 @@ def test_an_in_flight_run_is_posted_once_a_later_poll_sees_it_complete(ci_result
         "convivy/widget", "ci.yml", "widget", "2026-10-01T00:00:00Z", "ghs_x", "sig_tok",
         fetcher=fetcher_returning([in_flight]), poster=store.post_signal,
         run_started=poll_1_started)
-    assert store.rows == {}
+    assert list(store.rows) == ["ci:widget:ci:1:in-flight"]
     assert tally_1["errors"] == 0
 
     poll_2_started = real_datetime.datetime(2026, 10, 1, 10, 35, tzinfo=real_datetime.timezone.utc)
@@ -884,9 +1409,326 @@ def test_an_in_flight_run_is_posted_once_a_later_poll_sees_it_complete(ci_result
         "convivy/widget", "ci.yml", "widget", tally_1["next_since"], "ghs_x", "sig_tok",
         fetcher=fetcher_returning([now_complete]), poster=store.post_signal,
         run_started=poll_2_started)
-    assert tally_2["created"] == 1
-    assert len(store.rows) == 1
-    assert next(iter(store.rows))== "ci:widget:ci:1"
+    assert tally_2["created"] == 1, (
+        "the completion signal must land as its own row, not be dropped as "
+        "a duplicate of the in-flight marker's dedup_key")
+    assert len(store.rows) == 2
+    assert "ci:widget:ci:1" in store.rows
+    assert store.rows["ci:widget:ci:1"]["refs"]["conclusion"] == "success"
+
+
+# --- CQ-679: a commit with a newer run still running reads in flight --------
+#
+# issue_01M74DZB48QEQ8M4BX7ZW3T7NC. Measured on convivy/vivy#1538, head
+# b488c447: a draft-lint run of the tracked workflow completed (success) at
+# 04:07Z; the full-suite run on the same head, created at 04:10Z after the PR
+# left draft, was still running. Between 04:07Z and its own completion at
+# 04:29Z, the Library's `GET /signals/pr-state` read the lint run's `success`
+# as the commit's `ci_conclusion` — Deck drew the PR "Ready to merge" with a
+# live Merge button while the full suite was still in CI.
+#
+# This script cannot call the Library's real join (it lives in another
+# repository), so these tests pin what THIS script posts against the join
+# rule as `platform/contracts/library-protocol` states it: §3.2's `GET
+# /signals` filter table says `since` "is compared inclusively against
+# `produced_at` in UTC"; this module's own docstring (CQ-455) and
+# `library/decisions/0001-what-the-archives-keep-embed-and-move-cold`'s
+# `test-result` row both say the route "joins a PR's CI" / "CI conclusions,
+# joined to PRs" "by head commit" (`refs.commit`). A join that orders a
+# commit's `test-result` rows by `produced_at` and reads the newest needs,
+# from this script, a row for the still-running run whose `produced_at` is
+# newer than the already-completed run's — which is what the in-flight
+# marker (CQ-679) supplies.
+
+
+def test_two_runs_at_one_sha_the_in_flight_marker_posts_newer_than_the_completed_one(
+        ci_result_capture):
+    """The vivy#1538 shape: one commit, two runs of the tracked workflow —
+    one already completed, one still running. On origin/main before CQ-679
+    only the completed run's signal is posted; the second assertion below
+    (the marker row) is what goes red there, `KeyError` on
+    `store.rows["ci:widget:ci:2:in-flight"]`."""
+    head_sha = "abc1234567890abc1234567890abc1234567890"
+    lint = _run(run_id=1, conclusion="success", status="completed",
+               created_at="2026-11-11T04:04:00Z", updated_at="2026-11-11T04:07:00Z",
+               head_sha=head_sha)
+    full_suite = _run(run_id=2, conclusion=None, status="in_progress",
+                      created_at="2026-11-11T04:10:00Z", updated_at="2026-11-11T04:12:00Z",
+                      head_sha=head_sha)
+    store = _FakeSignalStore()
+    run_started = real_datetime.datetime(2026, 11, 11, 4, 30, tzinfo=real_datetime.timezone.utc)
+
+    tally = ci_result_capture.capture_workflow(
+        "convivy/widget", "ci.yml", "widget", "2026-11-11T00:00:00Z", "ghs_x", "sig_tok",
+        fetcher=fetcher_returning([lint, full_suite]), poster=store.post_signal,
+        run_started=run_started)
+
+    assert tally["errors"] == 0
+    lint_row = store.rows["ci:widget:ci:1"]
+    marker_row = store.rows["ci:widget:ci:2:in-flight"]
+    assert lint_row["refs"]["conclusion"] == "success"
+    assert lint_row["refs"]["commit"] == head_sha
+    assert marker_row["refs"]["conclusion"] is None
+    assert marker_row["refs"]["commit"] == head_sha
+    assert "status" not in marker_row["meta"]
+    assert marker_row["produced_at"] > lint_row["produced_at"], (
+        "a join that reads the newest test-result row per commit by "
+        "produced_at must prefer this marker over the already-completed "
+        "lint run's own, older signal")
+
+
+def test_the_in_flight_run_completing_posts_under_a_different_key_than_its_marker(
+        ci_result_capture):
+    """Continuing the scenario above: the full-suite run completes on a
+    later poll. Its completion signal must land as its own row — on
+    origin/main before CQ-679 there is no marker to collide with, so this
+    assertion cannot go red there; it is pinned here against a regression
+    where the marker's `dedup_key` loses its `:in-flight` suffix and starts
+    colliding with the completion signal's own, unsuffixed key, which would
+    drop the completion as the marker's duplicate and leave the commit
+    reading in flight forever — the production hazard CQ-679 names by name."""
+    head_sha = "abc1234567890abc1234567890abc1234567890"
+    full_suite_running = _run(run_id=2, conclusion=None, status="in_progress",
+                              created_at="2026-11-11T04:10:00Z",
+                              updated_at="2026-11-11T04:12:00Z", head_sha=head_sha)
+    store = _FakeSignalStore()
+    poll_1_started = real_datetime.datetime(2026, 11, 11, 4, 15, tzinfo=real_datetime.timezone.utc)
+    poll_1 = ci_result_capture.capture_workflow(
+        "convivy/widget", "ci.yml", "widget", "2026-11-11T00:00:00Z", "ghs_x", "sig_tok",
+        fetcher=fetcher_returning([full_suite_running]), poster=store.post_signal,
+        run_started=poll_1_started)
+    assert list(store.rows) == ["ci:widget:ci:2:in-flight"]
+
+    full_suite_done = _run(run_id=2, conclusion="success", status="completed",
+                           created_at="2026-11-11T04:10:00Z",
+                           updated_at="2026-11-11T04:29:00Z", head_sha=head_sha)
+    poll_2 = ci_result_capture.capture_workflow(
+        "convivy/widget", "ci.yml", "widget", poll_1["next_since"], "ghs_x", "sig_tok",
+        fetcher=fetcher_returning([full_suite_done]), poster=store.post_signal)
+
+    assert poll_2["created"] == 1, (
+        "the completion signal must not be dropped as a duplicate of the "
+        "in-flight marker's dedup_key")
+    assert set(store.rows) == {"ci:widget:ci:2:in-flight", "ci:widget:ci:2"}
+    assert store.rows["ci:widget:ci:2"]["refs"]["conclusion"] == "success"
+
+
+def test_an_in_flight_run_polled_twice_posts_one_in_flight_marker(ci_result_capture):
+    """A still-running run fetched on two separate passes (its own cursor
+    hold keeps it in the forward window both times) must post its marker
+    once, not once per poll — the dedup_key is stable across polls for the
+    same run attempt, and `capture_workflow` posts it every time it sees the
+    run, relying on that stability rather than tracking "already posted"
+    itself. On origin/main before CQ-679 no marker exists at all, so
+    `created_total == 1` below cannot go red there in the way this is
+    written; it is pinned as the idempotency half of the fix, alongside the
+    two tests above that pin the marker's existence and its distinct key."""
+    head_sha = "abc1234567890abc1234567890abc1234567890"
+    store = _FakeSignalStore()
+    poll_1_started = real_datetime.datetime(2026, 11, 11, 4, 15, tzinfo=real_datetime.timezone.utc)
+    poll_1_run = _run(run_id=5, conclusion=None, status="in_progress",
+                      created_at="2026-11-11T04:10:00Z",
+                      updated_at="2026-11-11T04:12:00Z", head_sha=head_sha)
+    tally_1 = ci_result_capture.capture_workflow(
+        "convivy/widget", "ci.yml", "widget", "2026-11-11T00:00:00Z", "ghs_x", "sig_tok",
+        fetcher=fetcher_returning([poll_1_run]), poster=store.post_signal,
+        run_started=poll_1_started)
+
+    poll_2_started = real_datetime.datetime(2026, 11, 11, 4, 25, tzinfo=real_datetime.timezone.utc)
+    poll_2_run = _run(run_id=5, conclusion=None, status="in_progress",
+                      created_at="2026-11-11T04:10:00Z",
+                      updated_at="2026-11-11T04:20:00Z", head_sha=head_sha)
+    tally_2 = ci_result_capture.capture_workflow(
+        "convivy/widget", "ci.yml", "widget", tally_1["next_since"], "ghs_x", "sig_tok",
+        fetcher=fetcher_returning([poll_2_run]), poster=store.post_signal,
+        run_started=poll_2_started)
+
+    created_total = tally_1["created"] + tally_2["created"]
+    assert created_total == 1, "the marker must be created once, not once per poll"
+    assert tally_2["duplicate"] == 1
+    assert list(store.rows) == ["ci:widget:ci:5:in-flight"]
+
+
+def test_a_lone_completed_run_posts_no_in_flight_marker(ci_result_capture):
+    """The regression check: a workflow with one completed run and nothing
+    still running behaves exactly as before CQ-679 — no marker, same tally
+    shape `test_capture_workflow_posts_one_signal_per_completed_run` already
+    pins. This does not go red on origin/main; it pins that the fix is
+    additive for the ordinary case."""
+    run = _run(run_id=1, conclusion="success", status="completed")
+    store = _FakeSignalStore()
+    tally = ci_result_capture.capture_workflow(
+        "convivy/widget", "ci.yml", "widget", "2026-10-01T00:00:00Z", "ghs_x", "sig_tok",
+        fetcher=fetcher_returning([run]), poster=store.post_signal)
+    assert tally["created"] == 1
+    assert tally["errors"] == 0
+    assert list(store.rows) == ["ci:widget:ci:1"]
+    assert not any(key.endswith(":in-flight") for key in store.rows)
+
+
+# --- CQ-679 round 1: the Library's join orders by produced_at, which must --
+# --- itself be ordered by run_started_at, not updated_at --------------------
+#
+# issue_01M74DZB48QEQ8M4BX7ZW3T7NC, revision round 1. The marker fix above
+# (CQ-679) posted a row for an in-flight run so the commit would not read an
+# older, already-completed run's conclusion — but it carried `produced_at`
+# from `updated_at` (CQ-533's choice), and `updated_at` is a completed run's
+# own completion time while an in-flight run's `updated_at` is only its last
+# poll's touch time. That lets a newer-STARTED run's marker lose to an OLDER
+# run that happens to COMPLETE later — the hole this revision closes by
+# ordering `produced_at` on `run_started_at` instead (see the module
+# docstring's "CQ-679 ROUND 1" section).
+
+
+def _library_winning_conclusion(rows):
+    """*rows* are `POST /signals` bodies this module produced, in the order
+    they were posted to the Archives — each row's own position in *rows*
+    stands in for both the Library's `ingested_at` (later position, later
+    ingestion) and its row `id` (which grows in the same direction), since
+    every row below is posted through a fresh call and nothing here needs
+    finer resolution than posting order. Models the Library's own join for
+    `GET /signals/pr-state`, as reported to the Bosun (`app.py`'s
+    `_pr_ci_for_page`, the Library confirmed at library 9d266ed): one `test-result` row
+    per commit survives
+
+        ROW_NUMBER() OVER (PARTITION BY commit
+                           ORDER BY produced_at DESC NULLS LAST,
+                                    ingested_at DESC, id DESC) = 1
+
+    Every call below posts rows for one commit, so the partition itself is
+    a no-op; this returns the surviving row's own `refs.conclusion`."""
+    def sort_key(indexed_row):
+        position, row = indexed_row
+        produced_at = row.get("produced_at")
+        # NULLS LAST under a DESC order means a null sorts as the smallest
+        # value, never the winner over a real timestamp.
+        return (produced_at is not None, produced_at or "", position, position)
+    _, winner = max(enumerate(rows), key=sort_key)
+    return winner["refs"]["conclusion"]
+
+
+def test_library_join_vivy_1538_order_reads_null_while_the_newer_run_is_in_flight(
+        ci_result_capture):
+    """The production shape CQ-679 measured on convivy/vivy#1538: run A
+    (draft lint) starts first and completes; run B (the full suite),
+    started later on the same commit, is still in flight when A's
+    completion lands in the Archives. The join must read this commit's
+    `ci_conclusion` as null (in flight) — B is the newer-STARTED run, so
+    its marker must outrank A's completion by `produced_at`."""
+    head_sha = "cafe1234567890cafe1234567890cafe1234567"
+    run_a = _run(run_id=101, conclusion="success", status="completed",
+                created_at="2026-11-11T04:04:00Z", run_started_at="2026-11-11T04:04:00Z",
+                updated_at="2026-11-11T04:07:00Z", head_sha=head_sha)
+    run_b = _run(run_id=102, conclusion=None, status="in_progress",
+                created_at="2026-11-11T04:05:00Z", run_started_at="2026-11-11T04:05:00Z",
+                updated_at="2026-11-11T04:06:00Z", head_sha=head_sha)
+    rows = [
+        ci_result_capture.signal_from_run(run_a, "widget", "ci"),
+        ci_result_capture.in_flight_signal_from_run(run_b, "widget", "ci"),
+    ]
+    assert _library_winning_conclusion(rows) is None
+
+
+def test_library_join_reverse_posting_order_still_reads_null(ci_result_capture):
+    """Same two runs as the test above, posted in the OPPOSITE order — B's
+    marker lands in the Archives first, A's completion lands after it. The
+    winner must not flip: ordering by `run_started_at` means posting order
+    never decides this, only which run started later.
+
+    **This is the assertion that goes red on origin/main (abc725167).**
+    There, `produced_at` is each run's own `updated_at`: A's later
+    COMPLETION time (04:07) outranks B's earlier in-flight TOUCH time
+    (04:06) regardless of posting order, so the join reads `'success'`
+    instead of `None` — proven by copying `bin/ci-result-capture` aside,
+    reverting `signal_from_run`'s `produced_at` to `updated_at`, and running
+    this test against that copy (see the PR body)."""
+    head_sha = "cafe1234567890cafe1234567890cafe1234567"
+    run_a = _run(run_id=101, conclusion="success", status="completed",
+                created_at="2026-11-11T04:04:00Z", run_started_at="2026-11-11T04:04:00Z",
+                updated_at="2026-11-11T04:07:00Z", head_sha=head_sha)
+    run_b = _run(run_id=102, conclusion=None, status="in_progress",
+                created_at="2026-11-11T04:05:00Z", run_started_at="2026-11-11T04:05:00Z",
+                updated_at="2026-11-11T04:06:00Z", head_sha=head_sha)
+    rows = [
+        ci_result_capture.in_flight_signal_from_run(run_b, "widget", "ci"),
+        ci_result_capture.signal_from_run(run_a, "widget", "ci"),
+    ]
+    assert _library_winning_conclusion(rows) is None
+
+
+def test_library_join_the_full_suite_completing_wins_and_is_not_deduplicated_away(
+        ci_result_capture):
+    """Continuing the vivy#1538 shape: B completes. Its own completion
+    signal TIES its earlier in-flight marker on `produced_at` (same
+    attempt, same `run_started_at`) and wins the join's own
+    `ingested_at DESC` tiebreak because it is posted — and so ingested —
+    after the marker, never because of a difference in `produced_at`
+    itself. The completion must also not be the marker's own row under a
+    different key: both must coexist (CQ-679's `dedup_key` suffix), or the
+    completion would have been dropped as the marker's own duplicate and
+    never reached the Archives to win anything."""
+    head_sha = "cafe1234567890cafe1234567890cafe1234567"
+    run_a = _run(run_id=101, conclusion="success", status="completed",
+                created_at="2026-11-11T04:04:00Z", run_started_at="2026-11-11T04:04:00Z",
+                updated_at="2026-11-11T04:07:00Z", head_sha=head_sha)
+    run_b_running = _run(run_id=102, conclusion=None, status="in_progress",
+                        created_at="2026-11-11T04:05:00Z", run_started_at="2026-11-11T04:05:00Z",
+                        updated_at="2026-11-11T04:06:00Z", head_sha=head_sha)
+    run_b_done = _run(run_id=102, conclusion="failure", status="completed",
+                      created_at="2026-11-11T04:05:00Z", run_started_at="2026-11-11T04:05:00Z",
+                      updated_at="2026-11-11T04:29:00Z", head_sha=head_sha)
+    rows = [
+        ci_result_capture.signal_from_run(run_a, "widget", "ci"),
+        ci_result_capture.in_flight_signal_from_run(run_b_running, "widget", "ci"),
+        ci_result_capture.signal_from_run(run_b_done, "widget", "ci"),
+    ]
+    assert rows[1]["dedup_key"] != rows[2]["dedup_key"], (
+        "the marker and the completion must post under different keys, or "
+        "the completion would be dropped as the marker's own duplicate")
+    assert rows[1]["produced_at"] == rows[2]["produced_at"], (
+        "a run's own marker and its own completion must tie on produced_at "
+        "(same attempt, same run_started_at)")
+    assert _library_winning_conclusion(rows) == "failure"
+
+
+def test_library_join_a_rerun_in_flight_then_complete_never_reads_the_stale_attempt(
+        ci_result_capture):
+    """A run that fails and is re-run (CQ-533's own `run_attempt` shape):
+    attempt 1 completes `failure`; attempt 2, re-run, starts later —
+    GitHub resets `run_started_at` on re-run, same as `run_attempt` — and
+    is still in flight. The join must read null while attempt 2 runs,
+    never falling back to attempt 1's stale `failure`; once attempt 2
+    completes, the join must read ITS conclusion."""
+    head_sha = "cafe1234567890cafe1234567890cafe1234567"
+    attempt_1 = _run(run_id=200, run_attempt=1, conclusion="failure", status="completed",
+                     created_at="2026-11-11T05:00:00Z", run_started_at="2026-11-11T05:00:00Z",
+                     updated_at="2026-11-11T05:03:00Z", head_sha=head_sha)
+    attempt_2_running = _run(run_id=200, run_attempt=2, conclusion=None, status="in_progress",
+                             created_at="2026-11-11T05:00:00Z",
+                             run_started_at="2026-11-11T05:10:00Z",
+                             updated_at="2026-11-11T05:10:30Z", head_sha=head_sha)
+    rows = [
+        ci_result_capture.signal_from_run(attempt_1, "widget", "ci"),
+        ci_result_capture.in_flight_signal_from_run(attempt_2_running, "widget", "ci"),
+    ]
+    assert _library_winning_conclusion(rows) is None
+
+    attempt_2_done = _run(run_id=200, run_attempt=2, conclusion="success", status="completed",
+                          created_at="2026-11-11T05:00:00Z",
+                          run_started_at="2026-11-11T05:10:00Z",
+                          updated_at="2026-11-11T05:20:00Z", head_sha=head_sha)
+    rows.append(ci_result_capture.signal_from_run(attempt_2_done, "widget", "ci"))
+    assert _library_winning_conclusion(rows) == "success"
+
+
+def test_library_join_a_lone_completed_run_is_unaffected(ci_result_capture):
+    """A workflow with exactly one completed run and nothing else on the
+    commit — the ordinary case, unaffected by this fix: the join reads
+    that run's own conclusion."""
+    head_sha = "cafe1234567890cafe1234567890cafe1234567"
+    run = _run(run_id=301, conclusion="success", status="completed", head_sha=head_sha)
+    rows = [ci_result_capture.signal_from_run(run, "widget", "ci")]
+    assert _library_winning_conclusion(rows) == "success"
 
 
 def test_a_stale_pending_run_is_reported_and_stops_holding_the_cursor(ci_result_capture, capsys):
@@ -1005,17 +1847,19 @@ def test_a_run_that_fails_then_passes_on_a_rerun_yields_two_test_result_rows(
     goes red there, reading `second["duplicate"] == 1` instead, and
     `store.rows` holds only the failing row.
 
-    The two `produced_at` assertions are security-reviewer round 1: before
-    that fix both rows read the run's `created_at`, identical across a
-    rerun, so `rows[0]["produced_at"] < rows[1]["produced_at"]` is the line
-    that goes red there, reading two identical values instead of a strict
-    order."""
+    The two `produced_at` assertions were security-reviewer round 1 against
+    `created_at` (CQ-533); `produced_at` is now `run_started_at` (CQ-679
+    round 1, which GitHub also resets on re-run, so attempt 2's own,
+    distinct `run_started_at` below still keeps
+    `rows[0]["produced_at"] < rows[1]["produced_at"]` a strict order rather
+    than the two identical values a regression to `created_at` would give."""
     head_sha = "abc1234567890abc1234567890abc1234567890"
     attempt_1 = _run(run_id=42, conclusion="failure", run_attempt=1,
                      created_at="2026-10-01T10:00:00Z",
                      updated_at="2026-10-01T10:05:00Z", head_sha=head_sha)
     attempt_2 = _run(run_id=42, conclusion="success", run_attempt=2,
                      created_at="2026-10-01T10:00:00Z",
+                     run_started_at="2026-10-01T10:30:00Z",
                      updated_at="2026-10-01T11:00:00Z", head_sha=head_sha)
     store = _FakeSignalStore()
 
@@ -1047,17 +1891,19 @@ def test_a_run_that_passes_then_fails_on_a_rerun_yields_two_test_result_rows(
     issue_01M5FM5NFRPHFJVD8XFK85ABHP).** Attempt 1 passes; a later, manually
     triggered re-run (attempt 2) fails — the direction the task brief calls
     out by name, "a row that says green when the run was red." Before the
-    `produced_at` fix both rows read the run's `created_at`, identical
-    across a rerun, so a reader ordering same-run rows by `produced_at`
-    could not tell the stale passing row from the true failing one —
-    `rows[0]["produced_at"] < rows[1]["produced_at"]` is the line that goes
-    red there, reading two identical values instead of a strict order."""
+    `produced_at` fix (CQ-533, against `created_at`) both rows read the
+    run's `created_at`, identical across a rerun; `produced_at` is now
+    `run_started_at` (CQ-679 round 1), which GitHub also resets on
+    re-run, so attempt 2's own, distinct `run_started_at` below keeps
+    `rows[0]["produced_at"] < rows[1]["produced_at"]` a strict order a
+    reader can tell the stale passing row from the true failing one by."""
     head_sha = "abc1234567890abc1234567890abc1234567890"
     attempt_1 = _run(run_id=43, conclusion="success", run_attempt=1,
                      created_at="2026-10-02T10:00:00Z",
                      updated_at="2026-10-02T10:05:00Z", head_sha=head_sha)
     attempt_2 = _run(run_id=43, conclusion="failure", run_attempt=2,
                      created_at="2026-10-02T10:00:00Z",
+                     run_started_at="2026-10-02T10:30:00Z",
                      updated_at="2026-10-02T12:00:00Z", head_sha=head_sha)
     store = _FakeSignalStore()
 
@@ -1155,12 +2001,18 @@ def test_a_sustained_429_s_cursor_is_bounded_by_an_earlier_in_flight_run(
     in-flight watermark rule still wins, per the module docstring's
     cursor-invariants section: the cursor is never later than the earliest
     run still running. On origin/main this does not hold either, for the
-    same reason as the test above."""
+    same reason as the test above.
+
+    The `results` iterator carries a fourth value for the in-flight run's
+    own marker post (CQ-679), posted after the completed batch's 429 stops
+    it — without that fourth value this raises `StopIteration` instead of
+    reaching either assertion, which is not the failure this test means to
+    pin, so it is not read as this test's own red-before-the-fix evidence."""
     completed = [_run(run_id=i, created_at=f"2026-10-01T10:0{i}:00Z") for i in range(5)]
     in_flight = _run(run_id=99, conclusion=None, status="in_progress",
                      created_at="2026-10-01T10:01:30Z")  # between runs[1] and runs[2]
     runs = completed + [in_flight]
-    results = iter(["created", "duplicate", "error:429"])
+    results = iter(["created", "duplicate", "error:429", "created"])
     run_started = real_datetime.datetime(2026, 10, 1, 10, 30, tzinfo=real_datetime.timezone.utc)
 
     def poster(payload, *, tok=None, timeout=None, deadline=None, sleep=None):

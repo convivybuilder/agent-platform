@@ -8,13 +8,14 @@ name: ci
 #
 # Where the jobs run: `changes`, `lint`, `python`, and the bash job's Linux
 # fallback run on the self-hosted ci1 pool (the `convivy-linux` scale set). The
-# bash job's macOS run is on the self-hosted `convivy-macos-bash` runner
-# (the self-hosted runner on the Mac Studio, label `convivy-macos-bash:custom`,
-# registered 2026-10-07 — CQ-417), not a GitHub-hosted macOS
-# runner: the hosted macOS minutes bill at 10x Linux and this one job was
-# ~80% of the org's hosted Actions spend (195 min 2026-10-06, 271 by
-# mid-morning 2026-10-07). Runner setup and the cutover order are in
-# platform/runbooks/standing-up-the-linux-ci-box (step 10).
+# bash job's macOS run is in a throwaway CI VM on the Mac Studio, whose
+# runners are registered just-in-time with the labels `self-hosted`, `macOS`,
+# `convivy-macos` (the knowledge runbook on running macOS CI in VMs, step 8),
+# not a GitHub-hosted macOS runner: the hosted macOS minutes bill at 10x Linux and
+# this one job was ~80% of the org's hosted Actions spend (195 min
+# 2026-10-06, 271 by mid-morning 2026-10-07). Runner setup and the cutover
+# order for the Linux pool are in platform/runbooks/standing-up-the-linux-ci-box
+# (step 10).
 
 #
 # `ready_for_review` is listed explicitly because it is NOT one of the default
@@ -43,24 +44,52 @@ permissions:
   # skip.
   actions: read
 
-# Supersede in-flight runs for the same ref; only the newest commit is worth
-# testing. This matters more here than elsewhere because the macOS job below
-# bills at 10x the Linux rate, and GitHub does not bill the Linux jobs, which
-# run on ci1 — a five-runner pool every Convivy repo shares. On 2026-10-10
-# ~08:00 UTC all five were running this workflow's `python` job, three of
-# them main pushes already superseded by a later merge, and twenty
-# knowledge-repo runs queued over 25 minutes behind them.
+# Cancel a superseded pull-request run; never cancel a push-to-main run.
 #
-# The group key carries the event name as well as the ref so a push and a
-# pull_request can never land in the same group, even when a PR's branch is
-# itself named `refs/heads/main` (`head_ref` is then the literal string
-# `refs/heads/main`, identical to `github.ref` on a push to main). Within a
-# group, a newer push or synchronize cancels an older run still in
-# progress. Nothing reads a superseded run's result, because every gate
-# reads a PR head's check-runs by sha (2026-10-10).
+# The pull-request half keeps the reason recorded on 2026-10-10: at ~08:00
+# UTC all five runners in the shared self-hosted Linux pool (ci1) were
+# running this workflow's `python` job, and three of those five were
+# main-push runs already superseded by a later merge, with twenty
+# knowledge-repo runs queued over 25 minutes behind them. A superseded
+# pull-request run's result is never read afterward: a newer commit's run
+# replaces it as the PR head's own check, by sha.
+#
+# This change gives up the main-push half of that saving on purpose: a
+# main-push run is no longer cancelled, because a release pin needs its
+# result, and the tree-skip paragraph below says what that costs.
+#
+# A push run's result IS read after the run ends: a release build pins
+# agent-platform to a merge commit on main and requires that exact commit's
+# own check-runs to have passed. On 2026-11-07 the pin was merge commit
+# 873b2a237, and every check on it reads cancelled at 06:59 MST because the
+# next merge's push landed in the same group with cancel-in-progress: true —
+# there is no later commit whose run can stand in for it, since the pin
+# names that one sha. So cancel-in-progress is false for push.
+#
+# The group key also changes for push, to github.sha rather than the ref.
+# Under GitHub's default `queue: single` (GitHub Actions docs, "Control the
+# concurrency of workflows and jobs"), a concurrency group holds at most one
+# pending run, and a newly queued run cancels that pending run regardless of
+# cancel-in-progress: a third run queued into a group would still cancel the
+# second run's still-pending slot even with cancel-in-progress: false, so
+# three merges landing close together would still cancel the middle
+# commit's run under a ref-keyed group. Keying push by sha gives every push
+# to main its own group, so no push run ever shares a group with another
+# push run to be cancelled by it.
+#
+# What a push now costs the shared pool: scripts/ci/ci-tree-skip-decide's own
+# measurement (2026-09-23) found 18 of the last 30 merge commits carried the
+# same git tree as the PR head that produced them. The `changes` job's
+# tree-skip step detects that case and skips the real test steps in the
+# `python`, `bash` and `swift` jobs (the `bash` job also skips onto the
+# Linux runner, never booting a CI VM slot) — on those merges a push costs
+# about what a docs-only PR costs. A merge whose tree differs still runs the
+# full suite, booting a CI VM slot; since every push now keeps its own
+# group, and with one slot loaded today, a burst of such merges queues for
+# that slot instead of losing a run to cancellation.
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.head_ref || github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name }}-${{ (github.event_name == 'push' && github.sha) || github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # Does this PR touch anything that is not documentation? Seconds on the Linux
@@ -239,7 +268,7 @@ jobs:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.11" # matches bin/agentctl's `#!/usr/bin/env python3.11`
+          python-version: "3.11" # arbitrary: ruff parses bin/ scripts without running them, so any python3 works here; pinned to match the other jobs' floor
       - run: pip install ruff
       - name: ruff (whole tree, including bin/ and scripts/ci/ scripts)
         # `ruff check .` collects `*.py` ONLY, so every script in bin/ — which is
@@ -295,7 +324,7 @@ jobs:
       - uses: actions/setup-python@v6
         if: (github.event_name != 'pull_request' || needs.changes.outputs.code == 'true') && needs.changes.outputs.tree_skip != 'true'
         with:
-          python-version: "3.11" # matches bin/agentctl's `#!/usr/bin/env python3.11`
+          python-version: "3.11" # the oldest version bin/ scripts' sys.version_info startup check accepts; this job's pytest run invokes them directly
       # The Linux runner's image has no Node, and tests/test_session_view.py's
       # @needs_node tests skip silently without one. GitHub's hosted image ships
       # Node 22, so pin the same major here.
@@ -346,6 +375,20 @@ jobs:
           else
             sudo apt-get update && sudo apt-get install -y bubblewrap
           fi
+      # test_a_library_signed_person_commit_is_accepted and its four siblings
+      # in tests/test_kb_audit.py (platform/decisions/0104) build a real git
+      # SSH-signed commit with `ssh-keygen`. The Linux runner's image has
+      # none. Same root-vs-sudo split as the npx/zsh/bubblewrap steps above;
+      # apt-get is this image's package manager.
+      - name: install openssh-client (for the real git SSH-signed commit tests)
+        if: (github.event_name != 'pull_request' || needs.changes.outputs.code == 'true') && needs.changes.outputs.tree_skip != 'true'
+        run: |
+          set -euo pipefail
+          if [ "$(id -u)" -eq 0 ]; then
+            apt-get update && apt-get install -y openssh-client
+          else
+            sudo apt-get update && sudo apt-get install -y openssh-client
+          fi
       # PR #1111: the three real-bwrap tests failed here with "bwrap: setting
       # up uid map: Permission denied" — bwrap ran but this runner refuses
       # the unprivileged user namespace it needs. Diagnoses why and tries
@@ -387,21 +430,20 @@ jobs:
   # hosted Actions spend (195 min 2026-10-06, 271 by mid-morning 2026-10-07).
   # SKIPPING THE STEPS IS NOT ENOUGH HERE, WHICH MAKES THIS JOB THE WHOLE POINT.
   # The bash suite finishes in ~15 seconds, so its cost is not the work — it is
-  # that the macOS runner spins at all. There is only the one self-hosted mac
-  # runner, so a docs-only PR that still booted it would queue behind (or
-  # block) whatever real bash-job run was already using it. Gating the steps
-  # alone would not avoid that.
+  # that a macOS CI VM slot spins at all. With one slot loaded today, a
+  # docs-only PR that still booted it would queue a real bash-job run behind
+  # a slot doing nothing. Gating the steps alone would not avoid that.
   #
   # So swap the RUNNER instead. On a docs-only PR the job runs on the Linux
-  # runner with every step skipped: same job name, real SUCCESS, the shared
-  # self-hosted mac runner never touched.
-  # When any code changed it runs on the self-hosted mac runner exactly as
-  # before. `runs-on` takes an expression, and `needs.changes` is resolved
-  # before the runner is chosen — which is why `changes` had to be its own job.
+  # runner with every step skipped: same job name, real SUCCESS, no macOS CI
+  # VM slot booted for it.
+  # When any code changed it runs in a CI VM slot. `runs-on` takes an
+  # expression, and `needs.changes` is resolved before the runner is chosen —
+  # which is why `changes` had to be its own job.
   #
   # A tree-equality push skip (see the `changes` job) gets the SAME Linux
   # swap, for the same reason: skipping only the steps would still tie up the
-  # one self-hosted mac runner for a run whose result is already known.
+  # loaded CI VM slot for a run whose result is already known.
   # `tree_skip` is only ever 'true' on a push (the step that sets it only runs
   # there), so folding it into this docs-only ternary needs no separate
   # event-name check.
@@ -413,31 +455,91 @@ jobs:
   # single-string branches are written as JSON text and the whole thing
   # decoded once at the end).
   #
-  # The self-hosted runner on the Mac Studio carries exactly one label,
-  # `convivy-macos-bash:custom` —
-  # `gh api repos/convivy/agent-platform/actions/runners` confirmed no default
+  # History: the self-hosted runner on the Mac Studio this job used to run on
+  # carried exactly one label, `convivy-macos-bash:custom` — `gh api
+  # repos/convivy/agent-platform/actions/runners` confirmed no default
   # `self-hosted` or `macOS` label on it, because it was registered with that
   # one label on purpose. GitHub only assigns a job to a runner carrying every
   # requested label, so requesting `self-hosted` or `macOS` alongside it left
   # the bash job queued forever against an online, idle runner (CQ-417 revise,
-  # queued since 2026-10-07 20:10 UTC on commit e6ef9777). Request only the
-  # label the runner actually carries.
+  # queued since 2026-10-07 20:10 UTC on commit e6ef9777). That lesson is why
+  # the move to the CI VM slots (the knowledge runbook on running macOS CI in
+  # VMs, step 8) requests their exact three labels below — `self-hosted`, `macOS`,
+  # `convivy-macos` — rather than a subset or a superset: the labels
+  # requested must match the runner's own labels exactly, in either
+  # direction, or the job queues forever against an online, idle runner.
   bash:
     needs: changes
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
-    # /bin/bash on the self-hosted mac runner is 3.2.57 — faithful to the
-    # mini (ARCH-082), confirmed each run by the "runner identity" step below.
-    # The Linux fallback never runs a bash step, so its bash 5.x is never
-    # exercised and the 3.2 guarantee is untouched.
-    runs-on: ${{ fromJSON((github.event_name == 'pull_request' && needs.changes.outputs.code == 'false' && '"convivy-linux"') || (needs.changes.outputs.tree_skip == 'true' && '"convivy-linux"') || '"convivy-macos-bash"') }}
+    # /bin/bash in the CI VM is also 3.2.57 — the VM base image carries the
+    # same /bin/bash build as the host (ARCH-082), confirmed each run by the
+    # "runner identity" step below. The Linux fallback never runs a bash
+    # step, so its bash 5.x is never exercised and the 3.2 guarantee is
+    # untouched.
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' && needs.changes.outputs.code == 'false' && '"convivy-linux"') || (needs.changes.outputs.tree_skip == 'true' && '"convivy-linux"') || '["self-hosted","macOS","convivy-macos"]') }}
     steps:
-      # persist-credentials: false — this job now runs on a self-hosted
-      # runner whose work directory persists between jobs (unlike a
-      # GitHub-hosted runner's throwaway VM), so a checkout that left the
-      # GITHUB_TOKEN in .git/config would leave it sitting on disk for
-      # whatever job lands in that same directory next. clean: true is
-      # actions/checkout's own default; named explicitly so a persistent
-      # work directory reads as an intentional choice, not an oversight.
+      # The VM boots from a Tart clone that is deleted when the job ends, so
+      # a workflow edit that runs pull-request code here must not be able to
+      # reach the host it ran on. Checks the default gateway (the VM's only
+      # route to the host), refuses if a global IPv6 address is present (this
+      # check does not probe it), and probes a fixed sample of host ports for
+      # the block — not every port, so it catches that sample's ports going
+      # unblocked, not a new listener elsewhere or a path to the LAN or
+      # tailnet. Must stay the job's first step: nothing but the PR merge
+      # decision stops a later edit to this workflow from moving or deleting
+      # it ahead of itself (the knowledge runbook on running macOS CI in VMs).
+      #
+      # Gated on the runner's own name, not only on the VM-branch event
+      # condition below, because the rollback this runbook names is setting
+      # `runs-on`'s macOS branch back to "convivy-macos-bash" (the host
+      # runner) as its one edit. Without this clause, that rollback would
+      # run a check that assumes it is inside a VM clone on the host itself,
+      # where the gateway is the real router and the sampled ports answer
+      # for real — every job would fail. The VM job loop names every VM
+      # runner `ci-<slot>-<epoch>` (ci/macos-vm/convivy-ci-job-loop,
+      # `_clone_name`); the host runner's name does not start with `ci-`.
+      #
+      # This gate fails open: if VM runners stopped being named `ci-…`, this
+      # check would silently skip rather than fail. The matching gate on the
+      # restored probe step below fails safe instead — a runner whose name
+      # it does not recognise (the VM job loop renamed, say) still runs the
+      # probe. Renaming either prefix takes a change to the job loop's
+      # `_clone_name`, whose review is the control; the test pins the `ci-`
+      # prefix on both sides.
+      - name: CI VM must not reach its host
+        if: (github.event_name != 'pull_request' || needs.changes.outputs.code == 'true') && needs.changes.outputs.tree_skip != 'true' && startsWith(runner.name, 'ci-')
+        run: |
+          gw=$(route -n get default | awk '/gateway/{print $2}')
+          [ -n "$gw" ] || { echo '::error::No default gateway in the VM; the host check cannot run.' >&2; exit 1; }
+          v6=$(ifconfig | awk '$1=="inet6" && $2 !~ /^fe80:/ && $2 != "::1" {print $2}')
+          if [ -n "$v6" ]; then
+            echo "::error::The VM holds IPv6 address $v6, which this check does not probe; stop the slots and rerun step 5's IPv6 probes, and record whether the address came from a Tart or softnet upgrade, before changing this check." >&2
+            exit 1
+          fi
+          for p in 7000 5000 49153 443 39430 41819 22 5900; do
+            rc=0; c=$(curl -s -o /dev/null -w '%{time_connect}' --connect-timeout 3 -m 5 "http://$gw:$p/") || rc=$?
+            if [ "$rc" -ne 28 ] || [ "$c" != "0.000000" ]; then
+              echo "::error::Reaching the host at $gw:$p gave curl exit $rc, connect time $c; the VM isolation has failed." >&2
+              exit 1
+            fi
+          done
+      # A run cancelled on 2026-11-10 left entries in this persistent
+      # workspace whose names are test failure output, with nested
+      # components below them; their full paths are longer than
+      # actions/checkout's own delete or `git clean -ffdx` can remove, so
+      # checkout failed with ENAMETOOLONG on every later run on this runner.
+      # Clear the workspace before checkout, with a tool that walks
+      # directories (BSD find's fts, on macOS) rather than building whole
+      # paths. Needs nothing from the repository, so it runs before checkout.
+      # Harmless, and now unnecessary, in the VM: each job boots a fresh
+      # clone, so there is never a previous run's leftovers to clear.
+      - name: empty the workspace (clears entries from a cancelled run whose paths are too long for checkout's own delete — see step comment)
+        run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+      # persist-credentials: false — kept from when this job ran on the host
+      # runner, whose work directory persisted between jobs; harmless in the
+      # VM, whose clone (GITHUB_TOKEN in .git/config included) is deleted
+      # when the job ends regardless. clean: true is actions/checkout's own
+      # default; named explicitly so this reads as an intentional choice.
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
@@ -446,11 +548,33 @@ jobs:
         if: needs.changes.outputs.tree_skip == 'true'
         run: |
           echo "Skipped: merge commit ${{ github.sha }} has the same tree as PR #${{ needs.changes.outputs.skip_pr }} head ${{ needs.changes.outputs.skip_head }}, whose run ${{ needs.changes.outputs.skip_run_url }} passed." >> "$GITHUB_STEP_SUMMARY"
-      - name: runner identity (confirms this ran on the self-hosted runner on the Mac Studio, not a hosted runner)
+      - name: runner identity (prints the runner's name and /bin/bash version)
         if: (github.event_name != 'pull_request' || needs.changes.outputs.code == 'true') && needs.changes.outputs.tree_skip != 'true'
         run: |
           echo "runner name: $RUNNER_NAME"
           /bin/bash --version
+      # The CI VM's base image carries no python3.11, which the installer
+      # tests' venvs need (test_reviewer_lock.sh and test_requirements_lock.sh
+      # build a real `python3.11 -m venv`); the host runner has Homebrew's
+      # python3.11, which is why those pass there. Installed in this step
+      # rather than baked into the image: an image change needs an operator
+      # at the console, and a step reverts in this same file. Gated the same
+      # way as the other VM-only steps above, so a rollback to the host
+      # runner leaves its own python3.11 in use untouched.
+      - name: install Python 3.11 in the CI VM (test_reviewer_lock.sh and test_requirements_lock.sh build a real `python3.11 -m venv`)
+        if: (github.event_name != 'pull_request' || needs.changes.outputs.code == 'true') && needs.changes.outputs.tree_skip != 'true' && startsWith(runner.name, 'ci-')
+        # Pinned to a full commit SHA, unlike the other jobs' setup-python@v6: this
+        # step installs an interpreter into the CI VM that runs pull-request code
+        # next to the host, and the CI VM runbook asks for a full-SHA pin there.
+        # The other jobs' tag pins are unchanged by this PR.
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.11"
+      - name: python3.11 resolves on PATH in the CI VM
+        if: (github.event_name != 'pull_request' || needs.changes.outputs.code == 'true') && needs.changes.outputs.tree_skip != 'true' && startsWith(runner.name, 'ci-')
+        run: |
+          command -v python3.11
+          python3.11 --version
       - name: bash lint (syntax + ARCH-082 bash-4 guard)
         if: (github.event_name != 'pull_request' || needs.changes.outputs.code == 'true') && needs.changes.outputs.tree_skip != 'true'
         run: /bin/bash tests/bash/lint.sh
@@ -468,8 +592,17 @@ jobs:
         env:
           SKIP_INSTALLER_TESTS: ${{ needs.changes.outputs.installer_tests == 'false' && 'true' || '' }}
         run: /bin/bash tests/bash/run.sh
+      # scripts/ci/runner-isolation-probe.sh (CQ-417) checks that the host
+      # runner account ap-runner cannot reach the operator's data or other
+      # services' unauthenticated data. It cannot pass in the VM, which has
+      # no operator home for it to check against, so it is gated on the
+      # runner name (see "CI VM must not reach its host" above) rather than
+      # dropped: setting `runs-on`'s macOS branch back to
+      # "convivy-macos-bash" restores it with no other edit, because the
+      # restored runner's name does not start with `ci-` and the clause
+      # below then evaluates true.
       - name: runner isolation probe (CQ-417 — confirms ap-runner cannot reach the operator's data or other services' unauthenticated data)
-        if: (github.event_name != 'pull_request' || needs.changes.outputs.code == 'true') && needs.changes.outputs.tree_skip != 'true'
+        if: (github.event_name != 'pull_request' || needs.changes.outputs.code == 'true') && needs.changes.outputs.tree_skip != 'true' && !startsWith(runner.name, 'ci-')
         # OPERATOR_HOME is a repository variable (Settings > Secrets and
         # variables > Actions > Variables), not a literal path in this
         # workflow — see scripts/ci/runner-isolation-probe.sh's own check,
@@ -477,6 +610,15 @@ jobs:
         env:
           OPERATOR_HOME: ${{ vars.OPERATOR_HOME }}
         run: /bin/bash scripts/ci/runner-isolation-probe.sh
+      # The runbook's first VM run measures memory from inside the job, so
+      # this records it on every run from here on. `always()` so a failed
+      # step upstream still leaves a reading. `sysctl vm.swapusage` is left
+      # out: the guest has no swap (it read total = 0.00M).
+      - name: VM memory at job end
+        if: always() && (github.event_name != 'pull_request' || needs.changes.outputs.code == 'true') && needs.changes.outputs.tree_skip != 'true' && startsWith(runner.name, 'ci-')
+        run: |
+          memory_pressure | tail -1
+          vm_stat
 
   # Builds and tests the Individuator's identity core and mutual-TLS client
   # (CQ·447 slices 2 and 3), the one Swift package in a repo that is
@@ -491,11 +633,11 @@ jobs:
   # guard `python`/`bash` apply, so a push to main does not always rerun
   # `swift test` regardless of whether anything changed.
   #
-  # Hosted `macos-latest`, not the self-hosted `convivy-macos-bash` runner
-  # the `bash` job uses: that runner is the one backing the machine that
-  # runs the crews' own infrastructure, and this job is rare enough that
-  # the hosted macOS 10x-cost concern the `bash` job's history documents
-  # does not apply.
+  # Hosted `macos-latest`, not the self-hosted CI VM runner the `bash` job
+  # uses: that VM runs on the Mac Studio that backs the machine that runs
+  # the crews' own infrastructure, and this job is rare enough that the
+  # hosted macOS 10x-cost concern the `bash` job's history documents does
+  # not apply.
   #
   # `cryptography` is installed (pinned to the same version requirements.txt
   # carries) because `IndividuatorNetworkTests`' integration test

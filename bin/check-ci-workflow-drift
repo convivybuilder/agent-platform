@@ -1,4 +1,4 @@
-#!/usr/bin/env python3.11
+#!/usr/bin/env python3
 """check-ci-workflow-drift — reports a registered repo whose declared
 `ci_workflows` (the project registry) differ from the pull-request workflow
 files GitHub actually lists for it (CQ·570, issue_01M5VPQ9Z92C58R3MPGDNCA7JM).
@@ -187,6 +187,10 @@ from importlib.machinery import SourceFileLoader
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib" / "agent-platform"))
+
+import python_floor  # noqa: E402
+python_floor.ensure_floor("check-ci-workflow-drift", __file__)
+
 
 import github_app as GA  # noqa: E402
 import projects as PR  # noqa: E402

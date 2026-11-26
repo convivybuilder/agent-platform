@@ -211,7 +211,8 @@ def test_fields_are_typed_bounded_and_unknown_keys_dropped(host):
     assert [c["name"] for c in row["sessions"]] == ["crate--build", "crate--bad"]
     assert row["sessions"][1]["sessionId"] is None
     assert set(row) == {"id", "displayName", "workingDirectory", "sessionId", "host",
-                        "project", "bead", "sessions", "derived"}
+                        "project", "bead", "sessions", "derived", "theme",
+                        "recordedSessionId", "sessionIdLive"}
 
 
 def test_a_relative_working_directory_withholds_the_row(host):
@@ -314,7 +315,84 @@ def test_the_size_cap_is_a_bounded_read_not_a_stat(host, monkeypatch):
     assert SCR.crews()["crews"] == []
 
 
+def test_a_valid_theme_is_served(host):
+    _spec(host, "crate", theme="teal")
+    row = SCR.crews()["crews"][0]
+    assert row["theme"] == "teal"
+    assert row["id"] == "crate" and row["project"] == "crate"
+
+
+def test_an_invalid_theme_serves_none_but_keeps_the_row(host):
+    """A bad theme costs only the theme, never the row: the wrong case, a
+    string outside the catalog, and a non-string each fall back to None."""
+    for bad in ("not-a-theme", "Teal", 7, ["teal"]):
+        _spec(host, "crate", theme=bad)
+        row = SCR.crews()["crews"][0]
+        assert row["theme"] is None, bad
+        assert row["id"] == "crate" and row["project"] == "crate"
+
+
+def test_an_absent_theme_serves_none(host):
+    _spec(host, "crate")
+    row = SCR.crews()["crews"][0]
+    assert row["theme"] is None
+    assert row["id"] == "crate"
+
+
 def test_crews_are_sorted_by_id(host):
     for cid in ("shipwright", "crate"):
         _spec(host, cid)
     assert [r["id"] for r in SCR.crews()["crews"]] == ["crate", "shipwright"]
+
+
+def test_a_restarted_sessions_live_id_replaces_the_stale_recorded_one(host):
+    """The restarted-session case (issue_01M2XGVY221MG0Z0YFZBRPHC8N): a crew
+    whose tmux session was killed and started again under the same name keeps
+    the name but gets a new `#{session_id}`. The spec still carries the old
+    one, so the served `sessionId` must come from the live session, and the
+    stale stored value survives separately so a caller can tell the two apart."""
+    _spec(host, "wayfinder", sessionId="$58",
+          workingDirectory=f"{host.parents[3]}/Convivy/crate")
+    row = SCR.crews({"wayfinder": "$27"})["crews"][0]
+    assert row["sessionId"] == "$27"
+    assert row["recordedSessionId"] == "$58"
+    assert row["sessionIdLive"] is True
+
+
+def test_no_live_session_serves_the_recorded_id_as_before(host):
+    """No tmux session answers to this crew's name right now (it may never
+    have started one, or it is stopped) — served exactly as the spec says,
+    flagged as not live."""
+    _spec(host, "wayfinder", sessionId="$58",
+          workingDirectory=f"{host.parents[3]}/Convivy/crate")
+    row = SCR.crews({})["crews"][0]
+    assert row["sessionId"] == "$58"
+    assert row["recordedSessionId"] == "$58"
+    assert row["sessionIdLive"] is False
+
+
+def test_a_live_session_sharing_only_a_name_prefix_is_not_matched(host):
+    """The epic names a prefix-match bug (`-t vivy` resolving onto another
+    session). Matching here is by exact session name, so a live session whose
+    name merely starts with this crew's id must not be taken as this crew's
+    session."""
+    _spec(host, "wayfinder", sessionId="$58",
+          workingDirectory=f"{host.parents[3]}/Convivy/crate")
+    row = SCR.crews({"wayfinder-build": "$27"})["crews"][0]
+    assert row["sessionId"] == "$58"
+    assert row["recordedSessionId"] == "$58"
+    assert row["sessionIdLive"] is False
+
+
+@pytest.mark.parametrize("malformed_live_id", ["not-an-id", 5])
+def test_a_malformed_live_id_is_treated_as_no_live_match(host, malformed_live_id):
+    """`crews()` is public, and its `live_sessions` argument is the caller's
+    data, not this module's own — a live value that is not a string, or does
+    not fullmatch the tmux session-id shape, must be rejected the same way the
+    recorded `sessionId` is, not served as-is."""
+    _spec(host, "wayfinder", sessionId="$58",
+          workingDirectory=f"{host.parents[3]}/Convivy/crate")
+    row = SCR.crews({"wayfinder": malformed_live_id})["crews"][0]
+    assert row["sessionId"] == "$58"
+    assert row["recordedSessionId"] == "$58"
+    assert row["sessionIdLive"] is False

@@ -689,7 +689,7 @@ def test_default_poster_requests_signals_and_returns_the_id(monkeypatch):
 
     monkeypatch.setattr(MA.urllib.request, "urlopen", fake_urlopen)
     assert MA._default_poster({"kind": "memory"}) == "sig-1"
-    assert captured["url"].endswith("/api/signals")
+    assert captured["url"].endswith("/signals")
     assert captured["body"] == {"kind": "memory"}
 
 
@@ -716,7 +716,7 @@ def test_default_searcher_reads_the_signals_key(monkeypatch):
     monkeypatch.setattr(MA.urllib.request, "urlopen", fake_urlopen)
     results = MA._default_searcher("a-memory")
     assert results == [{"id": "sig-1"}]
-    assert "/api/signals/search" in captured["url"]
+    assert "/signals/search" in captured["url"]
 
 
 def test_default_blob_getter_requests_the_blob_path_and_returns_raw_bytes(monkeypatch):
@@ -733,7 +733,7 @@ def test_default_blob_getter_requests_the_blob_path_and_returns_raw_bytes(monkey
 
     monkeypatch.setattr(MA.urllib.request, "urlopen", fake_urlopen)
     result = MA._default_blob_getter("sig-1")
-    assert captured["url"].endswith("/api/signals/sig-1/blob")
+    assert captured["url"].endswith("/signals/sig-1/blob")
     assert result == raw
 
 

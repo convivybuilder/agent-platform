@@ -21,10 +21,12 @@ used here is invented for the test.
 """
 from __future__ import annotations
 
+import base64
 import json
 import re
 import subprocess
 import xml.etree.ElementTree as ET
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -32,6 +34,7 @@ import pytest
 
 import main_suite as ms
 import projects
+from mint_token_lifecycle import RevocationLedger
 
 # A synthetic slug used for the single-product (run_one) tests below — not a
 # registered product, and not read from any registry.
@@ -176,7 +179,7 @@ def test_reset_returns_sha(tmp_path, monkeypatch):
         return _Proc(returncode=0, stdout="")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    sha = ms.reset_to_origin_main(tmp_path)
+    sha = ms.reset_to_origin_main(tmp_path, "https://example.invalid/not-github.git")
 
     assert sha == "abc123def456"
     assert any("fetch" in c for c in calls)
@@ -200,9 +203,104 @@ def test_reset_fetch_called_before_reset(tmp_path, monkeypatch):
         return _Proc(returncode=0, stdout="sha0\n")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    ms.reset_to_origin_main(tmp_path)
+    ms.reset_to_origin_main(tmp_path, "https://example.invalid/not-github.git")
 
     assert order.index("fetch") < order.index("reset")
+
+
+# --- the GitHub credential seam (E10 S10a, platform/specs/github-credential-
+# seam): the fetch against a github.com remote authenticates with a minted
+# convivy-bosun read token rather than this process's own ambient ssh key or
+# `gh` login -------------------------------------------------------------
+
+
+def test_reset_fetch_carries_the_minted_tokens_header_in_git_config_not_argv(
+        tmp_path, monkeypatch):
+    """Drives the real `GA.run_git_config_pairs` (only `GA.installed_app` and
+    `GA.mint_token` are stubbed): the fetch against a github.com remote gets
+    the token's extraHeader and an empty credential.helper in `GIT_CONFIG_*`,
+    and the token never appears in argv.
+
+    The stubbed `mint_token` revokes its token the instant the `with` block
+    that yielded it exits; `fake_run` asserts the token it was handed is
+    still live, catching a fetch that ran after that block had already
+    closed (PR #1254's `publish_scan` shape)."""
+    monkeypatch.setattr(
+        ms.GA, "installed_app",
+        lambda: ms.GA.InstalledApp(app_id="1", key_path=Path("/dev/null"), slug=None))
+
+    ledger = RevocationLedger()
+
+    def _check(repo_slug, verb):
+        assert repo_slug == f"convivy/{SLUG}"
+        assert verb == "read"
+
+    monkeypatch.setattr(ms.GA, "mint_token",
+                        ledger.mint_token_stub(token="ghs_minted_token", check=_check))
+
+    captured: dict = {}
+
+    def fake_run(cmd, **kwargs):
+        if cmd[:2] == ["git", "fetch"]:
+            env = kwargs.get("env") or {}
+            pairs = {
+                env[k]: env[f"GIT_CONFIG_VALUE_{k.rsplit('_', 1)[-1]}"]
+                for k in env if k.startswith("GIT_CONFIG_KEY_")
+            }
+            header_key = f"http.https://github.com/convivy/{SLUG}.git.extraHeader"
+            basic = pairs[header_key].rsplit(" ", 1)[-1]
+            token = base64.b64decode(basic).decode().split(":", 1)[-1]
+            ledger.assert_live(token)
+            captured["cmd"] = list(cmd)
+            captured["env"] = env
+            return _Proc(returncode=0)
+        if "show-ref" in cmd:
+            return _Proc(returncode=0, stdout="f" * 40 + "\n")
+        if "rev-parse" in cmd:
+            return _Proc(returncode=0, stdout="abc123def456\n")
+        return _Proc(returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    ms.reset_to_origin_main(tmp_path, f"git@github.com:convivy/{SLUG}.git")
+
+    assert "ghs_minted_token" not in captured["cmd"]
+    env = captured["env"]
+    pairs = {
+        env[k]: env[f"GIT_CONFIG_VALUE_{k.rsplit('_', 1)[-1]}"]
+        for k in env if k.startswith("GIT_CONFIG_KEY_")
+    }
+    assert pairs.get("credential.helper") == ""
+    header_key = f"http.https://github.com/convivy/{SLUG}.git.extraHeader"
+    assert header_key in pairs
+    basic = pairs[header_key].rsplit(" ", 1)[-1]
+    assert base64.b64decode(basic).decode() == "x-access-token:ghs_minted_token"
+
+
+def test_reset_a_failed_mint_fetches_nothing(tmp_path, monkeypatch):
+    """A failed mint never falls back to the ambient ssh key or `gh` login: no
+    `git fetch` runs, and the failure is raised as RuntimeError naming the
+    mint failure — the same exception class `run_one` already treats as a
+    harness error for any other failed fetch."""
+    monkeypatch.setattr(
+        ms.GA, "installed_app",
+        lambda: ms.GA.InstalledApp(app_id="1", key_path=Path("/dev/null"), slug=None))
+
+    @contextmanager
+    def failing_mint_token(repo_slug, verb, *, key_path, app_id,
+                           label="the install's GitHub App", opener=None):
+        raise ms.GA.Unreadable("no App key configured at .../app.pem")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(ms.GA, "mint_token", failing_mint_token)
+
+    calls: list = []
+    monkeypatch.setattr(subprocess, "run",
+                        lambda cmd, **kw: calls.append(cmd) or _Proc(0))
+
+    with pytest.raises(RuntimeError, match="cannot mint a read-only GitHub token"):
+        ms.reset_to_origin_main(tmp_path, f"git@github.com:convivy/{SLUG}.git")
+
+    assert calls == []
 
 
 # ---------------------------------------------------------------------------
@@ -221,6 +319,7 @@ def test_ensure_checkout_skips_if_exists(tmp_path, monkeypatch):
 
 
 def test_ensure_checkout_clones_when_absent(tmp_path, monkeypatch):
+    """A non-github.com remote_url clones exactly as before (no GA mint)."""
     cloned: list[list[str]] = []
 
     def fake_run(cmd, **kwargs):
@@ -228,17 +327,167 @@ def test_ensure_checkout_clones_when_absent(tmp_path, monkeypatch):
         return _Proc(returncode=0)
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    ms.ensure_checkout(tmp_path / "checkout", f"git@github.com:convivy/{SLUG}.git")
+    ms.ensure_checkout(tmp_path / "checkout", "https://example.invalid/not-github.git")
     assert any("clone" in c for c in cloned)
 
 
 def test_ensure_checkout_raises_on_failure(tmp_path, monkeypatch):
+    """A non-github.com remote_url clones exactly as before (no GA mint)."""
     monkeypatch.setattr(
         subprocess, "run",
         lambda cmd, **kw: _Proc(returncode=1, stderr="permission denied"),
     )
     with pytest.raises(RuntimeError, match="git clone failed"):
-        ms.ensure_checkout(tmp_path / "checkout", f"git@github.com:convivy/{SLUG}.git")
+        ms.ensure_checkout(tmp_path / "checkout", "https://example.invalid/not-github.git")
+
+
+# --- ensure_checkout and the GitHub credential seam: a clone, like a fetch,
+# authenticates with a minted convivy-bosun read token rather than this
+# process's own ambient ssh key or `gh` login (E10 S10a, platform/specs/
+# github-credential-seam) -----------------------------------------------
+
+
+def test_ensure_checkout_github_clone_carries_minted_token_header_in_git_config_not_argv(
+        tmp_path, monkeypatch):
+    """Mirrors reset_to_origin_main's own test: a clone against a github.com
+    remote gets the token's extraHeader and an empty credential.helper in
+    `GIT_CONFIG_*`, and the token never appears in argv.
+
+    The stubbed `mint_token` revokes its token the instant the `with` block
+    that yielded it exits; `fake_run` asserts the token it was handed is
+    still live, catching a clone that ran after that block had already
+    closed (PR #1254's `publish_scan` shape)."""
+    monkeypatch.setattr(
+        ms.GA, "installed_app",
+        lambda: ms.GA.InstalledApp(app_id="1", key_path=Path("/dev/null"), slug=None))
+
+    ledger = RevocationLedger()
+
+    def _check(repo_slug, verb):
+        assert repo_slug == f"convivy/{SLUG}"
+        assert verb == "read"
+
+    monkeypatch.setattr(ms.GA, "mint_token",
+                        ledger.mint_token_stub(token="ghs_minted_token", check=_check))
+
+    captured: dict = {}
+
+    def fake_run(cmd, **kwargs):
+        env = kwargs.get("env") or {}
+        pairs = {
+            env[k]: env[f"GIT_CONFIG_VALUE_{k.rsplit('_', 1)[-1]}"]
+            for k in env if k.startswith("GIT_CONFIG_KEY_")
+        }
+        header_key = f"http.https://github.com/convivy/{SLUG}.git.extraHeader"
+        basic = pairs[header_key].rsplit(" ", 1)[-1]
+        token = base64.b64decode(basic).decode().split(":", 1)[-1]
+        ledger.assert_live(token)
+        captured["cmd"] = list(cmd)
+        captured["env"] = env
+        return _Proc(returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    ms.ensure_checkout(tmp_path / "checkout", f"https://github.com/convivy/{SLUG}.git")
+
+    assert "ghs_minted_token" not in captured["cmd"]
+    env = captured["env"]
+    pairs = {
+        env[k]: env[f"GIT_CONFIG_VALUE_{k.rsplit('_', 1)[-1]}"]
+        for k in env if k.startswith("GIT_CONFIG_KEY_")
+    }
+    assert pairs.get("credential.helper") == ""
+    header_key = f"http.https://github.com/convivy/{SLUG}.git.extraHeader"
+    assert header_key in pairs
+    basic = pairs[header_key].rsplit(" ", 1)[-1]
+    assert base64.b64decode(basic).decode() == "x-access-token:ghs_minted_token"
+
+
+def test_ensure_checkout_a_failed_mint_clones_nothing(tmp_path, monkeypatch):
+    """A failed mint never falls back to the ambient ssh key or `gh` login for
+    a clone either: no `git clone` runs, and the failure is raised as
+    RuntimeError, matching reset_to_origin_main's own contract."""
+    monkeypatch.setattr(
+        ms.GA, "installed_app",
+        lambda: ms.GA.InstalledApp(app_id="1", key_path=Path("/dev/null"), slug=None))
+
+    @contextmanager
+    def failing_mint_token(repo_slug, verb, *, key_path, app_id,
+                           label="the install's GitHub App", opener=None):
+        raise ms.GA.Unreadable("no App key configured at .../app.pem")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(ms.GA, "mint_token", failing_mint_token)
+
+    calls: list = []
+    monkeypatch.setattr(subprocess, "run",
+                        lambda cmd, **kw: calls.append(cmd) or _Proc(0))
+
+    with pytest.raises(RuntimeError, match="cannot mint a read-only GitHub token"):
+        ms.ensure_checkout(tmp_path / "checkout", f"https://github.com/convivy/{SLUG}.git")
+
+    assert calls == []
+
+
+def test_ensure_checkout_github_clone_mints_but_never_persists_token_in_config(
+        tmp_path, monkeypatch):
+    """A clone against a github.com remote mints a read token like
+    reset_to_origin_main's fetch does — but the clone's own `.git/config`
+    never ends up holding anything token-shaped: the `GIT_CONFIG_*` pairs
+    apply only to the one clone subprocess's environment, never written by
+    this code into the destination repository's config.
+
+    Drives a real `git clone` against a local bare repository standing in
+    for the github.com remote (a real clone of `https://github.com/...`
+    would need actual network access this test must not depend on); only
+    `_github_slug_from_remote` is forced to match so the mint path runs.
+
+    The stubbed `mint_token` revokes its token the instant the `with` block
+    that yielded it exits; wrapping the real `subprocess.run` lets this test
+    assert the token it handed the clone was still live, catching a clone
+    that ran after that block had already closed (PR #1254's `publish_scan`
+    shape)."""
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
+
+    monkeypatch.setattr(ms, "_github_slug_from_remote", lambda remote_url: f"convivy/{SLUG}")
+    monkeypatch.setattr(
+        ms.GA, "installed_app",
+        lambda: ms.GA.InstalledApp(app_id="1", key_path=Path("/dev/null"), slug=None))
+
+    mint_calls: list[str] = []
+    ledger = RevocationLedger()
+
+    def _record(repo_slug, verb):
+        mint_calls.append(repo_slug)
+
+    monkeypatch.setattr(ms.GA, "mint_token",
+                        ledger.mint_token_stub(token="ghs_minted_token", check=_record))
+
+    real_run = subprocess.run
+
+    def fake_run(cmd, **kwargs):
+        env = kwargs.get("env") or {}
+        pairs = {
+            env[k]: env[f"GIT_CONFIG_VALUE_{k.rsplit('_', 1)[-1]}"]
+            for k in env if k.startswith("GIT_CONFIG_KEY_")
+        }
+        header_key = f"http.https://github.com/convivy/{SLUG}.git.extraHeader"
+        if header_key in pairs:
+            basic = pairs[header_key].rsplit(" ", 1)[-1]
+            token = base64.b64decode(basic).decode().split(":", 1)[-1]
+            ledger.assert_live(token)
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    checkout_dir = tmp_path / "checkout"
+    ms.ensure_checkout(checkout_dir, str(origin))
+
+    assert mint_calls == [f"convivy/{SLUG}"]
+    config_text = (checkout_dir / ".git" / "config").read_text()
+    assert "ghs_minted_token" not in config_text
+    assert "extraHeader" not in config_text
+    assert "Authorization" not in config_text
 
 
 # ---------------------------------------------------------------------------

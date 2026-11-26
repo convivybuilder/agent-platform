@@ -706,7 +706,8 @@ def _agent_run_detail(run: dict) -> dict:
     function adds its own belt (`_finite_nonneg_usd`) rather than trust a
     forged file's `usd` blind — the reasoning `budget._partial_usd` gives for
     the identical clamp on the identical trust boundary applies unchanged: the
-    run directory is writable by the run it measures. An `estimate_fallback`
+    run directory is writable by any process running as the operator's user
+    outside the run's own sandbox. An `estimate_fallback`
     figure is still exactly that once it reaches Deck — the marking survives
     because `cost_source` rides along with the number, never displayed or
     summed without it (Deck's own commitment, recorded on
@@ -831,7 +832,8 @@ def _finite_nonneg_usd(value) -> float | None:
     """A recorded `usd` accepted only as a finite, non-negative number.
 
     Same clamp `budget._partial_usd` applies to the identical trust boundary
-    (`cost.json`/`cost-partial.json` are writable by the run they measure): a
+    (`cost.json`/`cost-partial.json` are writable by any process running as
+    the operator's user outside the run's own sandbox): a
     forged NaN or Infinity must never reach this payload's JSON encoding,
     which cannot represent either and would either crash the encoder or hand
     Deck a string it doesn't expect."""
@@ -1694,9 +1696,12 @@ def _dispatched_by(session_id: str) -> list[dict]:
 
     Each returned dict's `run_id` is the one the `active.json` entry named
     (already charset-validated by `_meta_for_run` before it was used to build
-    the path) — never `meta.json`'s own `run_id` field. A run can write its
-    own `meta.json` with Bash (#457 round 2 showed exactly that for
-    `pid_started_at`), and this output feeds a rollover handoff a successor
+    the path) — never `meta.json`'s own `run_id` field. A run could write its
+    own `meta.json` with Bash before `run_sandbox.settings()` denied that
+    write under the runs root for a dispatched Claude run (#457 round 2
+    showed exactly that for `pid_started_at`); any process running as the
+    operator's user outside that sandbox still can, and this output feeds a
+    rollover handoff a successor
     session later runs `agentctl wait <ids>` against, so a forged `run_id`
     string there is an injection into that later command line. When the two
     disagree the row is dropped entirely and a one-line warning naming the
@@ -2137,8 +2142,11 @@ def _ssh_peer_ip(sshd_pid: int) -> "str | None":
     this parsing got wrong, or a value that is not actually an IPv4/IPv6
     literal, degrades to `None` here rather than reaching `tailscale whois`
     as an unvalidated string.
+
+    `lsof` is invoked by its absolute path (`TT.LSOF_PATH`), because the
+    launchd jobs that reach this read a PATH with no `/usr/sbin` on it.
     """
-    out = TT.run(["lsof", "-a", "-p", str(sshd_pid), "-iTCP", "-sTCP:ESTABLISHED",
+    out = TT.run([TT.LSOF_PATH, "-a", "-p", str(sshd_pid), "-iTCP", "-sTCP:ESTABLISHED",
                   "-n", "-P", "-Fn"])
     if not out:
         return None
@@ -2285,6 +2293,17 @@ def clients_for_session(name: str, table=_UNSET, machine_name=_UNSET,
     return out
 
 
+def new_meta_index() -> "TT.MetaIndex":
+    """A fresh per-request cache for `TT.meta_for_pid`, to thread through a
+    batch of `session_state(..., meta_index=...)` calls so they read and
+    parse each `co-*/meta.json` once rather than once per call —
+    `_sessions_payload`'s own per-request use (bin/run-register-api,
+    issue_01M7GGWPY0469DPG7W25FM215T). A caller that creates one owns its
+    lifetime: nothing here persists past the instance, so it must not be
+    kept past the one request it was built for."""
+    return TT.MetaIndex()
+
+
 def session_states(names: list[str], days: int = SEARCH_DAYS) -> dict:
     """A brief state for each of several sessions, keyed by name, in one call.
 
@@ -2368,7 +2387,10 @@ def session_states(names: list[str], days: int = SEARCH_DAYS) -> dict:
 def session_state(name: str, days: int = SEARCH_DAYS, brief: bool = False,
                    table: dict | None = None,
                    client_table=_UNSET, machine_name=_UNSET,
-                   whois_cache=_UNSET) -> dict:
+                   whois_cache=_UNSET,
+                   meta_index: "TT.MetaIndex | None" = None,
+                   panes_table: "dict[str, list[tuple[str, int]]] | None" = None,
+                   process_table: "TT.ProcessTable | None" = None) -> dict:
     """The full state of the co session in a tmux session, as one object.
 
     Degrades rather than lying: anything it cannot establish comes back as
@@ -2399,6 +2421,29 @@ def session_state(name: str, days: int = SEARCH_DAYS, brief: bool = False,
     `tailscale whois` rather than one per client. Left unset, a fresh dict
     is used for this call alone — still worth it when one session has
     several clients from the same peer, and harmless when it has one.
+
+    `meta_index`, when given, is a `TT.MetaIndex` (`new_meta_index()`) a
+    caller resolving several sessions in one request shares across every
+    call, so `TT.meta_for_pid` reads and parses each `co-*/meta.json` once
+    for the whole batch rather than once per call — `_sessions_payload`'s
+    use (bin/run-register-api). Left unset, `TT.meta_for_pid` reads fresh,
+    exactly as before this parameter existed.
+
+    `panes_table`, when given, is a pre-fetched `TT.all_panes()` — the same
+    one-call-per-batch rule `table` follows, for `TT.claude_pane`'s own pane
+    lookup instead of each row issuing its own `list-panes -t <session>`.
+
+    `process_table`, when given, is a pre-fetched `TT.process_table()`,
+    threaded on to `TT.claude_pane` so the pid walk under each pane reads
+    one shared process-table snapshot instead of calling `ps` once per node
+    visited — `_sessions_payload`'s use, alongside `panes_table` above
+    (issue_01M7GGWPY0469DPG7W25FM215T). It is ALSO threaded on to
+    `TT.meta_for_pid` below, which reads this pid's start time from the same
+    table's own batched `ps` read instead of its own per-pid `ps -o lstart=`
+    call (CQ·699 round 2: ~18 such calls measured per live `/sessions`
+    request). Left unset, `TT.claude_pane` resolves its own pane list, each
+    walk calls `ps` directly, and `meta_for_pid` reads its own start time
+    per pid, exactly as before this parameter existed.
     """
     # `agents` seeded here rather than filled in later, and that is load-bearing:
     # every early return below would otherwise emit a state object with the key
@@ -2456,12 +2501,18 @@ def session_state(name: str, days: int = SEARCH_DAYS, brief: bool = False,
     out.update(slate_counts(name))
 
     try:
-        # `table` is additive: the single-argument call stays exactly what it
-        # was before batching existed, and only a resolved table changes the
-        # call shape at all.
-        pane_id, claude_pid = (
-            TT.claude_pane(name, table) if table is not None else TT.claude_pane(name)
-        )
+        # Each of `table`/`panes_table`/`process_table` is additive: the
+        # single-argument call stays exactly what it was before batching
+        # existed, and only a resolved one changes the call shape at all —
+        # the same reason `panes_table`/`process_table` are passed as
+        # keywords only when given, rather than always.
+        if panes_table is not None or process_table is not None:
+            pane_id, claude_pid = TT.claude_pane(
+                name, table, panes_table=panes_table, process_table=process_table)
+        elif table is not None:
+            pane_id, claude_pid = TT.claude_pane(name, table)
+        else:
+            pane_id, claude_pid = TT.claude_pane(name)
     except TT.JoinError as e:
         out["reason"] = str(e)
         out["alive"] = False
@@ -2470,7 +2521,15 @@ def session_state(name: str, days: int = SEARCH_DAYS, brief: bool = False,
     out["pid"] = claude_pid
     out["alive"] = _pid_alive(claude_pid)
 
-    meta = TT.meta_for_pid(claude_pid, days=days)
+    # Additive the same way `table`/`panes_table`/`process_table` are above:
+    # the call stays exactly what it was before either parameter existed
+    # unless a caller actually resolved one.
+    meta_kwargs: dict = {}
+    if meta_index is not None:
+        meta_kwargs["index"] = meta_index
+    if process_table is not None:
+        meta_kwargs["process_table"] = process_table
+    meta = TT.meta_for_pid(claude_pid, days=days, **meta_kwargs)
     if meta is None:
         out["reason"] = "no run-dir record for this session's claude process"
         # Remote control still resolves from the pid alone, so the frame can say

@@ -116,6 +116,27 @@ log() {
     print -r -- "[$ts] $*" >>$LOG
 }
 
+# owner/repo for a github.com origin, parsed directly from the URL already
+# matched against the three shapes above — never through `projects.py`'s
+# registry. The registry read is a Library network call (`projects.load()`,
+# unset `PROJECTS_JSON`) gated on a token this unattended job has no business
+# needing just to name the repo it is already pointed at, and `agentctl git
+# -R` itself validates only the `owner/repo` shape, never against the
+# registry, so nothing downstream needs that lookup either. Echoes nothing on
+# a URL that does not resolve to exactly `owner/repo` (never reached in
+# practice: the caller has already matched the same three shapes).
+_github_owner_repo() { # <origin-url> -> echoes owner/repo, or nothing
+    local url=${1%.git}
+    case $url in
+        git"@"github.com:*) url=${url#git"@"github.com:} ;;
+        https://github.com/*) url=${url#https://github.com/} ;;
+        ssh://git"@"github.com/*) url=${url#ssh://git"@"github.com/} ;;
+        *) return 1 ;;
+    esac
+    [[ $url == *"/"* && $url != *"/"*"/"* ]] || return 1
+    print -r -- "$url"
+}
+
 # Emit a signal to the operating plane when the autopull exits non-zero.
 # Best-effort: a failing signal write must not mask the original exit code.
 # Uses a dedup_key so a condition persisting across many 10-minute cycles
@@ -233,10 +254,41 @@ main() {
     # objects"; and the blanket quiet-on-any-failure below treated that exactly like a
     # sleeping laptop — silent for 3.5 hours while origin moved 21 commits ahead with
     # nobody told, because the one thing that could have said so read "offline" instead.
-    local fetch_err fetch_rc
-    fetch_err=$(git fetch origin --quiet 2>&1)
+    #
+    # When `origin` IS a github.com remote, this fetches through a minted
+    # convivy-bosun read token (E10 S10a, platform/specs/github-credential-seam)
+    # rather than this checkout's own ambient `origin` remote, which most
+    # checkouts resolve over ssh as the operator. A non-github `origin` (every
+    # test fixture here) fetches exactly as it always has. The slug is parsed
+    # straight off this URL (`_github_owner_repo`, above) — never a
+    # hard-coded owner, and never the registry. A failed mint is the same
+    # class of loud failure as a local git error below, never a fallback to
+    # this checkout's own ssh key or `gh` login.
+    local origin_url fetch_err fetch_rc
+    origin_url=$(git remote get-url origin 2>/dev/null)
+    if [[ $origin_url == git"@"github.com:* || $origin_url == https://github.com/* \
+            || $origin_url == ssh://git"@"github.com/* ]]; then
+        local slug
+        slug=$(_github_owner_repo "$origin_url") && [[ -n $slug ]] || {
+            log "ERROR: cannot resolve agent-platform's GitHub slug from origin ($origin_url)"
+            _FAILURE_REASON="no-slug"
+            return 1
+        }
+        fetch_err=$("$AGENTCTL" git -R "$slug" fetch origin --quiet 2>&1)
+    else
+        fetch_err=$(git fetch origin --quiet 2>&1)
+    fi
     fetch_rc=$?
     if (( fetch_rc != 0 )); then
+        if print -r -- "$fetch_err" | grep -q 'cannot mint a read-only GitHub token'; then
+            log "ERROR: git fetch could not mint a GitHub token for $slug (not offline — not a quiet no-op):"
+            print -r -- "$fetch_err" | while read -r line; do
+                log "    $line"
+            done
+            _FAILURE_REASON="fetch-mint-error"
+            _FAILURE_BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "unknown")
+            return 1
+        fi
         if print -r -- "$fetch_err" | grep -Eq \
                 'bad object|does not point to a valid object|did not send all necessary objects|fatal: loose object'; then
             log "ERROR: git fetch failed on a LOCAL git error (not offline — not a quiet no-op):"
@@ -701,18 +753,73 @@ fetch_shipwright() {
     local sw=$root/shipwright
     [[ -d $sw/.git ]] || return 0
 
-    local out rc
-    out=$(git -C "$sw" fetch origin --quiet 2>&1)
+    # Same origin check as main()'s own fetch above, for shipwright instead of
+    # agent-platform: a github.com `origin` fetches through a minted convivy-
+    # bosun read token (E10 S10a, platform/specs/github-credential-seam); any
+    # other `origin` (every test fixture here) fetches exactly as it always
+    # has.
+    local origin_url out rc slug=""
+    origin_url=$(git -C "$sw" remote get-url origin 2>/dev/null)
+    if [[ $origin_url == git"@"github.com:* || $origin_url == https://github.com/* \
+            || $origin_url == ssh://git"@"github.com/* ]]; then
+        slug=$(_github_owner_repo "$origin_url")
+        if [[ -z $slug ]]; then
+            local detail="cannot resolve shipwright's GitHub slug from origin ($origin_url)"
+            log "ERROR: $detail in $sw (not offline — not a quiet no-op):"
+            alert_shipwright_fetch_failure \
+                "because the origin URL could not be parsed as a GitHub repository" \
+                "$detail" "$sw" \
+                "check \`git -C $sw config --get remote.origin.url\`."
+            return 0
+        fi
+        # Runs inside a subshell `cd`ed into "$sw", not the cwd: without that
+        # this ran against WHATEVER checkout `main()` had already `cd`ed into
+        # (agent-platform's own), fetching its origin with a token minted for
+        # shipwright's repository. The extraHeader did not match that URL, the
+        # fetch failed, and the error matched neither the mint-failure nor the
+        # local-error pattern below, so it stayed quiet and shipwright was
+        # never fetched (reviewer, S10a revise round 3). `agentctl git -R`
+        # takes no `-C` of its own: its git args are `argparse.REMAINDER`
+        # right after `-R`, so a `-C` placed there is parsed as agentctl's
+        # own option and refused before any mint — hence `cd` rather than
+        # passing `-C` through to the minted command.
+        out=$(cd "$sw" && "$AGENTCTL" git -R "$slug" fetch origin --quiet 2>&1)
+    else
+        out=$(git -C "$sw" fetch origin --quiet 2>&1)
+    fi
     rc=$?
 
     if (( rc != 0 )); then
-        if print -r -- "$out" | grep -Eq \
+        if print -r -- "$out" | grep -q 'cannot mint a read-only GitHub token'; then
+            log "ERROR: git fetch could not mint a GitHub token for $slug in $sw (not offline — not a quiet no-op):"
+            print -r -- "$out" | while read -r line; do
+                log "    $line"
+            done
+            alert_shipwright_fetch_failure \
+                "because the convivy-bosun read token could not be minted" \
+                "$out" "$sw" \
+                "retry with \`cd $sw && agentctl git -R $slug fetch origin\`, the same command this job runs, and read its error."
+        elif print -r -- "$out" | grep -Eq \
                 'bad object|does not point to a valid object|did not send all necessary objects|fatal: loose object'; then
             log "ERROR: git fetch failed on a LOCAL git error in $sw (not offline — not a quiet no-op):"
             print -r -- "$out" | while read -r line; do
                 log "    $line"
             done
-            alert_shipwright_fetch_failure "$out" "$sw"
+            # The ambient-credential remedy only still works when this origin
+            # isn't github.com (every test fixture here, and any checkout that
+            # predates this epic's conversion); once the operator's SSH key is
+            # gone, a github.com origin's only working retry is the same minted
+            # command the job itself runs.
+            local remedy
+            if [[ -n $slug ]]; then
+                remedy="run \`cd $sw && agentctl git -R $slug fetch origin\` by hand and read what it says."
+            else
+                remedy="run \`git -C $sw fetch origin\` by hand and read what it says."
+            fi
+            alert_shipwright_fetch_failure \
+                "on a LOCAL git error (not offline)" \
+                "$out" "$sw" \
+                "$remedy"
         fi
         # Otherwise quiet: offline or a transient GitHub failure, same as
         # main()'s own fetch above.
@@ -720,22 +827,30 @@ fetch_shipwright() {
     return 0
 }
 
-# Best-effort alert, same shape as alert_deploy_refresh_failure.
-alert_shipwright_fetch_failure() {
-    local detail=$1 sw=$2
-    AP_LIB_DIR=$_LIB_DIR python3 - "$detail" "$sw" <<'PYEOF' 2>/dev/null || true
+# Best-effort alert, same shape as alert_deploy_refresh_failure. Takes the
+# cause and remedy from the caller rather than hardcoding one diagnosis: this
+# now fires for three different causes (an unparseable origin slug, a failed
+# token mint, and a local git error) with three different fixes, and the
+# mint/slug causes have no "run git fetch by hand" fix now that this checkout
+# has no ambient credential to fall back on. One function, one dedup key, so
+# the three causes still collapse into a single alert per day.
+alert_shipwright_fetch_failure() { # <cause> <detail> <sw> <remedy>
+    local cause=$1 detail=$2 sw=$3 remedy=$4
+    AP_LIB_DIR=$_LIB_DIR python3 - "$cause" "$detail" "$sw" "$remedy" <<'PYEOF' 2>/dev/null || true
 import sys, os, datetime as _dt
 sys.path.insert(0, os.environ['AP_LIB_DIR'])
 import signal_client as sc
-detail = "\n".join(sc.sanitise(line) for line in sys.argv[1].splitlines() if line.strip())
-sw = sys.argv[2]
+cause = sys.argv[1]
+detail = "\n".join(sc.sanitise(line) for line in sys.argv[2].splitlines() if line.strip())
+sw = sys.argv[3]
+remedy = sys.argv[4]
 body = (
     "agent-platform-autopull could not fetch the Shipwright checkout's origin "
-    "(" + sw + ") on a LOCAL git error (not offline). bin/push-content-gate's "
+    "(" + sw + ") " + cause + ". bin/push-content-gate's "
     "publish_scan reads this checkout's origin/main to scan every push, so a "
     "broken ref here means it scans with rules that are not current — it "
     "still fails closed, but on stale rules. Details:\n" + detail +
-    "\nFix: run `git -C " + sw + " fetch origin` by hand and read what it says."
+    "\nFix: " + remedy
 )
 sc.post_alert(
     stream='agent-platform-autopull',

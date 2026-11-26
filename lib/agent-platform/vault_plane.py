@@ -11,12 +11,13 @@ reads any more, and reports success. Nothing anywhere says otherwise.
 can check is the wrong artifact.** The specification named seven files; a survey
 on 2026-08-16 found twelve, because five of them reach the base URL by importing
 another module's constant rather than reading the environment, so grepping for
-`ORIENT_BASE_URL` undercounts. That is the shape of the mistake this module
-removes: every client asks here, and `test_vault_plane.py` asserts that nothing
-outside this file builds a control-plane URL. The count becomes a check.
+the address variable's name undercounts. That is the shape of the mistake this
+module removes: every client asks here, and `test_vault_plane.py` asserts that
+nothing outside this file builds a control-plane URL. The count becomes a check.
 
-**The two planes are not the same shape**, which is why pointing `ORIENT_BASE_URL`
-at port 8100 does not work and why step 7 is code rather than configuration:
+**The two planes were not the same shape**, which is why step 7 was code rather
+than configuration, and why `translate()` below still rewrites an Orient-shaped
+path for the Library that is now the only plane:
 
 | | Orient | the Library |
 |---|---|---|
@@ -33,9 +34,13 @@ thirty rewritten string literals.
 meant Orient until 2026-08-18, so that adopting this module changed nothing before
 the window; the window passed and that default became the failure mode. The switch
 reached 8 of 83 launchd jobs, no login shell and no git hook, so everything else
-went on writing to the superseded copy and going on getting a `200`. `0` is the
-explicit opt-out and is what a rollback sets; any value that is neither `0` nor `1`
-raises rather than being guessed at.
+went on writing to the superseded copy and going on getting a `200`. `0` was the
+explicit opt-out, selecting Orient's address: observed 2026-11-07, a client set to
+`0` got a `403` from Orient's listener, which served no list route for signals or
+items and admitted only a person, not a client, to file an issue — no longer a
+working rollback even then. Once Orient's server moves to its own account (Builder
+0.8.0), nothing answers on that address at all, so there is no Orient plane left to
+opt into. `0` now raises, as does any value that is neither unset nor `1`.
 
 **A switch distinct from the address, because Orient already has the address.**
 `convivy-orient/library_client.py` reads `LIBRARY_BASE_URL` with a default of
@@ -59,10 +64,6 @@ from collections.abc import Mapping
 
 import builder_root as _BR
 import forwarding_transport as _FT
-
-# Orient's control plane. Reached only on the rollback, `VAULTS_ON_LIBRARY=0`
-# — the cutover moved the default to the Library, below.
-ORIENT_BASE_URL = os.environ.get("ORIENT_BASE_URL", "http://127.0.0.1:8099")
 
 # Where the Library is. The same variable and the same default Orient's
 # `library_client` has used since the read rewire, so one address answers for
@@ -116,26 +117,26 @@ LIBRARY_BASE_URL = _refuse_cleartext(
 # existed. A function takes the environment as an argument and has no import-time
 # state to reload around.
 #
-# EXACTLY `0` AND `1` ARE RECOGNISED; UNSET MEANS THE LIBRARY AND ANYTHING ELSE
-# RAISES. Two weaker rules were considered and both fail silently in one direction
-# (Orient co, convivy-orient#176, whose reasoning this follows):
+# UNSET OR EXACTLY `1` MEANS THE LIBRARY; ANYTHING ELSE RAISES, INCLUDING `0`.
+# `0` used to select Orient (Orient co, convivy-orient#176, whose reasoning this
+# follows for the parse shape); there is no Orient plane left for it to select
+# now that Orient's server has moved off loopback (Builder 0.8.0), so `0` joins
+# every other unrecognised spelling rather than keeping a dedicated meaning:
 #
-#   * `== "1"`, so every other spelling means Orient. `VAULTS_ON_LIBRARY=true` is a
-#     plausible thing to write and would go straight back to the store nobody reads.
-#     `security-reviewer` on PR #406 found the sharper case: a templated deploy that
-#     emits an empty value instead of omitting the key reverts that job to the
-#     superseded store with nothing to say so.
-#   * An accept-set of falsey words, so `0`, `false`, `no` and `off` opt out. This
-#     narrows the silent-rollback path without closing it, and **a list that teaches
-#     a generalization it does not honour is worse than no list**: an operator who
-#     learns that natural falsey words work writes `disabled` or `n`, and that one
-#     silently means the Library against a mental model now confidently wrong.
+#   * `== "1"`, so every other spelling means the Library silently. That is
+#     narrower than it looks: `VAULTS_ON_LIBRARY=true` is a plausible thing to
+#     write, and a rule that accepted it would teach an operator that natural
+#     words work, right up until one of them collides with a real value.
+#   * An accept-set of falsey words, so `0`, `false`, `no` and `off` all mean the
+#     Library. **A list that teaches a generalization it does not honour is worse
+#     than no list**: an operator who learns that natural falsey words work
+#     writes `disabled` or `n` next, and that one raises anyway.
 #
-# Raising is the only rule that fails loudly in BOTH directions. `true` cannot
-# silently mean Orient; `false` cannot silently mean the Library. An unknown value
-# means the operator's intent is unknown, and guessing an intent routes writes into
-# a store nobody reads — so the operator learns at the moment of the mistake rather
-# than from a store that quietly stopped growing.
+# Raising is the only rule that fails loudly rather than guessing. An unknown
+# value — `0` included — means the operator's intent is unknown, and guessing it
+# would send a request where the operator did not mean it to go, so the operator
+# learns at the moment of the mistake rather than from a request that silently
+# went to the one plane that still answers.
 #
 # It is also what this module already does one constant up: `_refuse_cleartext`
 # raises at import on a misconfigured `LIBRARY_BASE_URL` for the same reason. The
@@ -167,8 +168,10 @@ _ON, _OFF = "1", "0"
 def _plane_from_env(env: Mapping[str, str] | None = None) -> bool:
     """Whether this process should talk to the Library.
 
-    Unset means yes. `1` means yes and `0` means no. Every other value raises,
-    including an empty one, because an intent nobody can read is not a default.
+    Unset means yes, and `1` means yes. Every other value raises, including an
+    empty one and `0` — which selected Orient before Orient's server left
+    loopback (see the module docstring) and is refused now like any other
+    unrecognised spelling, because an intent nobody can read is not a default.
     """
     src = os.environ if env is None else env
     raw = src.get("VAULTS_ON_LIBRARY")
@@ -177,13 +180,11 @@ def _plane_from_env(env: Mapping[str, str] | None = None) -> bool:
     value = raw.strip()
     if value == _ON:
         return True
-    if value == _OFF:
-        return False
     raise RuntimeError(
-        f"VAULTS_ON_LIBRARY={raw!r} is neither {_ON!r} (the Library) nor {_OFF!r} "
-        f"(Orient, the rollback). Refusing to guess which store to write to: an "
-        f"unrecognised value would otherwise route writes silently, and Orient's "
-        f"copy of the vaults is superseded. Unset the variable for the default.")
+        f"VAULTS_ON_LIBRARY={raw!r} is not {_ON!r} (the Library) or unset. "
+        f"{_OFF!r} used to select Orient, and there is no Orient plane left to "
+        f"select — see the module docstring. Refusing to guess which store to "
+        f"write to. Unset the variable for the default.")
 
 
 VAULTS_ON_LIBRARY = _plane_from_env()
@@ -207,7 +208,7 @@ VAULTS_ON_LIBRARY = _plane_from_env()
 # ordinary `_NoDowngrade` opener reaches `url()` / `library_url()` /
 # `fixed_library_url()` over the network exactly as it did on main.
 # `tests/test_vault_plane.py` pins that.
-SESSIONS_ONLY_KEY = "SESSIONS_ONLY"
+SESSIONS_ONLY_KEY = _BR.SESSIONS_ONLY_KEY
 
 
 def _sessions_only_from_config(config=None) -> bool:
@@ -218,20 +219,17 @@ def _sessions_only_from_config(config=None) -> bool:
     default, and guessing it would route every Library call of this
     process's life either over a network nothing is listening on, or past
     a socket that exists for exactly this.
+
+    Delegates to `builder_root.sessions_only_from_config` — THE ONE PARSER
+    for this key (platform-coder, PR #1267 round 1). This module keeps its
+    own name for it because every existing caller (this file's own
+    `SESSIONS_ONLY` below, and `tests/test_vault_plane.py`) already uses it;
+    `bin/sessions-only-mode` calls `builder_root.sessions_only_from_config`
+    directly instead, precisely so that reading some OTHER file never has
+    to import this module and trip ITS module-level read of the calling
+    account's own file below.
     """
-    raw = _BR.configured_raw(config, key=SESSIONS_ONLY_KEY)
-    if raw is None:
-        return False
-    value = raw.strip()
-    if value == _ON:
-        return True
-    if value == _OFF:
-        return False
-    raise RuntimeError(
-        f"{SESSIONS_ONLY_KEY}={raw!r} in {_BR.CONFIG} is neither {_ON!r} nor "
-        f"{_OFF!r}. Refusing to guess whether this host reaches the Keel "
-        f"directly or only through the Individuator's forwarding socket: "
-        f"remove the line for the default (not sessions-only).")
+    return _BR.sessions_only_from_config(config)
 
 
 SESSIONS_ONLY = _sessions_only_from_config()
@@ -346,17 +344,11 @@ def on_library() -> bool:
 
 
 def base_url() -> str:
-    return LIBRARY_BASE_URL if on_library() else ORIENT_BASE_URL
+    return LIBRARY_BASE_URL
 
 
 def translate(path: str) -> str:
-    """One of Orient's API paths in the shape the configured plane serves it.
-
-    Against Orient the path is returned untouched. That made adopting this module
-    a no-op while Orient was the default; since the inversion the untouched path is
-    the OPT-OUT branch, reached only on `VAULTS_ON_LIBRARY=0`. Not on `false` or
-    `off`: an accept-set of falsey words was considered and rejected below, and
-    those spellings raise rather than arriving here.
+    """One of Orient's API paths in the shape the Library serves it.
 
     A query string is carried across without being touched: only the path is
     rewritten, so `/api/issues?state=open` keeps its filters.
@@ -368,8 +360,6 @@ def translate(path: str) -> str:
     failure it would otherwise allow is a path that skips the `issues` → `items`
     rewrite and 404s on a route that does not exist.
     """
-    if not on_library():
-        return path
     cut = re.search(r"[?#]", path)
     head, sep, query = (path[:cut.start()], path[cut.start()], path[cut.start() + 1:]) \
         if cut else (path, "", "")
@@ -381,7 +371,7 @@ def translate(path: str) -> str:
 
 
 def url(path: str) -> str:
-    """A full URL for one of Orient's API paths, on whichever plane is live."""
+    """A full URL for one of Orient's API paths, resolved against the Library."""
     return f"{base_url()}{translate(path)}"
 
 
@@ -483,15 +473,15 @@ urllib.request.install_opener(
 
 
 def library_url(path: str) -> str:
-    """A URL on the Library itself, whichever plane the VAULTS are on.
+    """A URL on the Library itself, for a path `translate()` never touches.
 
-    For a Library route that has no Orient counterpart (`/bundles`, which
-    `bin/knowledge-ctx` calls to render a dispatched agent's documents).
-    `url()` answers "where do the vaults live", and after a rollback to
-    Orient it would send a `/bundles` request to a service that does not
-    serve it. Living here keeps the address in the one module the sweep in
-    `tests/test_vault_plane.py` lets decide it, and inherits `_refuse_cleartext`
-    and the redirect guard installed below."""
+    For a Library route that has no Orient-shaped counterpart (`/bundles`,
+    which `bin/knowledge-ctx` calls to render a dispatched agent's documents):
+    `url()` runs `path` through `translate()`'s `/api/…` rewrite, which a
+    route that was never an Orient path should not be sent through. Living
+    here keeps the address in the one module the sweep in
+    `tests/test_vault_plane.py` lets decide it, and inherits
+    `_refuse_cleartext` and the redirect guard installed below."""
     return f"{LIBRARY_BASE_URL}{path}"
 
 
@@ -500,8 +490,8 @@ DEFAULT_LIBRARY_URL = "http://127.0.0.1:8100"
 
 
 def fixed_library_url(path: str) -> str:
-    """A URL on the Library's default address, ignoring `LIBRARY_BASE_URL`,
-    `VAULTS_ON_LIBRARY` and `ORIENT_BASE_URL`.
+    """A URL on the Library's default address, ignoring `LIBRARY_BASE_URL`
+    and `VAULTS_ON_LIBRARY`.
 
     For a read whose RESULT is trusted to authorise something, so its source
     must be one the calling process cannot repoint by setting an environment

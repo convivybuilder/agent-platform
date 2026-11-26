@@ -1,4 +1,4 @@
-"""Every Python command under bin/ starts with `#!/usr/bin/env python3[.11]`.
+"""Every Python command under bin/ starts with `#!/usr/bin/env python3`.
 
 `#!/Users/<name>/.local/lib/knowledge/.venv/bin/python3` and
 `#!/opt/homebrew/bin/python3.11` exist on one Mac and nowhere else. On any other
@@ -6,15 +6,19 @@ machine the kernel answers "required file not found" (exit 127), so `co` could
 not run `knowledge-ctx` and no session got the kb or ops tools. Ten commands
 carried them until issue_01M3B8JEDA2RVKZ7X343CNEZ71. A command that needs the
 venv's packages now finds it through `lib/agent-platform/venv_bootstrap.py`.
+
+`#!/usr/bin/env python3.11` is the same hazard: Ubuntu 24.04 ships no
+`python3.11` binary at all, so Builder's Ubuntu rehearsal failed on it with
+exit 127 (issue_01M82HJ26KZ7NQ2BTQYKZK97XC). The 45 commands that carried it
+now name `python3` and gate on `sys.version_info` at startup instead.
 """
 import os
 import subprocess
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-# `env` resolves the interpreter from PATH, so neither form names a machine. The
-# versioned form is what 29 commands carried before this change (they need 3.10+).
-PORTABLE = ("/usr/bin/env python3", "/usr/bin/env python3.11")
+# `env` resolves the interpreter from PATH, so this names no machine.
+PORTABLE = ("/usr/bin/env python3",)
 # co-session-health runs only under the system python on the Mac that hosts it
 # and needs nothing from the venv, so its fixed path is left as it was.
 #

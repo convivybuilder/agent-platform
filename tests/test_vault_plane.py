@@ -32,44 +32,16 @@ def on_library(monkeypatch):
     monkeypatch.setattr(vault_plane, "VAULTS_ON_LIBRARY", True)
 
 
-@pytest.fixture
-def on_orient(monkeypatch):
-    """The address stays set, because it always is — Orient's `library_client`
-    has pointed at the Library since the read rewire. Only the switch is off,
-    which is the state this merges in."""
-    monkeypatch.setattr(vault_plane, "LIBRARY_BASE_URL", LIBRARY)
-    monkeypatch.setattr(vault_plane, "VAULTS_ON_LIBRARY", False)
-
-
-# --- the default, which is now what makes an unconfigured writer SAFE -----------
-
-def test_explicit_opt_out_still_reaches_orient(on_orient):
-    """The rollback must still work exactly as the pre-cutover default did:
-    Orient's address, Orient's path shape, and no protocol header. Inverting a
-    default must not remove the way back, and this is the test that says so.
-
-    `0` is the one spelling that gets here, and `false` raises rather than being
-    read as the same intent — so a rollback either works or says why, and never
-    quietly does nothing.
-    """
-    assert not vault_plane.on_library()
-    assert vault_plane.url("/api/issues?state=open") == (
-        f"{vault_plane.ORIENT_BASE_URL}/api/issues?state=open")
-    assert vault_plane.headers("tok") == {"Authorization": "Bearer tok"}
-
-
 # The env spellings, tested against the parse itself rather than around an import.
 # THE OLD TEST FOR THIS COULD NOT HAVE CAUGHT AN INVERTED DEFAULT. It was named
-# `test_unset_means_orient_and_changes_nothing` and asserted through the `on_orient`
-# fixture, which monkeypatches the constant — so it passed whatever the environment
-# parse did, and the parse is the entire behaviour. `_plane_from_env` takes the
+# `test_unset_means_orient_and_changes_nothing` and asserted through a fixture that
+# monkeypatched the constant directly — so it passed whatever the environment parse
+# did, and the parse is the entire behaviour. `_plane_from_env` takes the
 # environment as an argument precisely so this can be checked directly.
 @pytest.mark.parametrize("env,expect_library", [
     ({}, True),                            # unset — the deployed value on 75 of 83 jobs
     ({"VAULTS_ON_LIBRARY": "1"}, True),    # the explicit on, and the value all 8 set jobs use
-    ({"VAULTS_ON_LIBRARY": "0"}, False),   # the rollback
     ({"VAULTS_ON_LIBRARY": " 1 "}, True),  # .strip() is load-bearing for a padded plist value
-    ({"VAULTS_ON_LIBRARY": " 0 "}, False),
 ])
 def test_the_environment_decides_the_plane(env, expect_library):
     assert vault_plane._plane_from_env(env) is expect_library
@@ -79,15 +51,15 @@ def test_the_environment_decides_the_plane(env, expect_library):
     "true", "false", "yes", "no", "off", "on",  # the plausible words, in both directions
     "", "   ",                                  # a templated deploy that emitted nothing
     "2", "1 0", "Library", "orient", "TRUE",
+    "0", " 0 ",                                  # Orient's old opt-out; there is no Orient left to opt into
 ])
 def test_an_unrecognised_value_raises_rather_than_picking_a_store(value):
     """The whole point of the parse, and the one behaviour worth arguing about.
 
     Two weaker rules were considered and each fails silently in one direction. A
-    strict `== "1"` sends `true` to Orient — the store nobody reads — and that is
-    the defect this change exists to close, reintroduced through a typo. An
-    accept-set of falsey words narrows the silent-rollback path without closing it,
-    and teaches a generalization it does not honour: an operator who learns that
+    strict `== "1"` sends `true` to the Library silently, which is a plausible typo
+    to make. An accept-set of falsey words narrows that without closing it, and
+    teaches a generalization it does not honour: an operator who learns that
     `false` works writes `disabled` next time and is silently on the Library.
 
     Raising is the only rule loud in BOTH directions. The empty cases are the ones
@@ -123,12 +95,6 @@ def test_an_unconfigured_writer_would_reach_the_library(on_library):
     assert vault_plane.url("/api/issues") == f"{vault_plane.LIBRARY_BASE_URL}/items"
     assert vault_plane.headers("tok")[vault_plane.PROTOCOL_HEADER] == \
         vault_plane.PROTOCOL_VERSION
-
-
-def test_orient_paths_are_untouched(on_orient):
-    for path in ("/api/issues", "/api/signals/search", "/api/courses/course_1",
-                 "/api/decisions/dec_1/decide", "/api/leases"):
-        assert vault_plane.translate(path) == path
 
 
 # --- the mapping ----------------------------------------------------------------
@@ -182,13 +148,11 @@ def test_no_token_means_no_authorization_header(on_library):
     assert "Authorization" not in vault_plane.headers(None)
 
 
-def test_the_plane_can_name_itself(on_library, monkeypatch):
+def test_the_plane_can_name_itself(on_library):
     """A client that wants to say where it was pointed asks for words rather
     than interpolating the address — the one shape that reads as innocent and
     composes into a request one edit later."""
     assert vault_plane.describe() == f"the Library at {LIBRARY}"
-    monkeypatch.setattr(vault_plane, "VAULTS_ON_LIBRARY", False)
-    assert vault_plane.describe() == f"Orient at {vault_plane.ORIENT_BASE_URL}"
 
 
 def test_the_url_uses_the_configured_plane(on_library):
@@ -572,18 +536,13 @@ def test_nothing_outside_vault_plane_decides_a_plane_for_itself():
         "write cutover repoints them:\n  " + "\n  ".join(offenders))
 
 
-# --- the Library's own routes, which the vault switch does not move -----------
+# --- the Library's own routes, for a path `translate()` never sees -------------
 
-def test_library_routes_stay_on_the_library_after_a_rollback_to_orient(on_orient):
-    """`/bundles` has no Orient counterpart, so `url()` (which follows the
-    vault switch) would send it to a service that does not serve it. The
-    protocol header is required by the Library and is sent regardless."""
+def test_library_headers_always_carries_the_protocol_header(on_library):
     assert vault_plane.library_url("/bundles") == f"{LIBRARY}/bundles"
-    assert vault_plane.url("/bundles") != vault_plane.library_url("/bundles")
     sent = vault_plane.library_headers("tok", json_body=True)
     assert sent == {"Authorization": "Bearer tok", "Content-Type": "application/json",
                     vault_plane.PROTOCOL_HEADER: vault_plane.PROTOCOL_VERSION}
-    assert vault_plane.PROTOCOL_HEADER not in vault_plane.headers("tok")
 
 
 def test_library_routes_on_the_library_plane_match_the_vault_ones(on_library):

@@ -7,11 +7,17 @@ semantics, and nothing in the artifact said which:
 
   - INTERACTIVE — `knowledge-ctx use` individuates `.claude/agents/<name>.md` into a
     human's clone. Claude Code reads the frontmatter and ENFORCES `tools:`.
-  - AUTONOMOUS — `agentctl spawn` runs `claude -p --permission-mode bypassPermissions`
-    and passes the agent body via `--append-system-prompt`. The frontmatter `tools:`
-    is never passed and never read. Only `--disallowedTools` binds. The field is
-    inert... except that the same spawn ALSO individuates `.claude/agents/`, so a Task
-    subagent inside that run DOES get `tools:` enforced.
+  - AUTONOMOUS — `agentctl spawn` runs `claude -p --permission-mode dontAsk` on EVERY
+    dispatch (ARCH-346 + knowledge#793 round 6) and passes the agent body via
+    `--append-system-prompt`. The frontmatter `tools:` is never passed and never
+    read, whether or not this resolver's `allowed` rides along as `--allowedTools`
+    too. When it does not, `dontAsk` still binds, against run_sandbox's `TOOL_ALLOW`
+    base (bare `Bash`, `Read`/`Grep`/`Glob`, the worktree/`/tmp` write scope, the
+    `kb`/`ops`/`verdict` MCP servers) plus the deny-list — not the inert,
+    anything-goes mode this module used to spawn under before that merge. The
+    roster `tools:` field is inert either way... except that the same spawn ALSO
+    individuates `.claude/agents/`, so a Task subagent inside that run DOES get
+    `tools:` enforced.
 
 So one field meant "enforced", "ignored", or "enforced one level down" depending on a
 runtime it never names. That is not a stale list; it is a field whose meaning is a
@@ -47,6 +53,20 @@ from dataclasses import dataclass, field
 import app_prefixes
 import projects
 import review_protocol
+
+# CQ·707 round 2: fail-soft, the same deploy-window hazard every OTHER new
+# module `bin/agentctl` imports already degrades for (see that script's own
+# `import sibling_repos as SR` block) — `~/.local/lib/agent-platform` is a farm
+# of per-file symlinks, so a brand-new module can be absent there for one
+# install.sh cycle while THIS already-symlinked file imports it. Missing means
+# no sibling grant resolved below and nothing else about this module changes;
+# a bare `import sibling_repos` would instead make `tool_policy` itself
+# unimportable — unavailable to every dispatch, not just a sibling-declaring
+# one — for that whole window.
+try:
+    import sibling_repos
+except ImportError:  # pragma: no cover — deploy-window only
+    sibling_repos = None
 
 AUTONOMOUS = "autonomous"
 INTERACTIVE = "interactive"
@@ -89,23 +109,36 @@ ENFORCEABLE_AGENTS = frozenset({
     "design-critic",
     "scout",
     "web-researcher",
+    "planning-orchestrator",
 }) | frozenset(review_protocol.SHADOW_REVIEW_AGENTS)
 
 # `ENFORCEABLE_AGENTS` members whose allow-list binds on EVERY dispatch, with no
-# `AGENTCTL_ENFORCE_TOOL_POLICY` switch to wait on (security review, PR #1044 round 1).
-# `web-researcher`'s whole job is fetching and reading untrusted web pages — the one
-# `ENFORCEABLE_AGENTS` member that reads adversarial content by design, the same
-# property that put `reviewer`/`security-reviewer` on the equivalent unconditional path
-# (`_VERDICT_ENFORCEMENT_CAVEAT`) rather than leaving it gated like `scout`/`planner`,
-# where a canary period of recorded-but-unenforced runs is the right trade. `bin/agentctl`'s
+# `AGENTCTL_ENFORCE_TOOL_POLICY` switch to wait on (security review, PR #1044 round 1;
+# widened issue_01M18JZZDGWPV0HTTCJAHPN181). `web-researcher`'s whole job is fetching
+# and reading untrusted web pages — the one `ENFORCEABLE_AGENTS` member that reads
+# adversarial content by design, the same property that put `reviewer`/`security-reviewer`
+# on the equivalent unconditional path (`_VERDICT_ENFORCEMENT_CAVEAT`) rather than leaving
+# it gated like `scout`/`planner`, where a canary period of recorded-but-unenforced runs
+# is the right trade. `planning-orchestrator` is here for a different reason: the switch
+# this set exists to bypass is unset on the machine that dispatches it, so the gated
+# `ENFORCEABLE_AGENTS` path alone would leave its declared `tools:` grant exactly as
+# inert as it was before this set existed. The occurrence that forced the point:
+# run-e9ecea68, 2026-10-17, a headless dispatch from an interactive `co` session to
+# revise a knowledge plan through `kb_propose`, whose recorded `policy.json` read
+# `enforced: false` with the build-class reason — the dispatch ran under bare `Bash`
+# and the worktree's `Edit`/`Write` grant instead of its own narrower declared grant.
+# Unlike `web-researcher`, there is no canary trade to make here either: its declared
+# grant is already narrower than the build-class default it fell to, so waiting on a
+# canary period would only extend the exact window this fix closes. `bin/agentctl`'s
 # `_run_session` reads this set directly (`enforcing`, `_enforcement_active`, and the
 # `review_allowed` sandbox-settings computation all widen to it) rather than through
-# `_is_review_agent`, because `web-researcher` posts no verdict and must not gain the
-# verdict tool or the review draft-write scope `_VERDICT_AGENTS` membership would carry —
-# see that set's own comment for what it additionally grants. Kept as its own set rather
-# than folded into `_VERDICT_AGENTS` so adding an agent here can never silently hand it
-# `mcp__verdict__review_post` or a draft directory.
-ALWAYS_ENFORCED_AGENTS = frozenset({"web-researcher"})
+# `_is_review_agent`, because neither `web-researcher` nor `planning-orchestrator` posts
+# a verdict and neither must gain the verdict tool or the review draft-write scope
+# `_VERDICT_AGENTS` membership would carry — see that set's own comment for what it
+# additionally grants. Kept as its own set rather than folded into `_VERDICT_AGENTS` so
+# adding an agent here can never silently hand it `mcp__verdict__review_post` or a
+# draft directory.
+ALWAYS_ENFORCED_AGENTS = frozenset({"web-researcher", "planning-orchestrator"})
 
 # The read/search surface every enforceable agent gets. These are TOOLS, not shell:
 # giving the agent Grep and Read is what lets us withhold `Bash(grep ...)` without
@@ -216,20 +249,26 @@ _ENFORCEMENT_GATE_CAVEAT = (
     "READ EVERY GUARANTEE ON THIS POLICY AS CONDITIONAL — FOR THIS AGENT. (`reviewer`, "
     "`security-reviewer` and `shadow-reviewer` are the _VERDICT_AGENTS members this "
     "does NOT apply to: see `_VERDICT_ENFORCEMENT_CAVEAT` instead, their notes[0]. "
-    "`web-researcher`, the one ALWAYS_ENFORCED_AGENTS member, is the same exception by "
-    "a different mechanism: see `_ALWAYS_ENFORCED_CAVEAT` instead, its own notes[0].) The "
+    "`web-researcher` and `planning-orchestrator`, the ALWAYS_ENFORCED_AGENTS members, "
+    "are the same exception by a different mechanism each: see `_ALWAYS_ENFORCED_CAVEAT` "
+    "and `_PLANNING_ORCHESTRATOR_UNCONDITIONAL_CAVEAT` instead, their own notes[0].) The "
     "allow-list binds only when `AGENTCTL_ENFORCE_TOOL_POLICY` is set AND this policy "
-    "is `enforced`; the env var defaults to OFF (ARCH-346), so by default the run "
-    "executes under `bypassPermissions` with NONE of these restrictions applied — "
-    "only the deny-list binds. `enforced: true` here means this policy CLASS is "
-    "enforceable, not that the run you are reading about was enforced. Demonstrated "
-    "live during the review of PR #391: a security-reviewer dispatch ran under "
-    "`bypassPermissions` and successfully executed the very `ruff --fix` the "
-    "exact-match grant denies — true of security-reviewer THEN, before "
-    "platform/specs/reviewers-run-under-their-allow-list made its own enforcement "
-    "unconditional. This note exists because `reason` and the caveats below state "
-    "their guarantees unconditionally, and a reader of this record could not "
-    "otherwise tell which runs they describe."
+    "is `enforced`; the env var defaults to OFF (ARCH-346). The run still executes "
+    "under `dontAsk` either way — every dispatch does, unconditionally (ARCH-346 + "
+    "knowledge#793 round 6) — but with none of these rules riding as `--allowedTools`, "
+    "so what actually binds is `dontAsk` against run_sandbox's `TOOL_ALLOW` base (bare "
+    "`Bash`, `Read`/`Grep`/`Glob`, the worktree/`/tmp` write scope, the "
+    "`kb`/`ops`/`verdict` MCP servers) plus the deny-list — NOT this policy's own "
+    "`allowed`. `enforced: true` here means this policy CLASS is enforceable, not that "
+    "the run you are reading about was enforced. Demonstrated live during the review "
+    "of PR #391: a security-reviewer dispatch ran under `bypassPermissions` (the mode "
+    "`_spawn_claude` fell back to for an unenforced policy, before ARCH-346 + "
+    "knowledge#793 round 6 made `dontAsk` unconditional) and successfully executed the "
+    "very `ruff --fix` the exact-match grant denies — true of security-reviewer THEN, "
+    "before platform/specs/reviewers-run-under-their-allow-list made its own "
+    "enforcement unconditional too. This note exists because `reason` and the caveats "
+    "below state their guarantees unconditionally, and a reader of this record could "
+    "not otherwise tell which runs they describe."
 )
 
 # The two review roles' own version of the caveat above: unlike every other
@@ -276,6 +315,33 @@ _ALWAYS_ENFORCED_CAVEAT = (
     "already carries the hazard. Every other ENFORCEABLE_AGENTS member not in "
     "`_VERDICT_AGENTS` keeps the env-var switch (see `_ENFORCEMENT_GATE_CAVEAT`). "
     "The only rollback for `web-researcher` is reverting this change."
+)
+
+# `planning-orchestrator`'s own version of the caveat above (issue_01M18JZZDGWPV0HTTCJAHPN181):
+# it has no env-var gate either, for a different reason than `web-researcher`'s or the
+# two review roles' — not adversarial content by design, and not real usage exceeding
+# a declared grant, but that the switch this whole mechanism exists to bypass
+# (`AGENTCTL_ENFORCE_TOOL_POLICY`) is unset on the machine that dispatches this agent,
+# so leaving it on the gated `ENFORCEABLE_AGENTS` path alone would change nothing in
+# practice — the exact state the occurrence below was dispatched under.
+# `planning-orchestrator` plans, dispatches and writes through MCP tools and never runs
+# tests or edits code (`projects/agent-platform/agents/planning-orchestrator.md`), so its
+# own declared `tools:` grant is already narrower than the build-class default a headless
+# dispatch of it fell to before this branch existed.
+_PLANNING_ORCHESTRATOR_UNCONDITIONAL_CAVEAT = (
+    "ENFORCEMENT HERE IS UNCONDITIONAL — NOT GATED BY `AGENTCTL_ENFORCE_TOOL_POLICY`, "
+    "AND THERE IS NO SWITCH THAT TURNS IT OFF. `planning-orchestrator` plans, dispatches "
+    "and writes through MCP tools, and never runs tests or edits code — its own declared "
+    "`tools:` grant is already narrower than the build-class default a headless dispatch "
+    "fell to before this branch existed (run-e9ecea68, 2026-10-17: a headless dispatch "
+    "from an interactive `co` session, revising a knowledge plan through `kb_propose`, "
+    "ran under bare `Bash` and the worktree's `Edit`/`Write` grant instead of its own "
+    "narrower declared grant, because `planning-orchestrator` was not yet a member of "
+    "`ENFORCEABLE_AGENTS`). Unlike the other `ENFORCEABLE_AGENTS` members gated by "
+    "`_ENFORCEMENT_GATE_CAVEAT`, there is no canary period to wait on here: a persona "
+    "that already says what it needs must be denied the rest on its first dispatch, not "
+    "after a window of recorded-but-unenforced runs. The only rollback is reverting "
+    "this change."
 )
 
 _LINT_FIX_CAVEAT = (
@@ -613,7 +679,6 @@ def review_tools(repo: str | None) -> tuple[list[str], list[str]]:
         "Bash(gh pr view:*)",
         "Bash(gh pr diff:*)",
         "Bash(gh run view:*)",
-        "Bash(gh pr comment:*)",
         "Bash(agentctl review-post:*)",
     ]
     caveats = [
@@ -681,11 +746,26 @@ _LOCAL_PERSONA_UNCONDITIONAL_CAVEAT = (
 
 def resolve(agent: str, runtime: str, repo: str | None, *,
             denied: list[str] | None = None, eval_mode: bool = False,
-            local_tools: tuple[str, ...] | None = None) -> Policy:
+            local_tools: tuple[str, ...] | None = None,
+            declared_tools: tuple[str, ...] = ()) -> Policy:
     """The one place an agent's effective tool policy is decided.
 
     `denied` is the caller's deny-list (agentctl's `_disallowed_tools`), passed in
     rather than recomputed here so there is exactly one deny-list in the system.
+
+    `declared_tools` (CQ·707) is the agent's own resolved `tools:` grant —
+    `bin/agentctl`'s `_resolved_agent_tools`, for ANY enforceable agent, not only a
+    local persona (`local_tools`, below, is a different, narrower case). Consulted
+    on two branches: `base == "planning-orchestrator"` (issue_01M18JZZDGWPV0HTTCJAHPN181)
+    takes it as `allowed` minus whatever `denied` already names (round 2 of the
+    same issue — see that branch's own comment for why the subtraction happens
+    here rather than in `bin/agentctl`); the ordinary (non-eval)
+    `base in ENFORCEABLE_AGENTS` ladder below instead reads it through
+    `sibling_repos.sibling_rules` — a rule in it that names a registered sibling
+    repo under this dispatch repo's own entity is carried into `allowed` verbatim,
+    and nothing else in `declared_tools` is, on that branch. Omitted (the default,
+    `()`) is a no-op — every existing caller that never passes this resolves
+    exactly as before.
 
     `eval_mode` (the review-replay eval harness, agent-platform#813 round 1): a
     review-class agent dispatched with `--eval-mode` gets the eval allow-list —
@@ -782,6 +862,61 @@ def resolve(agent: str, runtime: str, repo: str | None, *,
                    "AGENTCTL_ENFORCE_TOOL_POLICY is set."],
         )
 
+    if base == "planning-orchestrator":
+        # Its own branch, not the generic enforceable-agent path below: that path
+        # adds `_READ_SURFACE`/`_GIT_READ`/`review_tools`'s `gh` grant and (for
+        # `_VERDICT_AGENTS`) the verdict tool and the review draft-write scope — all
+        # of which assume a review- or git-reading role this agent's own definition
+        # does not claim. `planning-orchestrator` plans, dispatches and writes
+        # through MCP tools, and never runs tests or edits code
+        # (issue_01M18JZZDGWPV0HTTCJAHPN181). `allowed` is `declared_tools`, minus
+        # whatever `deny` already names — this agent's own resolved roster `tools:`
+        # grant (already validated a tuple of strings by `bin/agentctl`'s
+        # `_resolved_agent_tools` before this call), carried as-is rather than
+        # re-typed as a literal here the way `_WEB_RESEARCH_SURFACE` is for
+        # `web-researcher` — the one list in the knowledge repo stays the one list
+        # this resolver reads, the same reasoning the generic branch's sibling-repo
+        # grant follows for carrying a declared rule verbatim (see `sibling_grant`
+        # below).
+        #
+        # ROUND 2 (same issue, reviewer finding): the roster grant names
+        # `ListAgents` and `SendMessage`, and `bin/agentctl`'s `_MESSAGING_DENY` is
+        # already unconditional in `denied` — every caller of this branch passes
+        # `denied=_disallowed_tools(...)`, which merges `_MESSAGING_DENY` in for
+        # every dispatch, no exception (see that function's own comment). Carrying
+        # `declared_tools` verbatim therefore put two tools in `allowed` that
+        # `--disallowedTools` refuses outright; subtracted here, against the SAME
+        # `deny` tuple this branch already records on the `Policy`, rather than
+        # copied into a second list — one source of truth for what is denied, kept
+        # where it already lived (`bin/agentctl`'s deny-list constants), not
+        # duplicated into this module.
+        allowed = tuple(t for t in declared_tools if t not in deny)
+        dropped = tuple(t for t in declared_tools if t in deny)
+        notes = [_PLANNING_ORCHESTRATOR_UNCONDITIONAL_CAVEAT,
+                 "runs under `dontAsk`, UNCONDITIONALLY: anything outside this "
+                 "agent's own declared `tools:` grant is DENIED, not prompted, "
+                 "whether or not AGENTCTL_ENFORCE_TOOL_POLICY is set."]
+        if dropped:
+            notes.append(
+                "DROPPED FROM `allowed`, NOT GRANTED (denied unconditionally on "
+                "every dispatch by bin/agentctl's own deny-list, carried into this "
+                "call's `denied` argument — see `denied` on this policy): "
+                + ", ".join(dropped) + ". Declared in this agent's roster `tools:` "
+                "line, but recording either in `allowed` would claim a grant this "
+                "run can never exercise.")
+        return Policy(
+            agent=agent, runtime=runtime, repo=repo,
+            allowed=allowed, denied=deny, enforced=True,
+            permission_mode=MODE_ENFORCE,
+            reason=("plan/dispatch/write orchestrator: needs no arbitrary shell, so "
+                    "its own declared `tools:` grant, minus anything already denied "
+                    "unconditionally (see notes), is a real control and IS the "
+                    "allow-list — no generic enforceable-agent surface (read-only "
+                    "git, `gh`, the verdict tool, the review draft-write scope) is "
+                    "added, since none of it is this agent's own grant."),
+            notes=notes,
+        )
+
     if eval_mode:
         allowed = (list(_READ_SURFACE) + list(_GIT_READ) + list(_GIT_READ_BRANCH)
                   + list(_EVAL_MODE_RESULT_WRITE))
@@ -831,7 +966,23 @@ def resolve(agent: str, runtime: str, repo: str | None, *,
                    + list(_REVIEW_KB_SURFACE))
         # The verdict is the review's only output. Its own server posts it (run_verdict).
         allowed += [_VERDICT_TOOL]
+    # CQ·707: this agent's own declared `tools:` rules that name a registered
+    # sibling repo under this dispatch's own entity — verbatim, and nothing else
+    # `declared_tools` carries (`sibling_repos.sibling_rules`'s own docstring).
+    # `sibling_repos is None` (deploy-window only — see the import block's own
+    # comment) degrades to no grant, the same "no siblings declared" `bin/
+    # agentctl`'s own `SR is None` branches already fall back to.
+    sibling_grant = (list(sibling_repos.sibling_rules(declared_tools, repo))
+                     if sibling_repos is not None else [])
+    allowed += sibling_grant
     notes = list(caveats)
+    if sibling_grant:
+        notes.append(
+            "sibling repo grant (CQ·707): " + ", ".join(sibling_grant) + " — carried "
+            "verbatim from this agent's own declared `tools:` line because each names "
+            "a registered sibling repo sharing this dispatch's entity; `worktrees."
+            "ensure_sibling_worktree` places that repo readably at `../<repo>` before "
+            "this run starts. No other declared tool is carried by this grant.")
     # FIRST, because it qualifies everything after it. The two review roles get their
     # own version: their enforcement has no env-var gate at all (see that caveat).
     notes.insert(0, _VERDICT_ENFORCEMENT_CAVEAT if base in _VERDICT_AGENTS

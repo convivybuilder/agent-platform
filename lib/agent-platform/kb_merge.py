@@ -348,6 +348,10 @@ class Facts:
     review_reasons: list = field(default_factory=list)
     gate_head: str = ""
     companions: dict = field(default_factory=dict)  # (repo, num) -> state or None
+    # (repo, num) -> why that companion's state is None above, when the caller has a reason
+    # (a gh failure's stderr, or a mint failure); absent when the caller never looked (a key
+    # `companions` also lacks) or recorded no reason.
+    companion_errors: dict = field(default_factory=dict)
     author: dict | None = None
     policy: AP.Policy | AP.Fallback | None = None
     changes: list[Change] | None = None
@@ -581,7 +585,11 @@ def refusals(f: Facts, config: LibraryConfig | None = None) -> list[str]:
         state = f.companions.get(key)
         repo, num = key
         if state is None:
-            out.append(f"the companion {repo}#{num} could not be read")
+            reason = f.companion_errors.get(key)
+            if reason:
+                out.append(f"the companion {repo}#{num} could not be read: {reason}")
+            else:
+                out.append(f"the companion {repo}#{num} could not be read")
         elif state.upper() != "MERGED":
             out.append(f"the companion {repo}#{num} is {state}, not merged")
     return out

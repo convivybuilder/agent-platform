@@ -363,17 +363,31 @@ def test_write_file_refusal_is_reported_through_the_shared_error_contract(
     assert "cannot write" in capsys.readouterr().err
 
 
-def test_crews_emits_the_envelope_the_module_builds(session_agent_cli, emitted, monkeypatch):
+def test_crews_passes_the_live_session_map_from_sessions(session_agent_cli, emitted, monkeypatch):
     """`session-agent crews` takes no name and answers about the host, the same
-    as `sessions` and `crews-root`; the CLI's only job is to emit what
-    session_crews.crews() returns, once, as the envelope Deck decodes."""
-    monkeypatch.setattr(session_agent_cli.SCR, "crews",
-                        lambda: {"crews": [{"id": "signpost"}]})
+    as `sessions` and `crews-root`. Its job is to build the live-session map
+    from the same tmux read `sessions` uses (`SL.sessions`), not a second
+    reader, and hand it to `session_crews.crews()` so a crew's served
+    `sessionId` can prefer a live session over a stale recorded one
+    (issue_01M2XGVY221MG0Z0YFZBRPHC8N) — then emit exactly what that call
+    returns, once, as the envelope Deck decodes."""
+    monkeypatch.setattr(session_agent_cli.SL, "sessions", lambda: {"sessions": [
+        {"name": "signpost", "sessionId": "$27", "path": "/x", "windows": 1, "attached": False},
+        {"name": "no-id", "sessionId": None, "path": None, "windows": None, "attached": None},
+    ]})
+    received = {}
+
+    def fake_crews(live_sessions):
+        received["live_sessions"] = live_sessions
+        return {"crews": [{"id": "signpost"}]}
+
+    monkeypatch.setattr(session_agent_cli.SCR, "crews", fake_crews)
     monkeypatch.setattr(session_agent_cli.sys, "argv", ["session-agent", "crews"])
 
     rc = session_agent_cli.main()
 
     assert rc == 0
+    assert received["live_sessions"] == {"signpost": "$27"}
     assert emitted == [{"crews": [{"id": "signpost"}]}]
 
 

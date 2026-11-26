@@ -27,11 +27,13 @@ check stays the release gate's own job, in Shipwright's `tools/release`;
 nothing here changes `publish-engine` itself.
 
 THIS MODULE NEVER RE-IMPLEMENTS A DETECTOR, A PATTERN OR THE ENGINE LIST. It
-locates Shipwright's checkout, exports its `origin/main` (never whatever
-branch Shipwright's own primary checkout happens to be on — company/
-decisions/0008's layout puts five repositories beside each other, and nothing
-pins Shipwright's own branch to that), and runs the real `bin/publish-engine
---scan-only` against the commits being compared.
+locates Shipwright's checkout (only to read its `origin` remote URL), fetches
+Shipwright's own `main` into this scan's OWN bare mirror (never Shipwright's
+shared checkout, and never whatever branch that checkout's own working copy
+happens to be on — company/decisions/0008's layout puts five repositories
+beside each other, and nothing pins Shipwright's own branch to that), exports
+`main` from that mirror, and runs the real `bin/publish-engine --scan-only`
+against the commits being compared.
 
 ANY EXIT OTHER THAN 0 OR 1 BLOCKS THE PUSH — a refusal, an engine too old to
 know `--scan-only`, or death by signal all read the same way to a caller
@@ -45,10 +47,11 @@ ones outside publish-engine's five scannable repositories.
 inside a scannable repository's own pre-push hook and treats that same
 rejection as a misconfigured hook instead, blocking the push.
 
-FAILS CLOSED, WITH ONE CARVE-OUT FOR A MISSING CHECKOUT. When a fetch of
-Shipwright's origin's main, `bin/publish-engine` inside its `origin/main`,
-either names file, or a parent commit to compare against cannot be found,
-read, fetched, or parsed, `scan_commits` refuses — neither `agentctl
+FAILS CLOSED, WITH ONE CARVE-OUT FOR A MISSING CHECKOUT. When Shipwright's
+checkout's own `origin` URL, a fetch of Shipwright's main into this scan's own
+mirror, `bin/publish-engine` inside that mirror's `main`, either names file,
+or a parent commit to compare against cannot be found, read, fetched, or
+parsed, `scan_commits` refuses — neither `agentctl
 publish` nor a push through the pre-push hook may ever push a tree it could
 not scan. A MISSING CHECKOUT ITSELF is different: an adopter instance has no
 Shipwright at all, and `agentctl publish` runs this gate against every
@@ -78,6 +81,7 @@ in this module.
 """
 from __future__ import annotations
 
+import contextlib
 import functools
 import io
 import os
@@ -90,6 +94,7 @@ import tempfile
 from pathlib import Path
 from urllib.parse import unquote
 
+import github_app as GA
 import operator_config as OC
 
 # argparse's own message when a positional's `choices=` rejects a value,
@@ -497,29 +502,101 @@ def machine_names_file() -> Path:
         return Path.home() / ".config" / "convivy" / "machine-names"
 
 
+# Where this scan keeps its OWN bare mirror of Shipwright's `main`, relative to the
+# account home — the same `.local/state/agent-platform` tree `tool_session_scratch_root`
+# and `agent_postgres_socket_dir` (`run_sandbox.py`) already use for this platform's own
+# state, never inside any checkout a crew's own branch ref can reach. On 2026-11-18, a
+# Shipwright dispatched run's own branch ref — `refs/heads/agent/coder-...`, left in
+# Shipwright's SHARED checkout, pointing at a commit that lived only in that run's
+# private object store — made `_fetch_shipwright_main`'s old fetch (straight into that
+# checkout) fail with "fatal: bad object ...; did not send all necessary objects", since
+# git's post-fetch connectivity check walks every local ref in the repository being
+# fetched INTO, not only the refspec just written. That refused every `agentctl publish`
+# on the machine for about ten minutes (the same shape hit an Archy run on 2026-10-19).
+# This mirror is fetched into instead, and no crew ever writes a ref into it, so no
+# ref it does not itself fetch can ever make its own connectivity check fail.
+SHIPWRIGHT_MIRROR_RELDIR = Path(".local/state/agent-platform/shipwright-mirror")
+
+
+def shipwright_mirror_dir() -> Path:
+    """Where `_fetch_shipwright_main` keeps its own bare mirror of Shipwright's `main`
+    (`SHIPWRIGHT_MIRROR_RELDIR`) — a fixed, predictable path, named once here so this
+    module and its own tests can never name different locations."""
+    return Path.home() / SHIPWRIGHT_MIRROR_RELDIR
+
+
+def _shipwright_origin_url(checkout: Path) -> str:
+    """`checkout`'s own `origin` remote URL — the ONLY thing this gate ever reads from
+    Shipwright's shared checkout now that `_fetch_shipwright_main` fetches into its own
+    mirror rather than into `checkout`: reading the URL rather than hard-coding or
+    duplicating it means the mirror's fetch authenticates exactly as a fetch against
+    `checkout` itself already would, with no separate credential path to keep in sync."""
+    result = subprocess.run(
+        ["git", "-C", str(checkout), "remote", "get-url", "origin"],
+        capture_output=True, text=True, env=_clean_git_env(),
+    )
+    if result.returncode != 0:
+        raise PublishScanRefused(
+            f"could not read {checkout}'s origin remote URL: {result.stderr.strip()}"
+        )
+    return result.stdout.strip()
+
+
+def _shipwright_github_slug(url: str) -> str | None:
+    """`owner/repo` for Shipwright's own `origin` URL, when it resolves to
+    github.com — the same `_GITHUB_REMOTE_RE`/`_decode_github_slug` pair this
+    module already uses to recognize one of its five scannable repositories by
+    their push remote (E10 S10a revise round 2). `None` for anything else (no
+    github.com host, or a slug `_decode_github_slug` cannot read as plain
+    `owner/repo`) — `_fetch_shipwright_main` fetches over the checkout's own
+    ambient credential in that case, same as before this conversion; every
+    test fixture here is a local path, which takes that branch."""
+    match = _GITHUB_REMOTE_RE.match(url.strip())
+    if match is None:
+        return None
+    return _decode_github_slug(match.group("slug"))
+
+
 # How long `_fetch_shipwright_main`'s own `git fetch` may run before this gate gives up
 # and refuses, rather than letting a stalled network call hang every push indefinitely.
 _SHIPWRIGHT_FETCH_TIMEOUT_S = 30
 
 
-def _fetch_shipwright_main(checkout: Path) -> None:
-    """`git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main` in
-    `checkout`, so `_export_shipwright_tree`'s own `git archive origin/main` (called
-    right after this, in every caller) reads Shipwright's CURRENT main rather than
-    whatever this checkout's `origin/main` happened to point at the last time someone
-    fetched it by hand. On 2026-10-31, after a Shipwright merge at 15:43:07Z, every
-    `agentctl publish` kept refusing for hours on a finding that merge had already
-    fixed, because nothing in this module ever fetched this checkout — someone had to
-    run `git fetch origin` in it by hand before publishing could resume.
+def _fetch_shipwright_main(checkout: Path) -> Path:
+    """Fetches Shipwright's CURRENT `main` into THIS SCAN'S OWN bare mirror
+    (`shipwright_mirror_dir`), never into `checkout` — `checkout` is read ONLY for its
+    `origin` remote URL (`_shipwright_origin_url`), so the mirror's fetch authenticates
+    exactly as a fetch against `checkout` already would; `checkout` is never fetched
+    into or written. Returns the mirror's own path, for `_export_shipwright_tree`'s
+    `git archive` (called right after this, in every caller) to read `main` from.
 
-    Exactly that one refspec, `--no-tags` so nothing beyond it is written, into the
-    plain remote-tracking ref `refs/remotes/origin/main` — never `checkout`'s own HEAD,
-    index, or whatever local branch it happens to be on; `git archive origin/main`
-    reads a ref, not a checkout, so this never needs one and must never create one.
-    `GIT_TERMINAL_PROMPT=0` stops a credential prompt from hanging the push, and the
-    bounded timeout stops a stalled network call from doing the same; either failure
-    raises `PublishScanRefused`, matching this module's fail-closed stance, rather than
-    letting `_export_shipwright_tree` archive a tree that might not be current.
+    On 2026-10-31, after a Shipwright merge at 15:43:07Z, every `agentctl publish` kept
+    refusing for hours on a finding that merge had already fixed, because nothing in
+    this module ever fetched Shipwright's checkout — someone had to run `git fetch
+    origin` in it by hand before publishing could resume. On 2026-11-18, fetching
+    straight into that SHARED checkout caused the opposite failure: a Shipwright
+    dispatched run had left its own branch ref there, pointing at a commit that lived
+    only in that run's private object store, and git's post-fetch connectivity check —
+    which walks every local ref in the repository being fetched INTO, not only the
+    refspec just written — failed the fetch with "fatal: bad object ...; did not send
+    all necessary objects", refusing every `agentctl publish` on the machine for about
+    ten minutes (the same shape hit an Archy run on 2026-10-19). Fetching into this
+    scan's own mirror, which no crew ever writes a ref into, closes that off: the only
+    ref ever in it is the one this function itself fetches.
+
+    The mirror is created, as a bare repository (`git init --bare`), the first time
+    this runs; every later call reuses it, so `main`'s fetch is an ordinary,
+    usually-fast-forward update rather than a fresh clone each time. `git init` on an
+    already-initialized directory is idempotent and never touches existing refs, so two
+    scans racing to create the mirror on its very first use are both safe.
+
+    Exactly one refspec, `--no-tags` so nothing beyond it is written, straight into the
+    mirror's own `refs/heads/main` — never `checkout`'s HEAD, index, or whatever local
+    branch it happens to be on. `GIT_TERMINAL_PROMPT=0` stops a credential prompt from
+    hanging the push, and the bounded timeout stops a stalled network call from doing
+    the same; either failure raises `PublishScanRefused`, matching this module's
+    fail-closed stance, rather than letting `_export_shipwright_tree` archive a tree
+    that might not be current.
 
     `_clean_git_env` strips only git's own local-repo variables; its other callers
     never fetch, so a config or transport override reaching them never matters. This
@@ -529,10 +606,21 @@ def _fetch_shipwright_main(checkout: Path) -> None:
     `git_credential_guard_env` already force, for the same reason — and drops
     `GIT_SSH_COMMAND`, `GIT_SSH`, `GIT_PROXY_COMMAND` and `GIT_ALLOW_PROTOCOL` when the
     caller's own environment set any of them, so none of this process's own config or
-    transport restriction can point `origin` at anything other than Shipwright's real
-    remote, or block the protocol that remote needs. `checkout`'s own `.git/config`
-    still names `origin`'s URL, and ssh reads its own configuration, so authentication
-    is unaffected; only an EXTRA override from outside the checkout is closed off.
+    transport restriction can point the fetch at anything other than Shipwright's real
+    remote, or block the protocol that remote needs. The URL itself still comes from
+    `checkout`'s own `.git/config` (via `_shipwright_origin_url`); only an EXTRA
+    override from outside the checkout is closed off.
+
+    When that URL resolves to github.com, `_shipwright_github_slug` names the
+    `owner/repo` and the fetch authenticates with a minted convivy-bosun read
+    token (E10 S10a, platform/specs/github-credential-seam) instead of this
+    process's own ambient ssh key or `gh` login — the same `GA.run_git_config_pairs`
+    pairs `worktrees._github_fetch` and `cmd_git` already build. A failed mint
+    raises `PublishScanRefused`, the same severity this function already gives an
+    unreadable Shipwright checkout or a failed fetch; it never falls back to the
+    ambient credential. Any other URL (every test fixture here, a local path)
+    fetches exactly as it always has, and ssh reads its own configuration for that
+    case.
 
     Dropping `GIT_ALLOW_PROTOCOL` matters because `github_app.py`'s `push_env` sets it
     to `https` on `agentctl publish`'s own push, scoped to that push's own HTTPS
@@ -548,39 +636,89 @@ def _fetch_shipwright_main(checkout: Path) -> None:
 
     Skips the fetch entirely when `AGENTCTL_RUN_ID` is set: that means this process is
     itself a dispatched run, and `bin/push-content-gate` runs this module from inside
-    such a run's own `git push` (`run_sandbox.py`'s write protection around a
-    dispatched run's linked worktree denies a write into the Shipwright checkout from
-    inside the run). The fetch below could only fail against that denial, so skipping
-    it — rather than unsetting `AGENTCTL_RUN_ID` or otherwise working around the
-    sandbox — leaves `_export_shipwright_tree` to archive `origin/main` exactly as this
-    checkout already has it, the same as before this fetch existed."""
+    such a run's own `git push` (`run_sandbox.py`'s write protection keeps the entire
+    `.local/state/agent-platform` tree — this mirror included — out of every
+    dispatch's `allowWrite`, by design, never only by omission). The fetch below could
+    only fail against that denial, so skipping it — rather than unsetting
+    `AGENTCTL_RUN_ID` or otherwise working around the sandbox — leaves
+    `_export_shipwright_tree` to archive `main` exactly as the mirror already has it
+    (read access to this tree is not denied the same way), the same as before this
+    fetch existed."""
+    mirror = shipwright_mirror_dir()
     if os.environ.get("AGENTCTL_RUN_ID"):
-        return
+        return mirror
+    url = _shipwright_origin_url(checkout)
+    if not (mirror / "HEAD").is_file():
+        mirror.mkdir(parents=True, exist_ok=True)
+        init = subprocess.run(
+            ["git", "init", "-q", "--bare", str(mirror)],
+            capture_output=True, text=True, env=_clean_git_env(),
+        )
+        if init.returncode != 0:
+            raise PublishScanRefused(
+                f"could not create {mirror} as this scan's own bare mirror of "
+                f"Shipwright's main: {init.stderr.strip()}"
+            )
     env = _clean_git_env()
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GIT_CONFIG_NOSYSTEM"] = "1"
     env["GIT_CONFIG_GLOBAL"] = os.devnull
     for var in ("GIT_SSH_COMMAND", "GIT_SSH", "GIT_PROXY_COMMAND", "GIT_ALLOW_PROTOCOL"):
         env.pop(var, None)
+    # When `url` resolves to github.com, authenticate with a minted convivy-
+    # bosun read token (E10 S10a, platform/specs/github-credential-seam)
+    # rather than this checkout's own ambient ssh key or `gh` login — the
+    # same `GA.run_git_config_pairs` pairs `worktrees._github_fetch` and
+    # `cmd_git` already build. Any other `url` (every test fixture here, a
+    # local path) fetches exactly as it always has, under
+    # `contextlib.nullcontext()` so no mint is attempted. A failed mint
+    # fails this scan closed, the same severity `_fetch_shipwright_main`
+    # already gives an unreadable Shipwright checkout or a failed fetch —
+    # never a fallback to the ambient credential. The fetch itself runs
+    # INSIDE the mint's `with` block, so the token is still live for the
+    # whole `git fetch` rather than already revoked by the time it runs.
+    slug = _shipwright_github_slug(url)
     try:
-        result = subprocess.run(
-            ["git", "-C", str(checkout), "fetch", "--no-tags", "origin",
-             "refs/heads/main:refs/remotes/origin/main"],
-            capture_output=True, text=True, env=env, timeout=_SHIPWRIGHT_FETCH_TIMEOUT_S,
-        )
-    except subprocess.TimeoutExpired as exc:
+        if slug is None:
+            token_ctx = contextlib.nullcontext()
+        else:
+            app = GA.installed_app()
+            token_ctx = GA.mint_token(slug, "read", key_path=app.key_path, app_id=app.app_id)
+        with token_ctx as token:
+            if slug is not None:
+                env = GA.strip_git_trace_env(env)
+                pairs = GA.run_git_config_pairs(token, slug)
+                for offset, (key, value) in enumerate(pairs):
+                    env[f"GIT_CONFIG_KEY_{offset}"] = key
+                    env[f"GIT_CONFIG_VALUE_{offset}"] = value
+                env["GIT_CONFIG_COUNT"] = str(len(pairs))
+            try:
+                result = subprocess.run(
+                    ["git", "-C", str(mirror), "fetch", "--no-tags", url,
+                     "refs/heads/main:refs/heads/main"],
+                    capture_output=True, text=True, env=env,
+                    timeout=_SHIPWRIGHT_FETCH_TIMEOUT_S,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise PublishScanRefused(
+                    f"fetching Shipwright's main into {mirror} timed out after "
+                    f"{_SHIPWRIGHT_FETCH_TIMEOUT_S}s; cannot run Builder's content "
+                    f"scan on a tree that might not be current"
+                ) from exc
+            if result.returncode != 0:
+                raise PublishScanRefused(
+                    f"could not fetch Shipwright's main into {mirror}: "
+                    f"{result.stderr.strip()}"
+                )
+    except GA.Unreadable as e:
         raise PublishScanRefused(
-            f"fetching {checkout}'s origin main timed out after "
-            f"{_SHIPWRIGHT_FETCH_TIMEOUT_S}s; cannot run Builder's content scan on a "
-            f"tree that might not be current"
-        ) from exc
-    if result.returncode != 0:
-        raise PublishScanRefused(
-            f"could not fetch {checkout}'s origin main: {result.stderr.strip()}"
-        )
+            f"cannot mint a read-only GitHub token for {slug}: {e}; refusing to "
+            f"fetch Shipwright's main without one"
+        ) from e
+    return mirror
 
 
-def _refuse_unsafe_tar_member(checkout: Path, dest: Path, member: tarfile.TarInfo) -> None:
+def _refuse_unsafe_tar_member(source: Path, dest: Path, member: tarfile.TarInfo) -> None:
     """By-hand stand-in for `tarfile.data_filter` (PEP 706), for Python 3.11.2 — the
     minimum this gate supports, shipped before the `filter` keyword `extractall` needs
     to use that stdlib filter arrived in 3.11.4. Raises `PublishScanRefused` on every
@@ -601,31 +739,31 @@ def _refuse_unsafe_tar_member(checkout: Path, dest: Path, member: tarfile.TarInf
     name = member.name
     if os.path.isabs(name):
         raise PublishScanRefused(
-            f"{checkout}'s origin/main export carries an absolute member name, "
+            f"{source}'s main export carries an absolute member name, "
             f"{member.name!r}; refusing to extract it"
         )
     dest_real = os.path.realpath(dest)
     target_real = os.path.realpath(os.path.join(dest_real, name))
     if os.path.commonpath([target_real, dest_real]) != dest_real:
         raise PublishScanRefused(
-            f"{checkout}'s origin/main export carries {member.name!r}, which "
+            f"{source}'s main export carries {member.name!r}, which "
             f"resolves outside the extraction directory; refusing to extract it"
         )
     if member.isdev():
         raise PublishScanRefused(
-            f"{checkout}'s origin/main export carries a device or FIFO member, "
+            f"{source}'s main export carries a device or FIFO member, "
             f"{member.name!r}; refusing to extract it"
         )
     if not (member.isreg() or member.isdir() or member.issym() or member.islnk()):
         raise PublishScanRefused(
-            f"{checkout}'s origin/main export carries a member of a type "
+            f"{source}'s main export carries a member of a type "
             f"data_filter refuses ({member.type!r}), {member.name!r}; refusing "
             f"to extract it"
         )
     if member.issym() or member.islnk():
         if os.path.isabs(member.linkname):
             raise PublishScanRefused(
-                f"{checkout}'s origin/main export carries a link with an absolute "
+                f"{source}'s main export carries a link with an absolute "
                 f"target, {member.name!r} -> {member.linkname!r}; refusing to "
                 f"extract it"
             )
@@ -636,22 +774,24 @@ def _refuse_unsafe_tar_member(checkout: Path, dest: Path, member: tarfile.TarInf
         link_target_real = os.path.realpath(link_target)
         if os.path.commonpath([link_target_real, dest_real]) != dest_real:
             raise PublishScanRefused(
-                f"{checkout}'s origin/main export carries a link leaving the "
+                f"{source}'s main export carries a link leaving the "
                 f"extraction directory, {member.name!r} -> {member.linkname!r}; "
                 f"refusing to extract it"
             )
 
 
 def _export_shipwright_tree(checkout: Path) -> Path:
-    """Shipwright's `origin/main`, fetched fresh then extracted into a fresh temp
-    directory.
+    """Shipwright's `main`, fetched fresh into this scan's own mirror then extracted
+    into a fresh temp directory.
 
-    `_fetch_shipwright_main` runs first, so the archive below reads `origin/main` as it
-    stands on Shipwright's own remote right now, not a snapshot from whenever this
-    checkout was last fetched by hand. `git archive`, never `git checkout`: neither this
-    nor the fetch above ever touches `checkout`'s own working tree or HEAD, so both are
-    safe to call against the operator's primary Shipwright checkout even while that
-    checkout sits on some other branch.
+    `_fetch_shipwright_main` runs first and hands back that mirror's own path, so the
+    archive below reads `main` as it stands on Shipwright's own remote right now, not a
+    snapshot from whenever the mirror was last fetched. `git archive`, never `git
+    checkout`: this never touches `checkout`'s own working tree, HEAD, or any ref of
+    its own at all — `checkout` is read only for its `origin` URL
+    (`_shipwright_origin_url`, inside `_fetch_shipwright_main`) — so this is safe to
+    call against the operator's primary Shipwright checkout even while that checkout
+    sits on some other branch, or carries a ref of a crew's own.
 
     Extracts with `tarfile`'s own `data_filter` (PEP 706) when this Python has it;
     `extractall`'s `filter` keyword, needed to request it, arrived only in 3.11.4, so on
@@ -663,16 +803,16 @@ def _export_shipwright_tree(checkout: Path) -> Path:
     itself refuses on every one of those, and refusing one shape MORE than
     `data_filter` does (an absolute member name; see that function's own docstring).
     """
-    _fetch_shipwright_main(checkout)
+    mirror = _fetch_shipwright_main(checkout)
     dest = Path(tempfile.mkdtemp(prefix="publish-engine-src-"))
     archive = subprocess.run(
-        ["git", "-C", str(checkout), "archive", "origin/main"],
+        ["git", "-C", str(mirror), "archive", "refs/heads/main"],
         capture_output=True, env=_clean_git_env(),
     )
     if archive.returncode != 0:
         shutil.rmtree(dest, ignore_errors=True)
         raise PublishScanRefused(
-            f"could not export {checkout} at origin/main: "
+            f"could not export {mirror} at refs/heads/main: "
             f"{archive.stderr.decode(errors='replace').strip()}"
         )
     try:
@@ -682,12 +822,12 @@ def _export_shipwright_tree(checkout: Path) -> Path:
             else:
                 members = tar.getmembers()
                 for member in members:
-                    _refuse_unsafe_tar_member(checkout, dest, member)
+                    _refuse_unsafe_tar_member(mirror, dest, member)
                 tar.extractall(dest, members=members)
     except tarfile.TarError as exc:
         shutil.rmtree(dest, ignore_errors=True)
         raise PublishScanRefused(
-            f"could not extract {checkout}'s origin/main export: {exc}"
+            f"could not extract {mirror}'s main export: {exc}"
         ) from exc
     except PublishScanRefused:
         shutil.rmtree(dest, ignore_errors=True)
@@ -892,7 +1032,7 @@ def _scan_added_findings(
         engine = export_dir / "bin" / "publish-engine"
         if not engine.is_file():
             raise PublishScanRefused(
-                f"{checkout} at origin/main has no bin/publish-engine; "
+                f"Shipwright's main (fetched for {checkout}) has no bin/publish-engine; "
                 f"cannot run Builder's content scan"
             )
 

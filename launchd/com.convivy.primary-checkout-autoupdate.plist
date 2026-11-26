@@ -40,7 +40,8 @@
     <string>__HOME__/.local/deploy/agent-platform-shared</string>
     <!-- launchd hands a job a THIN PATH with no /opt/homebrew and no
          ~/.local/bin (ARCH-086). The script's own paths are absolute, but the
-         check it calls is `#!/usr/bin/env python3.11`, and python3.11 lives in
+         check it calls is `#!/usr/bin/env python3`, and the Homebrew python3
+         that satisfies the check's sys.version_info floor lives in
          /opt/homebrew/bin — so without this the guard cannot execute and the
          pull refuses every hour. Caught by deploying it, not by review: the
          review reasoned about the script and the check is a second hop.

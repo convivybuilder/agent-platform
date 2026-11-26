@@ -106,6 +106,16 @@ case "$*" in
         if [ "${PRISMA_GENERATES:-no}" = "yes" ]; then : > "$PRISMA_STATE"; exit 0; fi
         exit 1
         ;;
+    *"render_config.py"*)
+        # CQ·670 / E34: the launcher now renders active-config.yaml (the 4th
+        # argv here) before exec, on every start. This is neither a probe nor
+        # a generate call, so it must not land in $PY_LOG. The render's own
+        # merge logic is covered by tests/test_render_config.py against the
+        # real render_config.py; this stub only has to let the launcher reach
+        # exec, the same way the equivalent case in test_gateway_provision_db.sh does.
+        : > "$4"
+        exit 0
+        ;;
     *)
         echo "UNEXPECTED $*" >> "$PY_LOG"
         exit 2

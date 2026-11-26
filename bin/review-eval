@@ -52,6 +52,7 @@ import builder_root as BR  # noqa: E402
 import dispatch_env as DE  # noqa: E402
 import github_app as GA  # noqa: E402
 import projects  # noqa: E402
+import model_providers as MP  # noqa: E402
 import review_eval_corpus as REC  # noqa: E402
 import review_eval_replay as RER  # noqa: E402
 import review_eval_scoring as RSC  # noqa: E402
@@ -213,6 +214,27 @@ def cmd_replay_run(args: argparse.Namespace) -> int:
               f"{', '.join(sorted(STANDARD_ARMS))}", file=sys.stderr)
         return 2
     arms = _arms_for(keys, full=args.full_corpus)
+
+    # Refuse a gateway arm whose provider this install has not enabled
+    # (CQ·669, E34 — model_providers.refusal(), merged in slice 1, had
+    # nothing calling it for review-eval until now). An EXPLICIT --models
+    # request names exactly what the operator wants replayed, so a disabled
+    # one is refused outright, with nothing dispatched; the DEFAULT run
+    # (every standard arm) instead skips a disabled arm with a note, so one
+    # ungated provider going dark doesn't block the whole replay.
+    explicit = bool(args.models)
+    gateway_refusals = [(arm, msg) for arm in arms
+                       if arm.is_gateway and (msg := MP.refusal(arm.model))]
+    if explicit and gateway_refusals:
+        for arm, msg in gateway_refusals:
+            print(f"error: {arm.key}: {msg}", file=sys.stderr)
+        return 2
+    if gateway_refusals:
+        skipped = {arm.key for arm, _ in gateway_refusals}
+        for arm, msg in gateway_refusals:
+            print(f"replay: skipping arm {arm.key} (model {arm.model}) — {msg}",
+                 file=sys.stderr)
+        arms = [arm for arm in arms if arm.key not in skipped]
 
     per_model_cap = dict(RES.DEFAULT_PER_MODEL_CAP_USD)
     for item in args.model_cap or []:

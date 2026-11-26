@@ -31,7 +31,6 @@ import os
 import stat
 import subprocess as sp
 import sys
-import tempfile
 import textwrap
 from pathlib import Path
 
@@ -54,8 +53,6 @@ MARKER = "# managed-by: agent-platform push-gate"
 # itself uses for its two probes.
 FORBIDDEN_PROBE_PATH = "push-gate-probe/forbidden.txt"
 CLEAN_PROBE_PATH = "push-gate-probe/clean.txt"
-
-_FAKE_HOME = tempfile.mkdtemp(prefix="push-gate-verify-test-home-")
 
 # A content-aware fake publish-engine: reads BUILDER_PRIVATE_NAMES for real and
 # greps the real git tree at --from/--ref for each of its lines, so a probe
@@ -184,10 +181,22 @@ def operator_config(tmp_path, names_files):
 
 
 @pytest.fixture
-def base_env(operator_config):
-    """The environment every `push-gate-verify` run in this file runs under."""
+def base_env(operator_config, tmp_path_factory):
+    """The environment every `push-gate-verify` run in this file runs under.
+
+    `HOME` is a fresh directory per test (never a shared module-level one):
+    `publish_scan.shipwright_mirror_dir` lives under it, and each test's own
+    `operator_config` points `shipwright_checkout` at an unrelated, from-
+    scratch Shipwright fixture, so two tests sharing one `HOME` would have
+    the second test's fetch into the first test's already-populated mirror
+    rejected as a non-fast-forward. `AGENTCTL_RUN_ID` is popped rather than
+    inherited, since this file exercises the gate's ORDINARY push path and
+    the variable would otherwise leak in from this very test session
+    (running under a dispatched run itself) and make `publish_scan._fetch_
+    shipwright_main` skip its fetch into a mirror nothing here has seeded."""
     env = dict(os.environ)
-    env["HOME"] = _FAKE_HOME
+    env.pop("AGENTCTL_RUN_ID", None)
+    env["HOME"] = str(tmp_path_factory.mktemp("push-gate-verify-test-home"))
     env["CONVIVY_OPERATOR_CONFIG"] = str(operator_config)
     return env
 
@@ -748,7 +757,8 @@ def test_a_probe_push_that_times_out_is_reported_and_the_run_continues(tmp_path,
 # --- a misbehaving probe's output now carries publish-engine's own report
 # --- and finding lines, and still never the private name --------------------
 
-def test_a_misbehaving_probes_output_carries_the_engines_finding_line_never_the_name(tmp_path):
+def test_a_misbehaving_probes_output_carries_the_engines_finding_line_never_the_name(
+        tmp_path, tmp_path_factory):
     """The clean probe's own fixed content (`CLEAN_PROBE_CONTENT`, "push-
     gate-verify: harmless probe content\\n") happens to contain this test's
     marker literally, so the real content-aware fake engine refuses the
@@ -771,7 +781,8 @@ def test_a_misbehaving_probes_output_carries_the_engines_finding_line_never_the_
         "builder_machine_names_file": str(machine),
     }))
     env = dict(os.environ)
-    env["HOME"] = _FAKE_HOME
+    env.pop("AGENTCTL_RUN_ID", None)
+    env["HOME"] = str(tmp_path_factory.mktemp("push-gate-verify-test-home"))
     env["CONVIVY_OPERATOR_CONFIG"] = str(cfg)
 
     root = tmp_path / "root-misbehaving"

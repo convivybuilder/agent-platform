@@ -1,0 +1,36 @@
+#!/usr/bin/env python3
+"""model-gate: refuse a model whose gateway provider this install has not
+enabled (CQ·669, slice 3 of E34 — model_providers.refusal(), merged in
+slice 1, had nothing calling it yet).
+
+`co` is zsh and cannot import `model_providers.refusal()` in-process, so
+this is the thin CLI boundary it execs instead, before launching: `bin/co`
+passes the resolved gateway group name (the exact `--model` value, e.g.
+`deepseek`) as argv[1] and checks the exit code. Nonzero means refused, with
+the message already on stderr, and `co` launches no `claude` process at all.
+
+Usage: model-gate <resolved-model>
+Exit 0: silent; the model may be dispatched.
+Exit 1: refuses, printing the refusal message to stderr.
+Exit 2: usage error.
+"""
+from __future__ import annotations
+
+import sys
+
+import model_providers
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 2:
+        print("usage: model-gate <resolved-model>", file=sys.stderr)
+        return 2
+    message = model_providers.refusal(argv[1])
+    if message is None:
+        return 0
+    print(f"model-gate: {message}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

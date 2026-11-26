@@ -68,23 +68,35 @@ def resolve_item_id(run_dir: Path | None, *, issue: str | None, repo: str | None
                     deadline_s: float | None = None) -> str | None:
     """The work item a ledger post should attach for this run: `issue` (meta.
     json's own `--issue`) when given, else the item `run_dir`'s own
-    `pr-link.json` resolves to through the SAME PR-match rule
-    `cost_join.build_item_costs` applies on the run-cost side
-    (`cost_join.item_for_pr`) — so the two sides of E16's ledger-attribution
-    split can't drift. Shared by every poster: `bin/agentctl`'s live
-    checkpoint and its at-finish post, and `bin/model-scorecard`'s sweep.
+    `pr-link.json` resolves to — or, when `pr-link.json` is absent, unreadable,
+    or names neither a `pr_url` nor a `pr_number`, the item `run_dir`'s own
+    meta.json (`pr`, `repo`) resolves to instead — through the SAME PR-match
+    rule `cost_join.build_item_costs` applies on the run-cost side
+    (`cost_join.item_for_pr`). The fallback matters because `agentctl spawn`
+    writes `pr-link.json` only for a non-review write-class run (ARCH-347);
+    a `--pr` reviewer or security-reviewer run never gets one, so without it
+    this function returned None for every such run while the run-cost side,
+    reading `meta.pr`/`meta.repo` directly, still attributed it — the two
+    sides of E16's ledger-attribution split drifting on exactly the runs
+    `_is_review_agent` excludes. With the fallback, both sides resolve the
+    same (pr, repo) pair through the same `item_for_pr` call and so can't
+    drift. Shared by every poster: `bin/agentctl`'s live checkpoint and its
+    at-finish post, and `bin/model-scorecard`'s sweep.
 
     Returns None — never raises — when: `issue` is falsy and `run_dir` is
-    None (a synthetic row with no real run directory); `run_dir` has no
-    readable `pr-link.json`, or one with neither a `pr_url` nor a
-    `pr_number`; the PR it names links zero or more than one item (the same
-    "no-link"/"pr-ambiguous" outcomes `build_item_costs` reports); or the
-    item fetch itself failed — including a `deadline_s` that ran out before
-    the fetch finished. That last case — a failed lookup — is recorded on
+    None (a synthetic row with no real run directory); neither `run_dir`'s
+    `pr-link.json` nor its meta.json names a usable PR; the PR it names
+    links zero or more than one item (the same "no-link"/"pr-ambiguous"
+    outcomes `build_item_costs` reports); or the item fetch itself failed —
+    including a `deadline_s` that ran out before the fetch finished. That
+    last case — a failed lookup — is recorded on
     `run_dir`'s own meta.json as `ITEM_LOOKUP_ERROR_FIELD`, best-effort,
     before returning None: a failed lookup must never block or fail the
     caller's own ledger post, only leave the run without an item and a
-    record of why.
+    record of why. A caller that must tell a failed fetch apart from a
+    definite no-item answer (`bin/agentctl`'s live checkpoint, to decide
+    whether to retry) wants `resolve_item_id_outcome` below instead; this
+    function discards that distinction, unchanged for its existing callers.
 
     `items` lets a caller that already fetched the full item corpus once for
     a whole pass (`model-scorecard`'s sweep, over every row in its window)
@@ -102,19 +114,54 @@ def resolve_item_id(run_dir: Path | None, *, issue: str | None, repo: str | None
     as before; every `bin/agentctl` caller now passes one — see
     `_LIVE_LEDGER_ITEM_LOOKUP_DEADLINE_S`/`_FINISH_ITEM_LOOKUP_DEADLINE_S`
     there for which, and why."""
+    item_id, _ = resolve_item_id_outcome(
+        run_dir, issue=issue, repo=repo, items=items, deadline_s=deadline_s)
+    return item_id
+
+
+def resolve_item_id_outcome(run_dir: Path | None, *, issue: str | None, repo: str | None,
+                            items: list[dict] | None = None,
+                            deadline_s: float | None = None) -> tuple[str | None, bool]:
+    """`resolve_item_id`'s own logic, returning `(item_id, lookup_failed)` so
+    a caller can tell a FAILED fetch — the item corpus itself could not be
+    read, `lookup_failed` True — apart from a DEFINITE no-item answer (no
+    usable PR on either `pr-link.json` or meta.json, or a PR that links zero
+    or more than one item — `lookup_failed` False in every case, `item_id`
+    None). Only the live checkpoint needs that distinction (`bin/agentctl`'s
+    `_post_live_ledger_delta`: cache a definite answer for the run's own
+    life, retry only a failed fetch) — every other caller keeps using
+    `resolve_item_id` above, which just discards the second value.
+
+    `run_dir`'s `pr-link.json` is tried first; when it is absent, unreadable,
+    or names neither a `pr_url` nor a `pr_number` — true of every `--pr`
+    reviewer or security-reviewer run, since `agentctl spawn` writes that
+    file only for a non-review write-class run (ARCH-347) — this falls back
+    to `run_dir`'s own meta.json, reading its `pr` as the PR number and its
+    `repo`, the exact (pr, repo) pair `cost_join.build_item_costs` reads for
+    this same run on the run-cost side. Both paths resolve through the same
+    `cost_join.item_for_pr` call below, so a run with no `pr-link.json`
+    still agrees with the run-cost side instead of silently answering
+    "no item" where the run-cost side answers with one."""
     if issue:
-        return issue
+        return issue, False
     if run_dir is None:
-        return None
+        return None, False
+    pr_url = pr_number = None
     try:
         pr_link = json.loads((run_dir / "pr-link.json").read_text())
     except (FileNotFoundError, json.JSONDecodeError, OSError):
-        return None
-    if not isinstance(pr_link, dict):
-        return None
-    pr_url, pr_number = pr_link.get("pr_url"), pr_link.get("pr_number")
+        pr_link = None
+    if isinstance(pr_link, dict):
+        pr_url, pr_number = pr_link.get("pr_url"), pr_link.get("pr_number")
     if not pr_url and pr_number is None:
-        return None
+        try:
+            meta = T.read_meta(run_dir)
+        except (FileNotFoundError, json.JSONDecodeError, OSError):
+            meta = {}
+        pr_number = meta.get("pr")
+        repo = meta.get("repo") or ""
+        if pr_number is None:
+            return None, False
     if items is None:
         try:
             deadline = (issue_client.deadline_in(deadline_s)
@@ -126,7 +173,7 @@ def resolve_item_id(run_dir: Path | None, *, issue: str | None, repo: str | None
                                           f"{e.__class__.__name__}: {e}"})
             except (OSError, ValueError):
                 pass
-            return None
+            return None, True
     # Imported here, not at module level: `cost_join` does its own
     # `sys.path.insert(0, ~/.local/lib/agent-platform)` at IMPORT time (its own
     # module docstring), and `ledger` is one of the two lib modules the test
@@ -139,7 +186,7 @@ def resolve_item_id(run_dir: Path | None, *, issue: str | None, repo: str | None
     # resolves `cost_join` the ordinary way, well after that pin has already
     # run.
     import cost_join
-    return cost_join.item_for_pr(pr_url, pr_number, repo, items)
+    return cost_join.item_for_pr(pr_url, pr_number, repo, items), False
 
 
 # Written to meta.json once a live post is refused `"disproportionate"` — a
@@ -165,10 +212,11 @@ LIVE_STOPPED_FIELD = "ledger_live_stopped_status"
 # DISPLAY ONLY (round 2, security review of PR #1021 round 1, blocking
 # finding): these four meta.json fields are written for a human reading the
 # run's own files (`agentctl status`) and for `agentctl status` alone. A
-# DISPATCHED run holds `AGENTCTL_RUN_DIR` and unrestricted Bash for its
-# whole execution window, so it can write any value it likes to its own
-# meta.json — including, before this round, setting `REFUSED_USD_FIELD` to
-# its own true remaining spend and making every later poster's skip check
+# Any process running as the operator's user outside a run's own sandbox can
+# write any value it likes to that run's meta.json (a sandboxed dispatch's
+# own Bash is denied that write under the runs root) —
+# including, before this round, setting `REFUSED_USD_FIELD` to
+# a run's own true remaining spend and making every later poster's skip check
 # believe that figure had already been refused, so it was never sent to the
 # Library at all. That is the exact shape `LIVE_STOPPED_FIELD`'s own comment
 # above already rules out for the live-posting stop flag; this round closes
@@ -371,10 +419,10 @@ def read_live_ledger_state(
 
     Replaces the pre-round-2 design, which trusted a cumulative figure the
     live reporter cached on the run's own meta.json
-    (`ledger_live_reported`/`ledger_live_seq`): a dispatched run holds
-    `AGENTCTL_RUN_DIR` and unrestricted Bash, so it could set that figure to
+    (`ledger_live_reported`/`ledger_live_seq`): any process running as the
+    operator's user outside the run's own sandbox could set that figure to
     `1e12` and have every later poster compute a non-positive remainder and
-    post nothing — permanently erasing its own spend — or set it to `"nan"`/
+    post nothing — permanently erasing that run's own spend — or set it to `"nan"`/
     `"-Infinity"` and have a non-finite amount reach the Library outright
     (security review, PR #1018 round 1). The Library's ledger cannot be
     forged this way: a dispatched run has no credential that can write to
@@ -473,8 +521,9 @@ def post_run_ledger_entry(run_dir: Path, *, run_id: str, repo: str | None,
     function is what subtracts whatever is already posted for the resolved
     lane, read FRESH from the Library's own ledger (`remaining_after_live`,
     fed by `read_live_ledger_state(run_id)` — CQ·446 round 2; the run's own
-    `meta.json` is never consulted for this, since it is writable by the run
-    being measured) before posting, so the live deltas plus this one entry
+    `meta.json` is never consulted for this, since it is writable by any
+    process running as the operator's user outside the run's own sandbox)
+    before posting, so the live deltas plus this one entry
     sum to `cost_usd` rather than double-counting whatever already reached
     the Library mid-run. A remainder that is zero or negative (the live
     reporter already covered the whole run, or overshot it on a last
@@ -492,8 +541,9 @@ def post_run_ledger_entry(run_dir: Path, *, run_id: str, repo: str | None,
 
     **A remainder that EXACTLY matches a refusal already recorded for this
     run (`refused_figure_unchanged`, reading `run_id`'s own refusal marker —
-    never the run's own meta.json, which a DISPATCHED run can write for its
-    whole execution window; see that function's own docstring) posts
+    never the run's own meta.json, which any process running as the
+    operator's user outside the run's own sandbox can write; see that
+    function's own docstring) posts
     NOTHING** — status `"skip:refused-unchanged"` — whether that refusal was
     this function's own prior call, the live checkpoint's
     (`_post_live_ledger_delta`), or the sweep's: the Library already refused

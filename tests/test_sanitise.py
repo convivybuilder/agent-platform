@@ -833,24 +833,43 @@ def test_long_run_without_any_keep_codepoint_still_always_redacted():
 
 
 # ---------------------------------------------------------------------------
-# unicodedata.unidata_version drift check — #595 round 6
+# unicodedata.unidata_version drift check — #595 round 6, issue_01M745FFQNH1KTT68H9C684F7H
 # ---------------------------------------------------------------------------
 #
 # security-reviewer's non-blocking round-6 finding: `_DEFAULT_IGNORABLE_RANGES`
-# is a point-in-time transcription pinned to Unicode 14.0.0, with nothing that
-# notices when the deployed interpreter's `unicodedata` disagrees. Chosen
+# is a point-in-time transcription pinned to a Unicode version, with nothing
+# that notices when the deployed interpreter's `unicodedata` disagrees. Chosen
 # behaviour on a mismatch: warn to stderr, keep stripping the pinned table
 # exactly as before — see `_check_unidata_version`'s docstring for why
 # "refuse to strip" would reopen the round-2 RTLO-spoof hole this module
-# exists to close, which is worse than an outdated table.
+# exists to close, which is worse than an outdated table. issue_01M745FFQNH1KTT68H9C684F7H
+# narrowed the warning to fire only when the running version is NEWER than
+# the pin. The pinned table is an exact match for Unicode 16.0.0's
+# Default_Ignorable_Code_Point list (4174 code points, unchanged from the
+# 14.0.0 transcription). The one documented removal from this property,
+# U+180E MONGOLIAN VOWEL SEPARATOR (removed in 6.3.0, restored in 10.0.0), is
+# in the table. No other removal is known to us; we assume an interpreter no
+# newer than the pin treats as ignorable only codepoints the table already
+# holds, so only a newer interpreter is warned about — warning on an older
+# one was pure noise (every interpreter on the production machine reported
+# an older or newer version than the then-pinned 14.0.0, so the warning
+# fired on every import).
 
-def test_unidata_version_match_is_silent(capsys):
-    assert signal_client.unicodedata.unidata_version == signal_client._PINNED_UNIDATA_VERSION
+def test_unidata_version_older_than_pinned_is_silent(monkeypatch, capsys):
+    monkeypatch.setattr(signal_client.unicodedata, "unidata_version", "9.0.0")
     signal_client._check_unidata_version()
     assert capsys.readouterr().err == ""
 
 
-def test_unidata_version_mismatch_warns_to_stderr(monkeypatch, capsys):
+def test_unidata_version_equal_to_pinned_is_silent(monkeypatch, capsys):
+    monkeypatch.setattr(
+        signal_client.unicodedata, "unidata_version", signal_client._PINNED_UNIDATA_VERSION
+    )
+    signal_client._check_unidata_version()
+    assert capsys.readouterr().err == ""
+
+
+def test_unidata_version_newer_than_pinned_warns_to_stderr(monkeypatch, capsys):
     monkeypatch.setattr(signal_client.unicodedata, "unidata_version", "99.0.0")
     signal_client._check_unidata_version()
     err = capsys.readouterr().err
@@ -868,25 +887,34 @@ def test_unidata_version_mismatch_does_not_change_stripping_behaviour(monkeypatc
     assert sanitise(spliced) == "[redacted]"  # long-run redaction still tolerant
 
 
-def test_pinned_unidata_version_matches_running_interpreter():
-    """ROUND 7 (#595, security-reviewer non-blocking finding): the warning
-    above prints to a launchd job's stderr log that nothing in this codebase
-    reads, so a real drift — the running interpreter learning about
-    Default_Ignorable codepoints `_DEFAULT_IGNORABLE_RANGES` has never heard
-    of, since Unicode only ever adds to the property — could sit unnoticed
+def test_pinned_unidata_version_covers_running_interpreter():
+    """ROUND 7 (#595, security-reviewer non-blocking finding), narrowed by
+    issue_01M745FFQNH1KTT68H9C684F7H: the warning above prints to a launchd
+    job's stderr log that nothing in this codebase reads, so a real drift —
+    the running interpreter learning about Default_Ignorable codepoints
+    `_DEFAULT_IGNORABLE_RANGES` has never heard of — could sit unnoticed
     indefinitely while silently reopening the exact splice/spoof bypass
     rounds 2-6 closed. This assertion is the real gate: unlike the print, a
     failure here is a red, blocking CI run, forcing `_DEFAULT_IGNORABLE_RANGES`
     and `_PINNED_UNIDATA_VERSION` to be re-transcribed from the new version's
     DerivedCoreProperties.txt together, deliberately, before anything ships
     against the stale table. This is NOT a monkeypatched test — it asserts
-    the actual running interpreter, so it is meant to go red the day the pin
-    genuinely drifts."""
-    assert signal_client.unicodedata.unidata_version == signal_client._PINNED_UNIDATA_VERSION, (
-        f"unicodedata.unidata_version is {signal_client.unicodedata.unidata_version!r}, not the "
-        f"{signal_client._PINNED_UNIDATA_VERSION!r} _DEFAULT_IGNORABLE_RANGES was transcribed "
-        "from — re-transcribe _DEFAULT_IGNORABLE_RANGES from this version's "
-        "DerivedCoreProperties.txt and bump _PINNED_UNIDATA_VERSION together."
+    the actual running interpreter, so it is meant to go red the day the
+    running version moves past the pin. It does not fail on an older running
+    interpreter: the pinned table is an exact match for Unicode 16.0.0's
+    Default_Ignorable_Code_Point list (4174 code points, unchanged from the
+    14.0.0 transcription). The one documented removal from this property,
+    U+180E MONGOLIAN VOWEL SEPARATOR (removed in 6.3.0, restored in 10.0.0),
+    is in the table. No other removal is known to us; we assume an
+    interpreter no newer than the pin treats as ignorable only codepoints
+    the table already holds, so only a newer interpreter is warned about."""
+    running = signal_client.unicodedata.unidata_version
+    pinned = signal_client._PINNED_UNIDATA_VERSION
+    assert signal_client._unidata_version_tuple(running) <= signal_client._unidata_version_tuple(pinned), (
+        f"unicodedata.unidata_version is {running!r}, newer than the {pinned!r} "
+        "_DEFAULT_IGNORABLE_RANGES was transcribed from — re-transcribe "
+        "_DEFAULT_IGNORABLE_RANGES from this version's DerivedCoreProperties.txt "
+        "and bump _PINNED_UNIDATA_VERSION together."
     )
 
 

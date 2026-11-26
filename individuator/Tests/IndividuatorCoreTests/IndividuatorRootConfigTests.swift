@@ -44,6 +44,66 @@ import Testing
             ])
     }
 
+    /// E15·2 slice S2: an admitted account optionally names its entity
+    /// (library-protocol contract §2.7), read from the map by uid.
+    @Test func loadsAnAdmittedAccountsEntity() throws {
+        let dir = makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let json = """
+        {
+          "bosun_host": "bosun-test",
+          "bosun_address": "127.0.0.1:1",
+          "root_ca_path": "/dev/null",
+          "admitted_accounts": [
+            {"uid": 9001, "account": "alice", "entity": "fixture-entity-one"},
+            {"uid": 9002, "account": "bob"}
+          ]
+        }
+        """
+        let path = writeConfig(json, in: dir)
+
+        let config = try IndividuatorRootConfig.load(from: path, requiredOwnerUID: getuid())
+
+        #expect(
+            config.admittedAccounts == [
+                AdmittedAccount(uid: 9001, account: "alice", entity: "fixture-entity-one"),
+                AdmittedAccount(uid: 9002, account: "bob"),
+            ])
+        #expect(config.admittedAccounts.first { $0.uid == 9001 }?.entity == "fixture-entity-one")
+        #expect(config.admittedAccounts.first { $0.uid == 9002 }?.entity == nil)
+    }
+
+    /// A config written before this field existed, with no `entity` key
+    /// anywhere in `admitted_accounts`, still loads — every account's
+    /// `entity` reads `nil`, never a decode failure.
+    @Test func loadsWithNoEntityAtAllWhenTheFieldPredatesIt() throws {
+        let dir = makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let json = """
+        {
+          "bosun_host": "bosun-test",
+          "bosun_address": "127.0.0.1:1",
+          "root_ca_path": "/dev/null",
+          "admitted_accounts": [
+            {"uid": 9001, "account": "alice"},
+            {"uid": 9002, "account": "bob"}
+          ]
+        }
+        """
+        let path = writeConfig(json, in: dir)
+
+        let config = try IndividuatorRootConfig.load(from: path, requiredOwnerUID: getuid())
+
+        #expect(
+            config.admittedAccounts == [
+                AdmittedAccount(uid: 9001, account: "alice"),
+                AdmittedAccount(uid: 9002, account: "bob"),
+            ])
+        for account in config.admittedAccounts {
+            #expect(account.entity == nil)
+        }
+    }
+
     /// The pre-E12·2 shape (one `operator_uid`, no `admitted_accounts`)
     /// still loads, as a one-entry list, so the config already installed
     /// keeps working unchanged.

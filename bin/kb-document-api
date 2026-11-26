@@ -1,0 +1,422 @@
+#!/usr/bin/env python3
+"""kb-document-api — read and write knowledge documents for Orient, as the
+account that runs `agentctl` (work item CQ·657, platform/specs/kb-document-
+api-plan).
+
+WHY. Orient's server is moving to its own account and will no longer be able
+to run `agentctl kb checkout`, `kb apply` and `kb release` in-process — those
+commands need the write database, the index, the knowledge checkout, the
+scribe worktree and the push credential, all of which stay under the account
+`agentctl` runs as. This service gives Orient's account two HTTP routes on a
+Unix socket instead: a read of a document's whole file plus its
+`content_sha`, and a write that runs the three commands above on Orient's
+behalf.
+
+THE SERVICE MAKES NO IDENTITY DECISION OF ITS OWN. A write carries Orient's
+signed statement (`person_statement`) on the apply call's stdin, exactly as
+read from the request, never parsed here — `agentctl kb apply` is what
+verifies it (by forwarding it, unparsed in turn, to the Library's person-save
+route, platform/decisions/0104). The login token this statement stands in for
+never leaves Orient's account and never reaches this service at all.
+
+A UNIX SOCKET, GROUP-RESTRICTED, NOT A LOOPBACK PORT — the plan's Decision 1:
+macOS has no per-user loopback isolation, so a loopback port is reachable by
+any local account with no credential; a socket is refused at `connect()` by
+every account outside its own group. The socket's directory, owner and group
+are the installer's to create (slice 2); this process only binds, chmods to
+0660, and serves.
+
+`agentctl` IS INVOKED BY ABSOLUTE PATH FROM THE DEPLOYED AREA (platform/
+decisions/0059 rule 5), never the symlinked `~/.local/bin` copy — naming
+`agentctl` never exempts an unattended caller. `AGENTCTL_PYTHON` and
+`AGENTCTL_PATH` are module-level constants for exactly this reason: a test
+monkeypatches both to point at a double standing in for `agentctl`, and the
+installer (slice 2) is what makes the real deploy-area path true in
+production.
+
+EVERY AGENTCTL CALL GETS `HOME` AND `PATH` AS ITS WHOLE ENVIRONMENT, read
+fresh from this process's own environment at call time — the same
+restriction `kb_commit.py`'s `_run` helper already applied before this
+service existed. `person_statement` travels on the apply call's stdin only,
+never in argv (every other value crosses as `--flag=value`, with a `--`
+before the document id, so a value starting with `-` is still read as a
+value) and never logged — `log_message` is a no-op and `handle_error` writes
+only the exception's type name, never its message or a traceback.
+
+Absolute interpreter path (ARCH-086): launchd gives this no useful PATH.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import socket
+import socketserver
+import subprocess
+import sys
+import tempfile
+from http.server import BaseHTTPRequestHandler
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib" / "agent-platform"))
+
+import kb_writes as kw  # noqa: E402
+
+# --- where `agentctl` lives, and how long it gets --------------------------
+
+# The plan's Decision 5: `<service home>/.local/deploy/agent-platform-shared/
+# venv/bin/python3 <service home>/.local/deploy/agent-platform-shared/bin/
+# agentctl`. Both are module constants, not computed inline, so a test can
+# monkeypatch either to point at a double — the one mechanism this file
+# offers for "the path overridable for tests."
+_DEPLOY_HOME = Path.home() / ".local" / "deploy" / "agent-platform-shared"
+AGENTCTL_PYTHON = _DEPLOY_HOME / "venv" / "bin" / "python3"
+AGENTCTL_PATH = _DEPLOY_HOME / "bin" / "agentctl"
+
+# `kb checkout`'s fetch has no timeout of its own (the plan, Decision 4), so
+# this is the one the service enforces on every one of the three calls.
+AGENTCTL_TIMEOUT_SECONDS = 60
+
+# The fixed holder the read route checks out as (plan, Decision 2) — a read
+# takes no lease at all (`--sha-only`), so this never contends with a real
+# holder's own lease.
+READ_HOLDER = "kb-document-api"
+
+# Where a write's whole-file content is staged before `kb apply` reads it
+# (plan, Decision 3's "Keeping the statement and its bytes out of the way"
+# table): a mode-0600 file under a mode-0700 directory, deleted in a
+# `finally` whether the call that used it succeeded or not.
+STATE_DIR = Path.home() / ".local" / "state" / "kb-document-api"
+
+_PATH_SHAPED_SUFFIXES = (".md", ".yaml", ".yml")
+
+# The plan's Decision 2 exit table, built against this commit's `cmd_kb_
+# apply`/`cmd_kb_checkout` rather than the plan's own (older) line numbers.
+# Every code `kb apply` can return gets its own row. Exit 7 now covers two
+# cases the plan's table listed as one: a local push losing a race with
+# origin (the non-person path, unchanged), AND — since `--provenance person`
+# now forwards the save to the Library's person-save route
+# (platform/decisions/0104) rather than verifying and committing it here — the
+# Library being unreachable or its person-save route answering 503. Both are
+# "retry after re-checkout," so one `kind` still covers them.
+_EXIT_TABLE = {
+    1: (500, "failed"),
+    2: (503, "unavailable"),
+    3: (409, "leased"),
+    4: (403, "policy_refused"),
+    5: (409, "stale"),
+    6: (422, "invalid"),
+    7: (409, "push_race"),
+    8: (401, "unauthenticated"),
+    9: (403, "admission_refused"),
+}
+
+REQUIRED_WRITE_FIELDS = ("id", "content", "base_sha", "holder", "message", "person_statement")
+
+
+def _is_path_shaped(doc_id: str) -> bool:
+    """True for an id ending `.md`, `.yaml` or `.yml` — a repo-relative path
+    rather than a document id. `_kb_resolve_ref` takes such a value as a
+    literal path with no index lookup, and `kb checkout --sha-only` then runs
+    `git show` on it — serving a roster path or any other matching file in
+    the repository. Checked before any command runs, on both routes."""
+    return doc_id.endswith(_PATH_SHAPED_SUFFIXES)
+
+
+def _agentctl_env() -> dict:
+    return {"HOME": os.environ.get("HOME", ""), "PATH": os.environ.get("PATH", "")}
+
+
+def _run_agentctl(kb_args: list, *, stdin_text: str | None = None):
+    """Runs `<AGENTCTL_PYTHON> <AGENTCTL_PATH> kb <kb_args>`, or `None` on a
+    timeout (the caller killed it; `subprocess.run` does this itself).
+
+    `stdin_text` is given only by the apply call, carrying the exact
+    `person_statement` text and nothing else; every other call gets
+    `stdin=DEVNULL` rather than waiting on a terminal that will never answer.
+    `input=` and `stdin=` cannot both be passed to `subprocess.run`, so which
+    one is set is what tells the two cases apart, not a separate flag.
+    """
+    argv = [str(AGENTCTL_PYTHON), str(AGENTCTL_PATH), "kb", *kb_args]
+    kwargs: dict = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        text=True, encoding="utf-8", env=_agentctl_env(),
+                        timeout=AGENTCTL_TIMEOUT_SECONDS)
+    if stdin_text is None:
+        kwargs["stdin"] = subprocess.DEVNULL
+    else:
+        kwargs["input"] = stdin_text
+    try:
+        return subprocess.run(argv, **kwargs)
+    except subprocess.TimeoutExpired:
+        return None
+
+
+def _try_release(holder: str, doc_id: str) -> bool:
+    """True when `kb release` reported it released the lease (exit 0) —
+    `kb release` also exits 0 for "nothing to do" (no active lease), which
+    this still reads as released: nothing is left behind either way. A
+    failure (another holder's lease, a timeout) answers `False`, and the
+    caller reports it as `lease_released` without changing the save's own
+    answer (plan, Decision 4: "A failed release sets `lease_released: false`
+    and never changes the answer")."""
+    result = _run_agentctl(["release", f"--holder={holder}", "--", doc_id])
+    return result is not None and result.returncode == 0
+
+
+def _error(status: int, kind: str, message: str, *, stage: str | None = None,
+          exit_code: "int | None" = None, lease_released: "bool | None" = None):
+    detail: dict = {}
+    if stage is not None:
+        detail["stage"] = stage
+        detail["exit_code"] = exit_code
+    if lease_released is not None:
+        detail["lease_released"] = lease_released
+    return status, {"ok": False, "error": {"kind": kind, "message": message, "detail": detail}}
+
+
+def _bad_request(message: str):
+    return _error(400, "bad_request", message)
+
+
+def _stage_error(stage: str, result, *, lease_released: "bool | None" = None):
+    """The refusal for a checkout/apply call that ran and returned a non-zero
+    exit, or timed out (`result is None`), mapped through `_EXIT_TABLE`."""
+    if result is None:
+        return _error(500, "failed",
+                      f"agentctl kb {stage} timed out after {AGENTCTL_TIMEOUT_SECONDS} "
+                      f"seconds", stage=stage, exit_code=None, lease_released=lease_released)
+    status, kind = _EXIT_TABLE.get(result.returncode, (500, "failed"))
+    return _error(status, kind, (result.stderr or "").strip(), stage=stage,
+                  exit_code=result.returncode, lease_released=lease_released)
+
+
+# --- the read route ----------------------------------------------------------
+
+
+def read_document(doc_id):
+    """`(status, body)` for `GET /documents?id=<doc_id>` (plan, Decision 2)."""
+    if not isinstance(doc_id, str) or not doc_id:
+        return _bad_request("'id' must be a non-empty string")
+    if _is_path_shaped(doc_id):
+        return _bad_request(f"{doc_id!r} is a path, not a document id")
+
+    result = _run_agentctl(["checkout", "--sha-only", f"--holder={READ_HOLDER}", "--", doc_id])
+    if result is None or result.returncode != 0:
+        return _stage_error("checkout", result)
+    try:
+        payload = json.loads(result.stdout)
+    except (json.JSONDecodeError, TypeError):
+        return _error(500, "failed", "agentctl kb checkout returned unparsable output",
+                      stage="checkout", exit_code=result.returncode)
+    if not payload.get("exists"):
+        return _error(404, "no_such_document", f"{doc_id} does not exist on origin/main")
+    return 200, {"ok": True, "result": {
+        "id": doc_id, "source_ref": payload.get("source_ref"),
+        "content": payload.get("content"), "content_sha": payload.get("content_sha")}}
+
+
+# --- the write route ---------------------------------------------------------
+
+
+def _content_sha_for(content: str) -> str:
+    """`content_sha` the way `kb apply` would compute it: over the content
+    AFTER its trailing-newline rule (`_kb_apply_edits`: a body with no
+    trailing newline gets one appended before anything is hashed or
+    written)."""
+    normalized = content if content.endswith("\n") else content + "\n"
+    return kw.content_sha(normalized)
+
+
+def _write_content_file(content: str) -> Path:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    STATE_DIR.chmod(0o700)
+    fd, raw_path = tempfile.mkstemp(dir=str(STATE_DIR), prefix="content-")
+    path = Path(raw_path)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        path.chmod(0o600)
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise
+    return path
+
+
+def write_document(payload):
+    """`(status, body)` for `POST /documents/write` (plan, Decision 2)."""
+    if not isinstance(payload, dict):
+        return _bad_request("the request body must be a JSON object")
+    for field in REQUIRED_WRITE_FIELDS:
+        if not isinstance(payload.get(field), str):
+            return _bad_request(f"{field!r} must be a string")
+
+    doc_id = payload["id"]
+    if _is_path_shaped(doc_id):
+        return _bad_request(f"{doc_id!r} is a path, not a document id")
+
+    holder = payload["holder"]
+    base_sha = payload["base_sha"]
+    message = payload["message"]
+    person_statement = payload["person_statement"]
+    content = payload["content"]
+
+    # Takes the lease (full checkout, no `--sha-only`) — the plan's Decision 4
+    # table runs `kb checkout` before `kb apply` precisely so there is
+    # something for the matching `kb release` below to drop.
+    checkout_result = _run_agentctl(["checkout", f"--holder={holder}", "--", doc_id])
+    if checkout_result is None:
+        # A timeout can land after the lease was taken (`kb checkout`'s own
+        # fetch has no timeout, and the lease is acquired before it) — release
+        # is attempted regardless, as it is for every outcome but exit 3.
+        return _stage_error("checkout", None, lease_released=_try_release(holder, doc_id))
+    if checkout_result.returncode == 3:
+        # Another holder's live lease: nothing was taken here, so nothing to release.
+        return _stage_error("checkout", checkout_result, lease_released=False)
+    if checkout_result.returncode != 0:
+        return _stage_error("checkout", checkout_result,
+                            lease_released=_try_release(holder, doc_id))
+
+    content_path = _write_content_file(content)
+    try:
+        apply_result = _run_agentctl(
+            ["apply", f"--base-sha={base_sha}", "--provenance=person",
+             f"--content-file={content_path}", f"--message={message}",
+             f"--holder={holder}", "--allow-overwrite", "--", doc_id],
+            stdin_text=person_statement)
+    finally:
+        content_path.unlink(missing_ok=True)
+
+    lease_released = _try_release(holder, doc_id)
+
+    if apply_result is None or apply_result.returncode != 0:
+        return _stage_error("apply", apply_result, lease_released=lease_released)
+
+    content_sha = _content_sha_for(content)
+    return 200, {"ok": True, "result": {
+        "id": doc_id, "content_sha": content_sha,
+        "changed": base_sha != content_sha, "lease_released": lease_released}}
+
+
+# --- the HTTP/socket layer: thin IO glue, not itself unit tested (the bin/
+# session-view / bin/run-register-api convention: a well-tested pure
+# function underneath, a handler that only parses the request and calls it)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _send_json(self, status: int, obj: dict) -> None:
+        raw = json.dumps(obj).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        if parsed.path != "/documents":
+            return self._send_json(*_error(404, "not_found", "no such route"))
+        doc_id = (parse_qs(parsed.query).get("id") or [None])[0]
+        if doc_id is None:
+            return self._send_json(*_bad_request("'id' is required"))
+        return self._send_json(*read_document(doc_id))
+
+    def do_POST(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        if parsed.path != "/documents/write":
+            return self._send_json(*_error(404, "not_found", "no such route"))
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length else b""
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return self._send_json(*_bad_request("the request body is not valid JSON"))
+        return self._send_json(*write_document(payload))
+
+    def log_message(self, *args) -> None:
+        """Silence per-request logging: this runs unattended, and a request's
+        own detail (a document id, a holder) is not this process's to log."""
+        return
+
+
+class ThreadingUnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    """HTTP over a unix socket (`bin/run-register-api`'s shape)."""
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def get_request(self):
+        conn, _ = self.socket.accept()
+        return conn, ("unix", 0)
+
+    def handle_error(self, request, client_address) -> None:
+        """Writes only the exception's type name — never its message or a
+        traceback, which could otherwise carry a document id, a holder, or a
+        fragment of a person's signed statement out to the service log
+        (plan, Decision 3's "Keeping the statement and its bytes out of the
+        way" table)."""
+        exc_type = sys.exc_info()[0]
+        print(f"kb-document-api: unhandled error ({exc_type.__name__ if exc_type else 'unknown'})",
+              file=sys.stderr)
+
+
+def _default_socket_path() -> Path:
+    env_path = os.environ.get("KB_DOCUMENT_API_SOCKET")
+    return Path(env_path) if env_path else Path("/var/db/convivy-kb-documents/kb-documents.sock")
+
+
+def _serve_unix(path: Path) -> int:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # A stale socket from a killed run would make bind() fail with EADDRINUSE
+    # and read as "already running" when nothing is.
+    if path.exists():
+        try:
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            probe.settimeout(0.5)
+            probe.connect(str(path))
+            probe.close()
+            print(f"kb-document-api: already serving on {path}", file=sys.stderr)
+            return 1
+        except OSError:
+            path.unlink(missing_ok=True)
+
+    # The plan's Decision 5: umask 0o117 for the bind, chmod 0660 after — two
+    # accounts (this one and Orient's) must be able to connect, unlike
+    # run-register-api's single-owner 0600.
+    old = os.umask(0o117)
+    try:
+        srv = ThreadingUnixHTTPServer(str(path), Handler)
+    finally:
+        os.umask(old)
+    os.chmod(path, 0o660)
+
+    def _bye(_sig, _frm):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, _bye)
+
+    print(f"kb-document-api: serving on {path}")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\nkb-document-api: stopped")
+    finally:
+        srv.server_close()
+        path.unlink(missing_ok=True)
+    return 0
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(prog="kb-document-api")
+    parser.add_argument(
+        "--socket", default=None,
+        help="unix socket path (default: $KB_DOCUMENT_API_SOCKET, else "
+             "/var/db/convivy-kb-documents/kb-documents.sock — the installer sets "
+             "one of the two; slice 2)")
+    args = parser.parse_args(argv)
+    path = Path(args.socket) if args.socket else _default_socket_path()
+    return _serve_unix(path)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

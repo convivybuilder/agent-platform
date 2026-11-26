@@ -262,7 +262,7 @@ def test_live_claude_processes_exempt_pid(knowledge_ctx, tmp_path, monkeypatch):
         r = _R()
         if cmd[0] == "ps":
             r.stdout = "4242 claude\n"
-        elif cmd[0] == "lsof":
+        elif cmd[0] == "/usr/sbin/lsof":
             r.stdout = f"p4242\nn{target}\n"
         return r
     monkeypatch.setattr(knowledge_ctx.subprocess, "run", fake_run)
@@ -274,6 +274,34 @@ def test_live_claude_processes_exempt_pid(knowledge_ctx, tmp_path, monkeypatch):
     # Exempt → skipped, so the caller's own session no longer blocks its spawn.
     assert knowledge_ctx.live_claude_processes_in(
         target, exempt_pids=frozenset({4242})) == []
+
+
+def test_live_claude_processes_invokes_lsof_by_its_absolute_path(
+        knowledge_ctx, tmp_path, monkeypatch):
+    """A launchd job's PATH omits /usr/sbin, where macOS installs lsof
+    (agent-platform issue_01M7672SRP2D2P7NQPC6QWCKJ9), so the cwd lookup
+    must run /usr/sbin/lsof rather than a bare "lsof" resolved off PATH."""
+    target = tmp_path / "repo"
+    target.mkdir()
+    seen = []
+
+    def fake_run(cmd, *a, **k):
+        class _R:
+            returncode = 0
+            stdout = ""
+        r = _R()
+        seen.append(cmd)
+        if cmd[0] == "ps":
+            r.stdout = "4242 claude\n"
+        elif cmd[0] == "/usr/sbin/lsof":
+            r.stdout = f"p4242\nn{target}\n"
+        return r
+    monkeypatch.setattr(knowledge_ctx.subprocess, "run", fake_run)
+
+    knowledge_ctx.live_claude_processes_in(target)
+
+    lsof_calls = [cmd for cmd in seen if cmd[0] != "ps"]
+    assert lsof_calls and lsof_calls[0][0] == "/usr/sbin/lsof"
 
 
 def test_individuate_refuses_a_live_other_session_in_the_primary(knowledge_ctx, tmp_path,
@@ -303,7 +331,7 @@ def test_individuate_refuses_a_live_other_session_in_the_primary(knowledge_ctx, 
         r = _R()
         if cmd[0] == "ps":
             r.stdout = "4242 claude\n"
-        elif cmd[0] == "lsof":
+        elif cmd[0] == "/usr/sbin/lsof":
             r.stdout = f"p4242\nn{target}\n"
         return r
     monkeypatch.setattr(knowledge_ctx.subprocess, "run", fake_run)
@@ -341,7 +369,7 @@ def test_individuate_exempts_one_live_claude_but_still_refuses_a_second(
         r = _R()
         if cmd[0] == "ps":
             r.stdout = "4242 claude\n5555 claude\n"
-        elif cmd[0] == "lsof":
+        elif cmd[0] == "/usr/sbin/lsof":
             pid = cmd[-1]
             r.stdout = f"p{pid}\nn{target}\n"
         return r
@@ -400,7 +428,7 @@ def test_individuate_refuses_a_live_non_ancestor_claude_when_the_plan_is_stale(
         r = _R()
         if cmd[0] == "ps":
             r.stdout = "4242 claude\n"
-        elif cmd[0] == "lsof":
+        elif cmd[0] == "/usr/sbin/lsof":
             r.stdout = f"p4242\nn{target}\n"
         return r
     monkeypatch.setattr(knowledge_ctx.subprocess, "run", fake_run)
@@ -577,13 +605,17 @@ def test_a_dispatch_on_satchel_never_reaches_a_profile_at_all(agentctl):
     than `platform/daytime`. That code was unreachable: `resolve_agent` returns
     `local: True` for every repo in LOCAL_AGENT_REPOS, `_spawn_dispatch` then
     uses the sentinel `<repo>/none` instead of calling `default_profile`, and
-    gates `activate_profile` on `not (is_local or is_private)`. So no dispatch
-    on SATCHEL resolves a profile or consults the allowlist (reviewer, PR #513
-    round 2). `is_private` joined this gate later (the dispatch-defect fix
-    for a private crew's PLATFORM-role dispatch, platform/decisions/0043) —
-    SATCHEL is `is_local`, so it still takes the sentinel either way; this test
-    pins that SATCHEL's own route to it survived the OR being added, not that the
-    OR is absent.
+    gates `activate_profile` on `profile_renders`, computed once as
+    `not (is_local or is_private)`. So no dispatch on SATCHEL resolves a
+    profile or consults the allowlist (reviewer, PR #513 round 2). `is_private`
+    joined this gate later (the dispatch-defect fix for a private crew's
+    PLATFORM-role dispatch, platform/decisions/0043) — SATCHEL is `is_local`,
+    so it still takes the sentinel either way; this test pins that SATCHEL's
+    own route to it survived the OR being added, not that the OR is absent.
+    `profile_renders` itself was factored out so the mismatched-project
+    refusal could be gated on the exact same condition as `activate_profile`
+    (reviewer, PR #1191 round 1) — this test pins that the refactor kept both
+    uses wired to the same `not (is_local or is_private)` computation.
 
     This pins the property the removed code misunderstood, so the next reader
     does not re-add it. Reads `_spawn_dispatch` (the function `cmd_spawn`
@@ -596,8 +628,13 @@ def test_a_dispatch_on_satchel_never_reaches_a_profile_at_all(agentctl):
         "_spawn_dispatch must take the sentinel for a local-resolved repo rather "
         "than computing a profile; if this changed, SATCHEL dispatch now resolves one "
         "and the allowlist becomes reachable from it")
-    assert "elif not (is_local or is_private):\n        try:\n            claude_md_blocked = activate_profile" in src, (
-        "individuation must stay gated on not is_local (now OR'd with is_private)")
+    assert "profile_renders = not (is_local or is_private)" in src, (
+        "profile_renders must stay computed as not (is_local or is_private); "
+        "activate_profile is gated on this value, so a change here changes whether "
+        "SATCHEL dispatch ever reaches it")
+    assert "elif profile_renders:\n        try:\n            claude_md_blocked = activate_profile" in src, (
+        "individuation must stay gated on profile_renders (not is_local or is_private), "
+        "computed once above and reused here")
 
 
 @pytest.mark.rich_registry

@@ -1,4 +1,4 @@
-#!/usr/bin/env python3.11
+#!/usr/bin/env python3
 """warrant-scorecard — the "should it have existed?" eval axis for agent PRs
 (ARCH-309). The spurious-work / warrant dimension, sibling to model-scorecard
 (does it work?) and security-scorecard (is it safe?).
@@ -46,9 +46,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib" / "agent-platform"))
-import builder_root as BR
-import projects
-import github_app as GA
+
+import python_floor  # noqa: E402
+python_floor.ensure_floor("warrant-scorecard", __file__)
+
+import builder_root as BR  # noqa: E402
+import projects  # noqa: E402
+import github_app as GA  # noqa: E402
+import signal_client  # noqa: E402
 RUNS_ROOT = BR.runs_root()
 SCORECARD_LEDGER = RUNS_ROOT / "scorecard" / "scorecard.jsonl"    # the merged agent-PR set (ARCH-107)
 LEDGER_PATH = RUNS_ROOT / "scorecard" / "warrant.jsonl"
@@ -109,8 +114,9 @@ def merged_agent_prs(days: int) -> dict[str, dict[int, dict]]:
         pr = r.get("pr_number")
         repo = r.get("repo")
         merged_at = r.get("merged_at") or ""
-        # `repo` reached this ledger row from a run's own meta.json, a file the
-        # dispatched run itself can write — refuse an owner-qualified forgery
+        # `repo` reached this ledger row from a run's own meta.json, a file any
+        # process running as the operator's user outside the run's own sandbox
+        # can write — refuse an owner-qualified forgery
         # here, at the same attribution-failure check `not pr or not repo`
         # already makes, rather than let it reach find_reverts's gh query
         # (security-reviewer, PR #881 round 2).
@@ -313,7 +319,14 @@ def main() -> int:
     if not args.no_write:
         write_ledger(args.ledger, merged)
         REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
-        REPORT_PATH.write_text(json.dumps(report, separators=(",", ":")) + "\n")
+        text = json.dumps(report, separators=(",", ":")) + "\n"
+        REPORT_PATH.write_text(text)
+        # Archives record (E39, issue_01M6F1PTV1BAW72PEPKV4W8D0P): the disk
+        # write above stays the source of truth; this is the second,
+        # independent copy of the same bytes Orient reads through the
+        # Library once its own builder switches.
+        signal_client.post_report_snapshot("warrant-report", "warrant-scorecard", text,
+                                           report["generated_at"])
 
     if args.json:
         print(json.dumps(report, separators=(",", ":")))

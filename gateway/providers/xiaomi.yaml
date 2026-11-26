@@ -1,0 +1,39 @@
+# Xiaomi model groups (CQ·670 / E34). Xiaomi is disabled on a fresh install
+# (steward ruling, 2026-10-23) — this fragment is merged into the gateway's
+# active configuration by gateway/render_config.py only when the operator has
+# enabled the `xiaomi` provider. See gateway/README.md.
+
+model_list:
+  - model_name: mimo
+    # Xiaomi MiMo-V2.5-Pro (released 2026-04-22, flagship, software-engineering
+    # tuned, 1M context). Trial model for the `refactorer` agent (ARCH-201,
+    # replacing deepseek there; watch via the scorecard, same as the kimi-code
+    # refactorer experiment). LiteLLM 1.86.2 has a `xiaomi_mimo` provider ENUM but
+    # no transformation module, so we route via the OpenAI-compatible path with an
+    # explicit api_base (Xiaomi's API is OpenAI- and Anthropic-compatible). The
+    # provider string stays `openai/mimo-v2.5-pro` — distinct from gpt5's
+    # `openai/gpt-5`, so per-model cost attribution is unambiguous (billing_source
+    # labels it provider_api:openai, the litellm handler, not xiaomi — cosmetic).
+    litellm_params:
+      model: openai/mimo-v2.5-pro
+      api_base: "https://api.xiaomimimo.com/v1"
+      api_key: "os.environ/XIAOMI_MIMO_API_KEY"
+      # NOTE: agents reach this via the /v1/messages anthropic bridge (claude -p).
+      # By default that bridge routes the `openai` provider to the OpenAI Responses
+      # API (/v1/responses), which Xiaomi doesn't serve → 404. The litellm_settings
+      # flag `use_chat_completions_url_for_anthropic_messages: true` (in
+      # gateway/config.yaml) forces /chat/completions instead, which Xiaomi serves
+      # (ARCH-210 Fix 1). openai_like is NOT an option here — it's unmapped on the
+      # anthropic bridge.
+    # Pin pricing — mimo-v2.5-pro is absent from the installed LiteLLM map
+    # (completion_cost() → usd:0, the deepseek-flash failure mode). Source:
+    # Xiaomi MiMo open platform pricing (mimo.mi.com, June 2026, after the
+    # 2026-05-26 permanent reduction): input cache-miss $0.435/M, output $0.87/M,
+    # cache-hit $0.0036/M (a 99% cache-read cut). Cache-read tier pinned for the
+    # same reason as kimi-code: agent loops are cache-read-dominated, and an unset
+    # tier bills cache reads at $0 and biases the trial in mimo's favor. The
+    # $0.0036/M figure is strikingly low — verify against the first real invoice.
+    model_info:
+      input_cost_per_token: 0.000000435
+      cache_read_input_token_cost: 0.0000000036
+      output_cost_per_token: 0.00000087

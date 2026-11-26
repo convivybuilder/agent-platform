@@ -16,8 +16,10 @@ with an injected `subprocess.run`/`pwd.getpwnam`, never a real one.
 """
 from __future__ import annotations
 
+import io
 import json
 import os
+import re
 import stat
 from pathlib import Path
 
@@ -30,6 +32,62 @@ import tool_policy as TP
 
 REPO = "convivy/agent-platform"
 HEAD = "a" * 40
+
+# A fixed, synthetic approver App id for `evaluate_checks_gate`/`check_runs`
+# fixtures below — `approver_app_id` is a required, explicit argument to
+# that function (round 2 of #732, finding 6), never a module constant read
+# off `RL` (issue_01M88B9M7CTPZ8G7Q58301QB2W removed the last one), so any
+# fixed string works here as long as it disagrees with the "another App"
+# fixtures' own id.
+APPROVER = "918273"
+
+# The entity `tests/conftest.py`'s default synthetic registry gives
+# `bosun` (the crew `REPO`'s name, `agent-platform`, resolves to) — CQ·665.
+# `_one_entity_install_json` below pairs with it: a bare `entities` list with
+# no `accounts` key, so `RL.resolve_accounts` takes the one-entity fallback
+# and every call below that does not care about the account split at all
+# keeps running under the exact pre-CQ·665 plain `agents`/`reviewers` names.
+DEFAULT_ENTITY = "default"
+AGENTS_ACCOUNT = "agents"
+
+
+def _one_entity_install_json(tmp_path, *, entity: str = DEFAULT_ENTITY) -> Path:
+    path = tmp_path / "install.json"
+    path.write_text(json.dumps({"entities": [entity]}))
+    return path
+
+
+def _main(argv, *, gate, session, run_dir_for, caller_account=AGENTS_ACCOUNT,
+         install_json_path=None, registry_token_path=None, tmp_path=None,
+         main_branch="main", stderr=None):
+    """Wraps `RL.main` with the pre-CQ·665 test shape: a ready-built `session`
+    (never a factory) and a `run_dir_for(run_id)` (never `(account, run_id)`)
+    — the great majority of this file's tests have no opinion on entity/
+    account resolution at all, so this is where that machinery is adapted
+    once rather than at every call site. `install_json_path` defaults to a
+    fresh one-entity fixture under `tmp_path` (required when not given
+    explicitly); `caller_account` defaults to the one-entity fallback's own
+    `agents` name, so the caller check passes without every test needing an
+    opinion on it either. `registry_token_path` (CQ·665 follow-up) defaults
+    to a path under `tmp_path` that is never read by any test in this file —
+    every test here runs with `PROJECTS_JSON` set (the suite-wide autouse
+    fixture in `tests/conftest.py`), so `main`'s own registry read never
+    reaches `projects._fetch_registry_from_library`, the only place this
+    path matters."""
+    if install_json_path is None:
+        install_json_path = _one_entity_install_json(tmp_path)
+    if registry_token_path is None:
+        registry_token_path = tmp_path / "registry-reader-token"
+    kwargs = {}
+    if stderr is not None:
+        kwargs["stderr"] = stderr
+    return RL.main(
+        argv, gate=gate,
+        session_factory=lambda **_kw: session,
+        run_dir_for=lambda _account, run_id: run_dir_for(run_id),
+        caller_account=caller_account, install_json_path=install_json_path,
+        registry_token_path=registry_token_path,
+        main_branch=main_branch, **kwargs)
 
 
 # --- the grammar: every malformed form is refused before the key is read ----
@@ -55,10 +113,14 @@ class _NeverMintGate:
 
 def _refused_before_key_read(argv):
     """`parse_args` itself raises `ArgError`, AND `main()` returns 2 without
-    ever calling into a gate that would read the key."""
+    ever calling into a gate that would read the key. `session_factory`/
+    `run_dir_for`/`caller_account`/`install_json_path`/`registry_token_path`
+    are all `None` — a malformed invocation is refused before any of them is
+    ever touched."""
     with pytest.raises(RL.ArgError):
         RL.parse_args(argv)
-    exit_code = RL.main(argv, gate=_NeverMintGate(), session=None, run_dir_for=None)
+    exit_code = RL.main(argv, gate=_NeverMintGate(), session_factory=None, run_dir_for=None,
+                        caller_account=None, install_json_path=None, registry_token_path=None)
     assert exit_code == 2
 
 
@@ -131,7 +193,7 @@ def test_retargeting_an_approved_stacked_pr_to_main_leaves_it_unmergeable():
     # The PR is retargeted to main. No new review has run, so nothing was
     # ever posted for this head: the gate finds no passing check.
     ok, reasons = RL.evaluate_checks_gate(required_roles=["reviewer"], check_runs=[],
-                                          approver_app_id=RL.APPROVER_APP_ID)
+                                          approver_app_id=APPROVER)
     assert not ok
     assert "builder/review/reviewer" in reasons[0]
 
@@ -162,9 +224,6 @@ def test_retargeting_an_approved_stacked_pr_to_main_leaves_it_unmergeable():
 
 
 # --- the app filter: only the approver App's check ever counts (finding 6) -
-
-
-APPROVER = RL.APPROVER_APP_ID
 
 
 def test_evaluate_checks_gate_rejects_a_same_named_check_from_another_app():
@@ -298,9 +357,10 @@ def test_launched_sessions_environment_has_no_key_path_and_no_write_token(tmp_pa
     gate = FakeGate(record=record, base_at_fetch="main", base_at_post="main")
     session = FakeSession(verdict="APPROVE", home_path=tmp_path / "home")
 
-    exit_code = RL.main(
+    exit_code = _main(
         ["--repo", REPO, "--pr", "5", "--role", "reviewer", "--run-id", "run-xyz"],
-        gate=gate, session=session, run_dir_for=lambda run_id: tmp_path / "runs" / run_id)
+        gate=gate, session=session, run_dir_for=lambda run_id: tmp_path / "runs" / run_id,
+        tmp_path=tmp_path)
 
     assert exit_code == 0
     assert len(session.envs_built) == 1
@@ -353,9 +413,10 @@ def test_main_builds_the_session_env_with_the_repo_and_pinned_sha(tmp_path):
     gate = FakeGate(record=record, base_at_fetch="main", base_at_post="main")
     session = FakeSession(verdict="APPROVE", home_path=tmp_path / "home")
 
-    exit_code = RL.main(
+    exit_code = _main(
         ["--repo", REPO, "--pr", "5", "--role", "reviewer", "--run-id", "run-xyz"],
-        gate=gate, session=session, run_dir_for=lambda run_id: tmp_path / "runs" / run_id)
+        gate=gate, session=session, run_dir_for=lambda run_id: tmp_path / "runs" / run_id,
+        tmp_path=tmp_path)
 
     assert exit_code == 0
     assert len(session.envs_built) == 1
@@ -384,9 +445,10 @@ def test_main_builds_the_session_env_with_the_same_draft_dir_the_settings_grant_
     session = FakeSession(verdict="APPROVE", home_path=tmp_path / "home")
     run_dir = tmp_path / "runs" / "run-xyz"
 
-    exit_code = RL.main(
+    exit_code = _main(
         ["--repo", REPO, "--pr", "5", "--role", "reviewer", "--run-id", "run-xyz"],
-        gate=gate, session=session, run_dir_for=lambda run_id: run_dir)
+        gate=gate, session=session, run_dir_for=lambda run_id: run_dir,
+        tmp_path=tmp_path)
 
     assert exit_code == 0
     assert len(session.envs_built) == 1 and len(session.runs) == 1
@@ -420,9 +482,10 @@ def test_main_builds_the_session_under_the_review_allow_list(tmp_path):
     session = FakeSession(verdict="APPROVE", home_path=tmp_path / "home")
     run_dir = tmp_path / "runs" / "run-xyz"
 
-    exit_code = RL.main(
+    exit_code = _main(
         ["--repo", REPO, "--pr", "5", "--role", "reviewer", "--run-id", "run-xyz"],
-        gate=gate, session=session, run_dir_for=lambda run_id: run_dir)
+        gate=gate, session=session, run_dir_for=lambda run_id: run_dir,
+        tmp_path=tmp_path)
 
     assert exit_code == 0
     assert len(session.runs) == 1
@@ -438,6 +501,77 @@ def test_main_builds_the_session_under_the_review_allow_list(tmp_path):
     assert str(draft) in settings["sandbox"]["filesystem"]["allowWrite"]
     assert "/tmp" not in settings["sandbox"]["filesystem"]["allowWrite"]
     assert settings["sandbox"]["autoAllowBashIfSandboxed"] is False
+
+
+def test_main_grants_the_session_read_access_to_its_own_diff_and_pr_record(tmp_path):
+    """CQ·665 VM rehearsal, round 1 (#1187): a real review run as the entity's
+    `reviewers` account ended "NO VERDICT" every time, asking for `/add-dir` on its
+    own run directory. `build_prompt` points the session at `run_dir / "inputs" /
+    "diff.patch"` and `run_dir / "inputs" / "pr.json"` (the files `prepare_run_dir`
+    wrote), and the allowed `Bash(agentctl review-ci)` command reads `run_dir /
+    "inputs" / "registry.json"` through `PROJECTS_JSON` — but `main`'s own
+    `RS.settings_json` call never granted any of the three, in either the
+    Bash/Seatbelt layer (`sandbox.filesystem.allowRead`) or the file-tools layer
+    (`permissions.additionalDirectories`), so the session could read none of them
+    back.
+
+    ROUND 2: round 1's fix granted the three files INDIVIDUALLY, through
+    `extra_read_files`, and every real review still ended NO VERDICT — the Shipwright
+    VM rehearsal of 1a6cd637 found the same "outside the working directories"
+    refusal on `Read`, because `additionalDirectories` takes directories, never
+    individual files. The fix grants `inputs/` ITSELF, the one directory
+    `prepare_run_dir` wrote the three files into and nothing else, through
+    `extra_read_dirs` — a real directory on disk by the time this test's `_main`
+    call reaches `RS.settings_json`, `prepare_run_dir` having already created it,
+    which is what lets this test confirm it's actually a directory, not just a
+    string.
+
+    Granted by directory, never by `run_dir=run_dir`: `run_dir` also holds
+    `claude/`, this session's own `CLAUDE_CONFIG_DIR`, the same shape as the
+    sign-in-bearing `.claude` a dispatched run's sandbox already denies elsewhere
+    (`run_sandbox.DENIED_HOME_FILES`) — granting the whole directory would reopen
+    an equivalent credential path for this launcher's own session, so `claude/`
+    must stay absent from both lists even once `inputs/` is readable."""
+    record = RL.PRRecord(head_sha=HEAD, base_ref="main", title="t", body="b")
+    gate = FakeGate(record=record, base_at_fetch="main", base_at_post="main")
+    session = FakeSession(verdict="APPROVE", home_path=tmp_path / "home")
+    run_dir = tmp_path / "runs" / "run-xyz"
+
+    exit_code = _main(
+        ["--repo", REPO, "--pr", "5", "--role", "reviewer", "--run-id", "run-xyz"],
+        gate=gate, session=session, run_dir_for=lambda run_id: run_dir,
+        tmp_path=tmp_path)
+
+    assert exit_code == 0
+    assert len(session.runs) == 1
+    cmd = session.runs[0]["cmd"]
+    settings = json.loads(cmd[cmd.index("--settings") + 1])
+    allow_read = settings["sandbox"]["filesystem"]["allowRead"]
+    additional_dirs = settings["permissions"]["additionalDirectories"]
+
+    inputs_path = str(run_dir / "inputs")
+    diff_path = str(run_dir / "inputs" / "diff.patch")
+    pr_path = str(run_dir / "inputs" / "pr.json")
+    registry_path = str(run_dir / "inputs" / "registry.json")
+    run_dir_path = str(run_dir)
+    claude_path = str(run_dir / "claude")
+
+    assert inputs_path in allow_read, "the Bash/Seatbelt layer must read inputs/"
+    assert inputs_path in additional_dirs, "Read/Grep/Glob must read inputs/"
+    assert os.path.isdir(inputs_path), (
+        "inputs/ must be a real directory on disk, not merely a string in the "
+        "settings — a file path here is read-refused by additionalDirectories "
+        "with no error at render time (CQ·665 round 1's actual failure)")
+
+    for file_path in (diff_path, pr_path, registry_path):
+        assert file_path not in additional_dirs, (
+            f"{file_path} must never be named directly in additionalDirectories "
+            f"— only the containing inputs/ directory is granted there")
+
+    assert run_dir_path not in allow_read, "run_dir itself (holding claude/) must stay unreadable"
+    assert run_dir_path not in additional_dirs, "run_dir itself (holding claude/) must stay unreadable"
+    assert claude_path not in allow_read, "claude/ (CLAUDE_CONFIG_DIR) must stay unreadable"
+    assert claude_path not in additional_dirs, "claude/ (CLAUDE_CONFIG_DIR) must stay unreadable"
 
 
 def test_session_env_redirects_the_file_based_git_and_gh_credential_route(tmp_path):
@@ -575,8 +709,8 @@ def test_build_prompt_carries_the_fetched_record_and_run_dir_files(tmp_path):
     assert "security-reviewer" in prompt
     assert "Fix the thing" in prompt
     assert "Because it was broken." in prompt
-    assert str(run_dir / "diff.patch") in prompt
-    assert str(run_dir / "pr.json") in prompt
+    assert str(run_dir / "inputs" / "diff.patch") in prompt
+    assert str(run_dir / "inputs" / "pr.json") in prompt
     # Round 4 of #732, finding 2: the verdict is read from the session's own
     # stdout, never a file — the prompt must tell it so, not point it at a
     # `verdict.json` path.
@@ -676,9 +810,10 @@ def test_main_happy_path_approve_posts_a_success_check_and_revokes_both_tokens(t
     gate = FakeGate(record=record, base_at_fetch="main", base_at_post="main")
     session = FakeSession(verdict="APPROVE", home_path=tmp_path / "home")
 
-    exit_code = RL.main(
+    exit_code = _main(
         ["--repo", REPO, "--pr", "5", "--role", "reviewer", "--run-id", "run-xyz"],
-        gate=gate, session=session, run_dir_for=lambda run_id: tmp_path / "runs" / run_id)
+        gate=gate, session=session, run_dir_for=lambda run_id: tmp_path / "runs" / run_id,
+        tmp_path=tmp_path)
 
     assert exit_code == 0
     assert len(gate.posted_checks) == 1
@@ -696,9 +831,10 @@ def test_main_request_changes_posts_a_failure_check_and_fails_the_exit_code(tmp_
     gate = FakeGate(record=record, base_at_fetch="main", base_at_post="main")
     session = FakeSession(verdict="REQUEST_CHANGES", home_path=tmp_path / "home")
 
-    exit_code = RL.main(
+    exit_code = _main(
         ["--repo", REPO, "--pr", "5", "--role", "reviewer", "--run-id", "run-xyz"],
-        gate=gate, session=session, run_dir_for=lambda run_id: tmp_path / "runs" / run_id)
+        gate=gate, session=session, run_dir_for=lambda run_id: tmp_path / "runs" / run_id,
+        tmp_path=tmp_path)
 
     assert exit_code == 1
     assert gate.posted_checks[0]["conclusion"] == "failure"
@@ -709,9 +845,10 @@ def test_main_posts_no_check_when_the_base_is_not_main(tmp_path):
     gate = FakeGate(record=record, base_at_fetch="feature", base_at_post="feature")
     session = FakeSession(verdict="APPROVE", home_path=tmp_path / "home")
 
-    exit_code = RL.main(
+    exit_code = _main(
         ["--repo", REPO, "--pr", "5", "--role", "reviewer", "--run-id", "run-xyz"],
-        gate=gate, session=session, run_dir_for=lambda run_id: tmp_path / "runs" / run_id)
+        gate=gate, session=session, run_dir_for=lambda run_id: tmp_path / "runs" / run_id,
+        tmp_path=tmp_path)
 
     assert exit_code == 0  # the verdict was still APPROVE
     assert gate.posted_checks == []  # but nothing was posted — base wasn't main
@@ -732,10 +869,10 @@ def test_main_refuses_a_closed_pr_before_running_any_session(tmp_path):
         def __getattr__(self, name):
             raise AssertionError(f"session.{name} must not be called for a closed PR")
 
-    exit_code = RL.main(
+    exit_code = _main(
         ["--repo", REPO, "--pr", "5", "--role", "reviewer", "--run-id", "run-xyz"],
         gate=gate, session=_SessionMustNotRun(),
-        run_dir_for=lambda run_id: tmp_path / "runs" / run_id)
+        run_dir_for=lambda run_id: tmp_path / "runs" / run_id, tmp_path=tmp_path)
 
     assert exit_code == 1
     assert gate.posted_checks == []
@@ -756,9 +893,10 @@ def test_main_posts_no_check_when_the_session_writes_no_verdict(tmp_path):
             return 1, None  # crashed; nothing parseable on stdout
 
     session = _SilentSession(home_path=tmp_path / "home")
-    exit_code = RL.main(
+    exit_code = _main(
         ["--repo", REPO, "--pr", "5", "--role", "reviewer", "--run-id", "run-xyz"],
-        gate=gate, session=session, run_dir_for=lambda run_id: tmp_path / "runs" / run_id)
+        gate=gate, session=session, run_dir_for=lambda run_id: tmp_path / "runs" / run_id,
+        tmp_path=tmp_path)
 
     assert exit_code == 1
     assert gate.posted_checks == []
@@ -783,10 +921,10 @@ def test_main_refuses_a_reused_run_id_before_reading_the_key(tmp_path):
                 raise AssertionError(f"{name} must not be called for a reused run-id")
             return _boom
 
-    exit_code = RL.main(
+    exit_code = _main(
         ["--repo", REPO, "--pr", "5", "--role", "reviewer", "--run-id", "run-xyz"],
         gate=_NothingMustRun(), session=_NothingMustRun(),
-        run_dir_for=lambda run_id: tmp_path / "runs" / run_id)
+        run_dir_for=lambda run_id: tmp_path / "runs" / run_id, tmp_path=tmp_path)
 
     assert exit_code == 2
     # The stale file is untouched — proof main() never got far enough to
@@ -812,10 +950,10 @@ def test_main_refuses_when_the_registry_is_unavailable_before_minting_any_key(
             return _boom
 
     run_dir = tmp_path / "runs" / "run-xyz"
-    exit_code = RL.main(
+    exit_code = _main(
         ["--repo", REPO, "--pr", "5", "--role", "reviewer", "--run-id", "run-xyz"],
         gate=_NothingMustRun(), session=_NothingMustRun(),
-        run_dir_for=lambda run_id: run_dir)
+        run_dir_for=lambda run_id: run_dir, tmp_path=tmp_path)
 
     assert exit_code == 2
     assert not run_dir.exists()
@@ -841,9 +979,10 @@ def test_main_ignores_a_verdict_file_when_the_session_exits_nonzero(tmp_path):
             return 1, "APPROVE"  # crashed after parsing — must not count
 
     session = _ParsesApproveThenCrashes(home_path=tmp_path / "home")
-    exit_code = RL.main(
+    exit_code = _main(
         ["--repo", REPO, "--pr", "5", "--role", "reviewer", "--run-id", "run-xyz"],
-        gate=gate, session=session, run_dir_for=lambda run_id: tmp_path / "runs" / run_id)
+        gate=gate, session=session, run_dir_for=lambda run_id: tmp_path / "runs" / run_id,
+        tmp_path=tmp_path)
 
     assert exit_code == 1
     assert gate.posted_checks == []
@@ -862,8 +1001,9 @@ def test_fetch_diff_is_called_with_the_exact_base_and_head_fetch_pr_returned(tmp
     gate = FakeGate(record=record, base_at_fetch="main", base_at_post="main")
     session = FakeSession(verdict="APPROVE", home_path=tmp_path / "home")
 
-    RL.main(["--repo", REPO, "--pr", "5", "--role", "reviewer", "--run-id", "run-xyz"],
-            gate=gate, session=session, run_dir_for=lambda run_id: tmp_path / "runs" / run_id)
+    _main(["--repo", REPO, "--pr", "5", "--role", "reviewer", "--run-id", "run-xyz"],
+         gate=gate, session=session, run_dir_for=lambda run_id: tmp_path / "runs" / run_id,
+         tmp_path=tmp_path)
 
     fetch_diff_calls = [c for c in gate.calls if c[0] == "fetch_diff"]
     assert len(fetch_diff_calls) == 1
@@ -1010,9 +1150,10 @@ def test_main_posts_no_passing_check_for_an_early_quoted_approve_then_final_requ
             return 0, RL.extract_verdict(stdout)
 
     session = _RealExtractSession(home_path=tmp_path / "home")
-    exit_code = RL.main(
+    exit_code = _main(
         ["--repo", REPO, "--pr", "5", "--role", "reviewer", "--run-id", "run-xyz"],
-        gate=gate, session=session, run_dir_for=lambda run_id: tmp_path / "runs" / run_id)
+        gate=gate, session=session, run_dir_for=lambda run_id: tmp_path / "runs" / run_id,
+        tmp_path=tmp_path)
 
     assert exit_code == 1
     assert gate.posted_checks == []
@@ -1023,11 +1164,16 @@ def test_prepare_run_dir_writes_the_pr_as_files(tmp_path):
     record = RL.PRRecord(head_sha=HEAD, base_ref="main", title="t", body="b")
     RL.prepare_run_dir(run_dir, record, "diff --git a/x b/x\n", {"widget-crew": {}},
                        owner=(os.getuid(), os.getgid()))
-    written = json.loads((run_dir / "pr.json").read_text())
+    assert (run_dir / "inputs").is_dir()
+    written = json.loads((run_dir / "inputs" / "pr.json").read_text())
     assert written["head_sha"] == HEAD
     assert written["base_ref"] == "main"
-    assert (run_dir / "diff.patch").read_text() == "diff --git a/x b/x\n"
-    assert json.loads((run_dir / "registry.json").read_text()) == {"widget-crew": {}}
+    assert (run_dir / "inputs" / "diff.patch").read_text() == "diff --git a/x b/x\n"
+    assert json.loads((run_dir / "inputs" / "registry.json").read_text()) == {"widget-crew": {}}
+    # The three files are written inside `inputs/` and nowhere else.
+    assert not (run_dir / "pr.json").exists()
+    assert not (run_dir / "diff.patch").exists()
+    assert not (run_dir / "registry.json").exists()
     assert (run_dir / "worktree").is_dir()
     assert (run_dir / "claude").is_dir()
     assert (run_dir / "draft").is_dir()
@@ -1101,10 +1247,10 @@ def test_prepare_run_dir_never_chowns_the_run_directorys_owner(tmp_path):
 
 
 def test_prepare_run_dir_chowns_every_fixed_child_to_the_full_owner(tmp_path):
-    """The six children the session actually needs (three read-only files, three
-    writable directories — `draft` added for
-    platform/specs/reviewers-run-under-their-allow-list, `registry.json` for
-    CQ·563) ARE each fully chowned to `owner` — contrast the run directory
+    """The seven children the session actually needs (`inputs/` holding three
+    read-only files — CQ·665 round 2 — plus three writable directories, `draft`
+    added for platform/specs/reviewers-run-under-their-allow-list, `registry.json`
+    for CQ·563) ARE each fully chowned to `owner` — contrast the run directory
     itself, which is never chowned to anything but `owner`'s group (previous
     test)."""
     run_dir = tmp_path / "runs" / "run-xyz"
@@ -1114,8 +1260,11 @@ def test_prepare_run_dir_chowns_every_fixed_child_to_the_full_owner(tmp_path):
 
     RL.prepare_run_dir(run_dir, record, "diff\n", {}, owner=owner, fchown=fchown)
 
-    for name in ("pr.json", "diff.patch", "registry.json", "worktree", "claude", "draft"):
+    for name in ("inputs", "worktree", "claude", "draft"):
         assert fchown.owner_for(run_dir / name) == owner, f"{name} must be chowned to owner"
+    for name in ("pr.json", "diff.patch", "registry.json"):
+        assert fchown.owner_for(run_dir / "inputs" / name) == owner, (
+            f"inputs/{name} must be chowned to owner")
 
 
 def test_prepare_run_dir_leaves_the_run_directory_unwritable_by_group_or_other(tmp_path):
@@ -1190,3 +1339,546 @@ def test_render_comment_posts_no_authenticatable_stamp_for_a_missing_verdict():
                                 base_at_post="main", verdict=None)
     assert RP.parse(comment) is None
     assert "NO VERDICT" in comment
+
+
+# --- CQ·665: each entity gets its own `agents`/`reviewers` account pair ----
+#
+# Synthetic entity/account names throughout (`example-a`, `example-b`,
+# `example-a-agents`, ...) — never a real entity, person or machine name.
+
+EXAMPLE_A_REPO = "example-org/repo-a"
+EXAMPLE_B_REPO = "example-org/repo-b"
+
+EXAMPLE_ACCOUNTS = {
+    "example-a": {"agents": "example-a-agents", "reviewers": "example-a-reviewers",
+                 "reviewers_claude_token": "/tmp/example-a-reviewers-claude-token"},
+    "example-b": {"agents": "example-b-agents", "reviewers": "example-b-reviewers",
+                 "reviewers_claude_token": "/tmp/example-b-reviewers-claude-token"},
+}
+
+
+def _registry_two_entities() -> dict:
+    return {
+        "crew-a": {"class": "project", "display": "Crew A", "owner": "example-org",
+                  "repos": ["repo-a"], "aliases": [], "entity": "example-a"},
+        "crew-b": {"class": "project", "display": "Crew B", "owner": "example-org",
+                  "repos": ["repo-b"], "aliases": [], "entity": "example-b"},
+    }
+
+
+def _multi_entity_install_json(tmp_path, *, accounts=None,
+                               entities=("example-a", "example-b")) -> Path:
+    doc = {"entities": list(entities)}
+    if accounts is not None:
+        doc["accounts"] = accounts
+    path = tmp_path / "install.json"
+    path.write_text(json.dumps(doc))
+    return path
+
+
+def test_resolve_accounts_gives_each_entity_its_own_pair(tmp_path):
+    registry = _registry_two_entities()
+    install_json = _multi_entity_install_json(tmp_path, accounts=EXAMPLE_ACCOUNTS)
+
+    a = RL.resolve_accounts(repo=EXAMPLE_A_REPO, registry_document=registry,
+                            install_json_path=install_json)
+    assert (a.crew, a.entity, a.agents_account, a.reviewers_account) == (
+        "crew-a", "example-a", "example-a-agents", "example-a-reviewers")
+    assert a.reviewers_claude_token_path == Path("/tmp/example-a-reviewers-claude-token")
+
+    b = RL.resolve_accounts(repo=EXAMPLE_B_REPO, registry_document=registry,
+                            install_json_path=install_json)
+    assert (b.crew, b.entity, b.agents_account, b.reviewers_account) == (
+        "crew-b", "example-b", "example-b-agents", "example-b-reviewers")
+    assert b.reviewers_claude_token_path == Path("/tmp/example-b-reviewers-claude-token")
+
+
+def test_resolve_accounts_falls_back_to_plain_names_for_a_single_entity_install(tmp_path):
+    """Comment 6952's agreed format: a bare `entities` list with no
+    `accounts` key at all keeps the pre-CQ·665 plain `agents`/`reviewers`
+    names and the one token path every install already wrote."""
+    registry = {"crew-a": {"repos": ["repo-a"], "aliases": [], "entity": "example-a"}}
+    install_json = _multi_entity_install_json(tmp_path, entities=("example-a",))
+
+    resolved = RL.resolve_accounts(repo=EXAMPLE_A_REPO, registry_document=registry,
+                                   install_json_path=install_json)
+    assert resolved.agents_account == "agents"
+    assert resolved.reviewers_account == "reviewers"
+    assert resolved.reviewers_claude_token_path == Path("/opt/builder/etc/reviewers-claude-token")
+
+
+def test_resolve_accounts_refuses_a_crew_naming_an_entity_other_than_the_installs_single_one(
+        tmp_path):
+    """The other half of the fallback above (shipwright#307, "Account map
+    for the review launcher"): a one-entity install with no `accounts` key
+    fixes the plain `agents`/`reviewers` names to THAT one entity alone — a
+    crew naming any OTHER entity must refuse rather than silently inherit
+    them."""
+    registry = {"crew-b": {"repos": ["repo-b"], "aliases": [], "entity": "example-b"}}
+    install_json = _multi_entity_install_json(tmp_path, entities=("example-a",))
+
+    with pytest.raises(RL.LaunchRefused, match=re.escape(str(install_json))):
+        RL.resolve_accounts(repo=EXAMPLE_B_REPO, registry_document=registry,
+                            install_json_path=install_json)
+
+
+def test_resolve_accounts_reads_the_given_registry_document_not_projects_load(tmp_path, monkeypatch):
+    """`_crew_and_entity_for_repo` must match against the `registry_document`
+    it was HANDED, never re-read the registry through `projects.load()` (which
+    `projects.crew_for_repo` does, and which could disagree with it) —
+    `projects.load()` is monkeypatched here to answer with a DIFFERENT crew
+    for the same repo name than the explicit `registry_document` argument
+    does, and the argument's own answer must win."""
+    monkeypatch.setattr(RL.projects, "load",
+                        lambda: {"wrong-crew": {"repos": ["repo-a"], "aliases": [],
+                                                "entity": "wrong-entity"}})
+    registry_document = _registry_two_entities()
+    install_json = _multi_entity_install_json(tmp_path, accounts=EXAMPLE_ACCOUNTS)
+
+    resolved = RL.resolve_accounts(repo=EXAMPLE_A_REPO, registry_document=registry_document,
+                                   install_json_path=install_json)
+    assert resolved.crew == "crew-a" and resolved.entity == "example-a"
+
+
+def test_resolve_accounts_refuses_when_no_crew_owns_the_repo(tmp_path):
+    install_json = _multi_entity_install_json(tmp_path, accounts=EXAMPLE_ACCOUNTS)
+    with pytest.raises(RL.LaunchRefused, match="no crew"):
+        RL.resolve_accounts(repo="example-org/unregistered-repo", registry_document={},
+                            install_json_path=install_json)
+
+
+def test_resolve_accounts_refuses_when_the_owning_crew_has_no_entity(tmp_path):
+    registry = {"crew-a": {"repos": ["repo-a"], "aliases": []}}  # no "entity" key at all
+    install_json = _multi_entity_install_json(tmp_path, accounts=EXAMPLE_ACCOUNTS)
+    with pytest.raises(RL.LaunchRefused, match="no entity"):
+        RL.resolve_accounts(repo=EXAMPLE_A_REPO, registry_document=registry,
+                            install_json_path=install_json)
+
+
+def test_resolve_accounts_refuses_a_multi_entity_install_with_no_accounts_key(tmp_path):
+    registry = _registry_two_entities()
+    install_json = _multi_entity_install_json(tmp_path, accounts=None)  # 2 entities, no accounts
+    with pytest.raises(RL.LaunchRefused, match="example-a"):
+        RL.resolve_accounts(repo=EXAMPLE_A_REPO, registry_document=registry,
+                            install_json_path=install_json)
+
+
+def test_resolve_accounts_refuses_when_accounts_has_no_entry_for_the_entity(tmp_path):
+    registry = _registry_two_entities()
+    partial_accounts = {"example-a": EXAMPLE_ACCOUNTS["example-a"]}  # no "example-b" entry
+    install_json = _multi_entity_install_json(tmp_path, accounts=partial_accounts)
+    with pytest.raises(RL.LaunchRefused, match="example-b"):
+        RL.resolve_accounts(repo=EXAMPLE_B_REPO, registry_document=registry,
+                            install_json_path=install_json)
+
+
+@pytest.mark.parametrize("bad_entry", [
+    {"agents": "example-a-agents", "reviewers": "example-a-reviewers"},  # missing token path
+    {"agents": "", "reviewers": "example-a-reviewers",
+     "reviewers_claude_token": "/tmp/t"},  # empty string
+    {"agents": "example-a-agents", "reviewers": "example-a-reviewers",
+     "reviewers_claude_token": 12345},  # non-string
+])
+def test_resolve_accounts_refuses_an_accounts_entry_with_a_missing_or_bad_field(
+        tmp_path, bad_entry):
+    registry = _registry_two_entities()
+    install_json = _multi_entity_install_json(
+        tmp_path, accounts={"example-a": bad_entry, "example-b": EXAMPLE_ACCOUNTS["example-b"]})
+    with pytest.raises(RL.LaunchRefused, match="example-a"):
+        RL.resolve_accounts(repo=EXAMPLE_A_REPO, registry_document=registry,
+                            install_json_path=install_json)
+
+
+def test_resolve_accounts_refuses_an_accounts_entry_for_an_entity_absent_from_entities(tmp_path):
+    """Round-1 review finding on CQ·665: a leftover (or mistyped) `accounts`
+    entry for an entity `entities` doesn't declare must refuse rather than
+    resolve — `entities` is checked unconditionally, not only inside the
+    one-entity fallback."""
+    registry = {"crew-c": {"repos": ["repo-c"], "aliases": [], "entity": "example-c"}}
+    orphan_accounts = dict(EXAMPLE_ACCOUNTS, **{
+        "example-c": {"agents": "example-c-agents", "reviewers": "example-c-reviewers",
+                     "reviewers_claude_token": "/tmp/example-c-reviewers-claude-token"},
+    })
+    install_json = _multi_entity_install_json(tmp_path, accounts=orphan_accounts)
+
+    with pytest.raises(RL.LaunchRefused) as exc_info:
+        RL.resolve_accounts(repo="example-org/repo-c", registry_document=registry,
+                            install_json_path=install_json)
+    assert str(install_json) in str(exc_info.value)
+    assert "example-c" in str(exc_info.value)
+
+
+# --- issue_01M88B9M7CTPZ8G7Q58301QB2W: the approver App id and owner come --
+# --- from the install, never a hardcoded constant --------------------------
+
+
+def test_read_approver_app_id_refuses_a_missing_file(tmp_path):
+    path = tmp_path / "approver-app-id"
+    with pytest.raises(RL.LaunchRefused, match=re.escape(str(path))):
+        RL.read_approver_app_id(path)
+
+
+def test_read_approver_app_id_refuses_an_unreadable_file(tmp_path):
+    # A directory at the expected path raises `IsADirectoryError` (an
+    # `OSError`) on `.read_bytes()` — a portable stand-in for "unreadable"
+    # that does not depend on permission bits a test process might ignore.
+    path = tmp_path / "approver-app-id"
+    path.mkdir()
+    with pytest.raises(RL.LaunchRefused, match=re.escape(str(path))):
+        RL.read_approver_app_id(path)
+
+
+def test_read_approver_app_id_refuses_an_empty_file(tmp_path):
+    path = tmp_path / "approver-app-id"
+    path.write_text("   \n")
+    with pytest.raises(RL.LaunchRefused, match=re.escape(str(path))):
+        RL.read_approver_app_id(path)
+
+
+def test_read_approver_app_id_refuses_non_digit_content(tmp_path):
+    path = tmp_path / "approver-app-id"
+    path.write_text("12a3\n")
+    with pytest.raises(RL.LaunchRefused, match=re.escape(str(path))):
+        RL.read_approver_app_id(path)
+
+
+def test_read_approver_app_id_never_echoes_non_digit_content(tmp_path):
+    # The file is root-owned mode 600 precisely so the sudo caller — the
+    # `agents` account — cannot read it; `bin/review-launch` prints a
+    # `LaunchRefused` straight to stderr, which that account does read, so
+    # the refusal must never carry the file's content back to it.
+    path = tmp_path / "approver-app-id"
+    path.write_text("not-a-number-SENTINEL\n")
+    with pytest.raises(RL.LaunchRefused) as exc_info:
+        RL.read_approver_app_id(path)
+    assert "SENTINEL" not in str(exc_info.value)
+
+
+def test_read_approver_app_id_never_echoes_non_ascii_content(tmp_path):
+    path = tmp_path / "approver-app-id"
+    path.write_bytes("not-a-number-SENTINEL-²\n".encode("utf-8"))
+    with pytest.raises(RL.LaunchRefused) as exc_info:
+        RL.read_approver_app_id(path)
+    assert "SENTINEL" not in str(exc_info.value)
+
+
+def test_read_owner_refuses_an_install_json_with_no_org_key(tmp_path):
+    path = tmp_path / "install.json"
+    path.write_text(json.dumps({"entities": ["default"]}))
+    with pytest.raises(RL.LaunchRefused, match=re.escape(str(path))):
+        RL.read_owner(path)
+
+
+def test_read_owner_refuses_an_empty_org(tmp_path):
+    path = tmp_path / "install.json"
+    path.write_text(json.dumps({"entities": ["default"], "org": ""}))
+    with pytest.raises(RL.LaunchRefused, match=re.escape(str(path))):
+        RL.read_owner(path)
+
+
+def test_read_owner_refuses_a_non_string_org(tmp_path):
+    path = tmp_path / "install.json"
+    path.write_text(json.dumps({"entities": ["default"], "org": 12345}))
+    with pytest.raises(RL.LaunchRefused, match=re.escape(str(path))):
+        RL.read_owner(path)
+
+
+def test_read_owner_refuses_an_org_that_fails_the_pattern(tmp_path):
+    path = tmp_path / "install.json"
+    # An underscore is outside `_ORG_RE`'s character set (letters, digits
+    # and internal hyphens only).
+    path.write_text(json.dumps({"entities": ["default"], "org": "bad_org"}))
+    with pytest.raises(RL.LaunchRefused, match=re.escape(str(path))):
+        RL.read_owner(path)
+
+
+class _GateMustNotBeUsed:
+    """Proves a refusal never costs the approver key a mint — every method
+    blows up if called at all."""
+
+    def __getattr__(self, name):
+        def _boom(*a, **kw):
+            raise AssertionError(f"gate.{name} must not be called for a refused launch")
+        return _boom
+
+
+def _run_dir_for_must_not_be_called(account, run_id):
+    raise AssertionError("run_dir_for must not be called for a refused launch — "
+                          "that would create a run directory for a launch CQ·665 refuses")
+
+
+def test_main_refuses_before_minting_any_key_when_no_crew_owns_the_repo(tmp_path, monkeypatch):
+    monkeypatch.setattr(RL.projects, "raw_document", lambda: {})
+    install_json = _multi_entity_install_json(tmp_path, accounts=EXAMPLE_ACCOUNTS)
+
+    exit_code = RL.main(
+        ["--repo", EXAMPLE_A_REPO, "--pr", "5", "--role", "reviewer", "--run-id", "run-xyz"],
+        gate=_GateMustNotBeUsed(), session_factory=None,
+        run_dir_for=_run_dir_for_must_not_be_called,
+        caller_account="anyone", install_json_path=install_json,
+        registry_token_path=tmp_path / "registry-reader-token")
+
+    assert exit_code == 2
+
+
+def test_main_refuses_before_minting_any_key_when_the_crew_has_no_entity(tmp_path, monkeypatch):
+    monkeypatch.setattr(RL.projects, "raw_document",
+                        lambda: {"crew-a": {"repos": ["repo-a"], "aliases": []}})
+    install_json = _multi_entity_install_json(tmp_path, accounts=EXAMPLE_ACCOUNTS)
+
+    exit_code = RL.main(
+        ["--repo", EXAMPLE_A_REPO, "--pr", "5", "--role", "reviewer", "--run-id", "run-xyz"],
+        gate=_GateMustNotBeUsed(), session_factory=None,
+        run_dir_for=_run_dir_for_must_not_be_called,
+        caller_account="anyone", install_json_path=install_json,
+        registry_token_path=tmp_path / "registry-reader-token")
+
+    assert exit_code == 2
+
+
+def test_main_refuses_before_minting_any_key_for_a_multi_entity_install_with_no_accounts_key(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(RL.projects, "raw_document", lambda: _registry_two_entities())
+    install_json = _multi_entity_install_json(tmp_path, accounts=None)
+
+    exit_code = RL.main(
+        ["--repo", EXAMPLE_A_REPO, "--pr", "5", "--role", "reviewer", "--run-id", "run-xyz"],
+        gate=_GateMustNotBeUsed(), session_factory=None,
+        run_dir_for=_run_dir_for_must_not_be_called,
+        caller_account="anyone", install_json_path=install_json,
+        registry_token_path=tmp_path / "registry-reader-token")
+
+    assert exit_code == 2
+
+
+def test_main_refuses_before_minting_any_key_when_accounts_has_no_entry_for_the_entity(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(RL.projects, "raw_document", lambda: _registry_two_entities())
+    partial_accounts = {"example-a": EXAMPLE_ACCOUNTS["example-a"]}
+    install_json = _multi_entity_install_json(tmp_path, accounts=partial_accounts)
+
+    exit_code = RL.main(
+        ["--repo", EXAMPLE_B_REPO, "--pr", "5", "--role", "reviewer", "--run-id", "run-xyz"],
+        gate=_GateMustNotBeUsed(), session_factory=None,
+        run_dir_for=_run_dir_for_must_not_be_called,
+        caller_account="anyone", install_json_path=install_json,
+        registry_token_path=tmp_path / "registry-reader-token")
+
+    assert exit_code == 2
+
+
+def test_main_refuses_before_minting_any_key_for_an_accounts_entry_for_an_entity_absent_from_entities(
+        tmp_path, monkeypatch):
+    """The `main`-level half of the test above: refusal happens before any
+    key is minted and before the run directory is created."""
+    monkeypatch.setattr(RL.projects, "raw_document",
+                        lambda: {"crew-c": {"repos": ["repo-c"], "aliases": [],
+                                            "entity": "example-c"}})
+    orphan_accounts = dict(EXAMPLE_ACCOUNTS, **{
+        "example-c": {"agents": "example-c-agents", "reviewers": "example-c-reviewers",
+                     "reviewers_claude_token": "/tmp/example-c-reviewers-claude-token"},
+    })
+    install_json = _multi_entity_install_json(tmp_path, accounts=orphan_accounts)
+
+    exit_code = RL.main(
+        ["--repo", "example-org/repo-c", "--pr", "5", "--role", "reviewer", "--run-id", "run-xyz"],
+        gate=_GateMustNotBeUsed(), session_factory=None,
+        run_dir_for=_run_dir_for_must_not_be_called,
+        # the orphan entry's own agents account, so a buggy resolution that
+        # accepted it would pass the caller check too, and the refusal this
+        # test is pinning has to come from `entities`, not from a caller
+        # mismatch masking the real defect.
+        caller_account="example-c-agents", install_json_path=install_json,
+        registry_token_path=tmp_path / "registry-reader-token")
+
+    assert exit_code == 2
+
+
+def test_main_refuses_before_minting_any_key_for_a_crew_naming_the_wrong_single_entity(
+        tmp_path, monkeypatch):
+    """The `main`-level half of the test above: a one-entity install's fixed
+    plain account names belong to that one entity alone — a crew naming any
+    other entity must refuse, before any key is read or the run directory
+    created, not silently inherit them."""
+    monkeypatch.setattr(RL.projects, "raw_document",
+                        lambda: {"crew-b": {"repos": ["repo-b"], "aliases": [],
+                                            "entity": "example-b"}})
+    install_json = _multi_entity_install_json(tmp_path, entities=("example-a",))
+
+    exit_code = RL.main(
+        ["--repo", EXAMPLE_B_REPO, "--pr", "5", "--role", "reviewer", "--run-id", "run-xyz"],
+        gate=_GateMustNotBeUsed(), session_factory=None,
+        run_dir_for=_run_dir_for_must_not_be_called,
+        caller_account="anyone", install_json_path=install_json,
+        registry_token_path=tmp_path / "registry-reader-token")
+
+    assert exit_code == 2
+
+
+def test_main_refuses_before_minting_any_key_for_a_caller_outside_the_entitys_agents_account(
+        tmp_path, monkeypatch):
+    """CQ·665, point 4: a sudo caller that reaches this one sudo rule is not,
+    by itself, proof it is the resolved entity's own `agents` account — every
+    entity's `agents` account holds the same sudo rule."""
+    monkeypatch.setattr(RL.projects, "raw_document", lambda: _registry_two_entities())
+    install_json = _multi_entity_install_json(tmp_path, accounts=EXAMPLE_ACCOUNTS)
+
+    exit_code = RL.main(
+        ["--repo", EXAMPLE_A_REPO, "--pr", "5", "--role", "reviewer", "--run-id", "run-xyz"],
+        gate=_GateMustNotBeUsed(), session_factory=None,
+        run_dir_for=_run_dir_for_must_not_be_called,
+        caller_account="example-b-agents",  # a different entity's agents account
+        install_json_path=install_json,
+        registry_token_path=tmp_path / "registry-reader-token")
+
+    assert exit_code == 2
+
+
+def test_main_builds_the_session_for_each_entitys_own_resolved_account(tmp_path, monkeypatch):
+    """The end-to-end happy path for two different entities reviewing two
+    different repos in the SAME install: `session_factory` must be called
+    with THAT entity's own resolved reviewers account and token path, and
+    the run directory must live under that same resolved account."""
+    monkeypatch.setattr(RL.projects, "raw_document", lambda: _registry_two_entities())
+    install_json = _multi_entity_install_json(tmp_path, accounts=EXAMPLE_ACCOUNTS)
+
+    for repo, entity in ((EXAMPLE_A_REPO, "example-a"), (EXAMPLE_B_REPO, "example-b")):
+        record = RL.PRRecord(head_sha=HEAD, base_ref="main", title="t", body="b")
+        gate = FakeGate(record=record, base_at_fetch="main", base_at_post="main")
+        session = FakeSession(verdict="APPROVE", home_path=tmp_path / entity / "home")
+        built = []
+
+        def session_factory(*, account, oauth_token_path, _built=built, _session=session):
+            _built.append((account, oauth_token_path))
+            return _session
+
+        run_dirs_for = []
+
+        def run_dir_for(account, run_id, _seen=run_dirs_for):
+            path = tmp_path / entity / "runs" / run_id
+            _seen.append((account, path))
+            return path
+
+        exit_code = RL.main(
+            ["--repo", repo, "--pr", "5", "--role", "reviewer", "--run-id", "run-xyz"],
+            gate=gate, session_factory=session_factory, run_dir_for=run_dir_for,
+            caller_account=f"{entity}-agents", install_json_path=install_json,
+            registry_token_path=tmp_path / "registry-reader-token")
+
+        assert exit_code == 0
+        assert built == [(f"{entity}-reviewers",
+                          Path(f"/tmp/{entity}-reviewers-claude-token"))]
+        assert run_dirs_for == [(f"{entity}-reviewers", tmp_path / entity / "runs" / "run-xyz")]
+
+
+# --- CQ·665 follow-up: this (root) process's own registry-reader credential -
+
+
+class _FakeLibraryResponse:
+    """A pure-Python stand-in for `urlopen`'s return value — no real socket,
+    consistent with this file's own no-network-call rule: `FakeGate` fakes
+    GitHub the same way, by replacing the call rather than making it."""
+
+    def __init__(self, body: bytes):
+        self._body = body
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+# Minimal enough to resolve `REPO`'s crew and entity (`resolve_accounts`
+# reads only `repos`/`aliases`/`entity`), standing in for what the Library
+# would actually answer `GET /registry` with.
+_LAUNCHER_REGISTRY_DOCUMENT = {
+    "bosun": {
+        "repos": ["agent-platform"], "aliases": [], "entity": DEFAULT_ENTITY,
+    },
+}
+
+
+def test_main_fetches_the_registry_using_the_token_at_registry_token_path(
+        tmp_path, monkeypatch):
+    """CQ·665 follow-up: a real three-account install found `main` failing
+    closed with "no registry token" — this (root) process's own `HOME` is
+    `/var/root` (`bin/review-launch`'s `_ROOT_ENV`), so `projects.
+    _registry_token()`'s plain env-then-`Path.home()` order never finds the
+    credential there. `main` must fetch the registry using the token at the
+    FIXED `registry_token_path` it is given instead — never the env var and
+    never `Path.home()`'s file, both set here to a WRONG token, so a read
+    that fell back to either would send it, and the fake Library call
+    recorded below would carry it instead of the right one.
+
+    FAILS ON c028f9044 (before this change): `RL.main` has no
+    `registry_token_path` parameter there at all, so this call raises
+    `TypeError` for a missing required keyword rather than returning 0."""
+    monkeypatch.setattr(RL.projects, "PROJECTS_JSON", None)
+    RL.projects._load_raw.cache_clear()
+    monkeypatch.setenv("AGENT_PLATFORM_REGISTRY_TOKEN", "wrong-env-token")
+    fake_home = tmp_path / "wrong-home"
+    (fake_home / ".orient-control").mkdir(parents=True)
+    (fake_home / ".orient-control" / "agent-platform-registry-reader-token").write_text(
+        "wrong-home-token\n")
+    monkeypatch.setattr(RL.projects.Path, "home", lambda: fake_home)
+
+    token_path = tmp_path / "registry-reader-token"
+    token_path.write_text("registry-reader-token-under-test\n")
+
+    seen_requests = []
+
+    def fake_urlopen(req, timeout=None):
+        seen_requests.append(req)
+        return _FakeLibraryResponse(json.dumps(_LAUNCHER_REGISTRY_DOCUMENT).encode())
+    monkeypatch.setattr(RL.projects.urllib.request, "urlopen", fake_urlopen)
+
+    record = RL.PRRecord(head_sha=HEAD, base_ref="main", title="t", body="b")
+    gate = FakeGate(record=record, base_at_fetch="main", base_at_post="main")
+    session = FakeSession(verdict="APPROVE", home_path=tmp_path / "reviewers-home")
+    install_json = _one_entity_install_json(tmp_path)
+
+    exit_code = RL.main(
+        ["--repo", REPO, "--pr", "5", "--role", "reviewer", "--run-id", "run-xyz"],
+        gate=gate, session_factory=lambda **_kw: session,
+        run_dir_for=lambda _account, run_id: tmp_path / "runs" / run_id,
+        caller_account=AGENTS_ACCOUNT, install_json_path=install_json,
+        registry_token_path=token_path)
+
+    assert exit_code == 0
+    assert len(seen_requests) == 1
+    assert seen_requests[0].get_header("Authorization") == \
+        "Bearer registry-reader-token-under-test"
+
+    # The reviewer session's OWN environment never carries this credential —
+    # the only place it goes is the fake Library request above.
+    assert len(session.envs_built) == 1
+    blob = " ".join(f"{k}={v}" for k, v in session.envs_built[0].items())
+    assert "registry-reader-token-under-test" not in blob
+
+
+def test_main_refuses_before_minting_any_key_when_registry_token_path_is_missing(
+        tmp_path, monkeypatch):
+    """A missing or unreadable `registry_token_path` refuses through the
+    EXISTING `projects.RegistryUnavailable` fail-closed path — the same one
+    an unreadable `PROJECTS_JSON` already took — naming that path, before
+    the approver key is ever minted or a run directory created."""
+    monkeypatch.setattr(RL.projects, "PROJECTS_JSON", None)
+    RL.projects._load_raw.cache_clear()
+    monkeypatch.delenv("AGENT_PLATFORM_REGISTRY_TOKEN", raising=False)
+    install_json = _one_entity_install_json(tmp_path)
+    missing_token_path = tmp_path / "registry-reader-token"
+    stderr = io.StringIO()
+
+    exit_code = RL.main(
+        ["--repo", REPO, "--pr", "5", "--role", "reviewer", "--run-id", "run-xyz"],
+        gate=_GateMustNotBeUsed(), session_factory=None,
+        run_dir_for=_run_dir_for_must_not_be_called,
+        caller_account=AGENTS_ACCOUNT, install_json_path=install_json,
+        registry_token_path=missing_token_path, stderr=stderr)
+
+    assert exit_code == 2
+    assert str(missing_token_path) in stderr.getvalue()

@@ -9,11 +9,11 @@
 #   knowledge-ctx      → PyYAML
 #   mcp-kb-server      → mcp
 #   lib/agent-platform/notify.py → requests
-#   lib/agent-platform/deck_signature.py (agentctl `kb apply`, a Deck-signed
-#   save, library-protocol.md §2.2) → cryptography
+#   lib/agent-platform/bosun_registration.py (machine-certificate checks,
+#   library-protocol.md §2.1) → cryptography
 #   agentctl, slack.py, registry.py, telemetry.py, worktrees.py, budget.py,
 #   agent-summary, knowledge-autopull, co, worktrees-{status,cleanup}
-#     → stdlib only, except agentctl's own `kb apply` as noted above
+#     → stdlib only
 #
 # Versions match what's currently installed on the mini (2026-05-20).
 watchdog==6.0.0

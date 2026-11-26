@@ -15,7 +15,7 @@ ride straight through `env = dict(os.environ)` and let a test file into the
 real signal store. A cleared token makes `signal_client.token()` return None, so
 `post_alert` returns `"skip"` before it ever opens a socket — safe for every
 test that doesn't care what got posted. The tests that DO care point
-`ORIENT_BASE_URL` at a local stub server (`_signal_stub_server`) instead, with a
+`LIBRARY_BASE_URL` at a local stub server (`_signal_stub_server`) instead, with a
 fake token that server accepts unconditionally.
 """
 from __future__ import annotations
@@ -177,12 +177,12 @@ def _signal_stub_server():
 
 def _stub_env(server):
     """Points `signal_client.post_alert` at *server* instead of the real signal
-    store: Orient's path shape is untouched by `vault_plane.translate`
-    (`VAULTS_ON_LIBRARY=0`), so `/api/signals` reaches the stub exactly as
-    `signal_client` built it."""
+    store: `vault_plane` always resolves the Library's address from
+    `LIBRARY_BASE_URL`, and the stub accepts any POST regardless of path, so
+    pointing that variable at it is enough."""
     port = server.server_address[1]
-    return {"AGENT_SIGNAL_TOKEN": "test-token", "VAULTS_ON_LIBRARY": "0",
-            "ORIENT_BASE_URL": f"http://127.0.0.1:{port}"}
+    return {"AGENT_SIGNAL_TOKEN": "test-token",
+            "LIBRARY_BASE_URL": f"http://127.0.0.1:{port}"}
 
 
 def _write_transcript(path, text):

@@ -122,6 +122,13 @@ OPENSSL = "/usr/bin/openssl"
 #     this verb for any repository but `<owner>/REHEARSAL_REPOSITORY_NAME`
 #     with `owner` listed in the install's own operator config, before any
 #     network call — see the refusal below.
+#   - jcard-merge: contents:write and pull_requests:write, for `agentctl
+#     jcard-merge` (platform/decisions/0111 item 2, the jcard auto-merge
+#     experiment). Minted from a SEPARATE App's key (`jcard_merge_key_path`),
+#     never the convivy-bosun App's own `installed_app()`. `mint` refuses
+#     this verb for any repository but `<owner>/JCARD_REPOSITORY_NAME` with
+#     `owner` listed in the install's own operator config, the same guard
+#     shape as `rehearsal` — see `jcard_merge_repository_allowed` below.
 #   - run-control: actions:write alone, for `agentctl run-rerun`/`run-cancel`
 #     (`gh run rerun`/`gh run cancel`) — the operator's 2026-11-05 ruling
 #     raising the App's Actions permission from read to write for these two
@@ -144,6 +151,7 @@ VERB_PERMISSIONS = {
     "pr-reopen": {"pull_requests": "write"},
     "release": {"contents": "write"},
     "rehearsal": {"contents": "write", "pull_requests": "write"},
+    "jcard-merge": {"contents": "write", "pull_requests": "write"},
     "run-control": {"actions": "write"},
 }
 
@@ -161,6 +169,50 @@ IMPLICIT_PERMISSIONS = {"metadata": "read"}
 # write that file can therefore only widen `rehearsal` onto MORE repositories
 # literally named `builder-merge-rehearsal`, never onto a real one.
 REHEARSAL_REPOSITORY_NAME = "builder-merge-rehearsal"
+
+# The one repository name the `jcard-merge` verb will ever mint for
+# (platform/decisions/0111 item 2, the jcard auto-merge experiment). Fixed
+# here, in reviewed code, for the same reason `REHEARSAL_REPOSITORY_NAME` is:
+# the pairing owner is install-specific and lives in the install's own
+# operator config instead (`jcard_repository_owners`). A caller who can write
+# that file can therefore only widen this verb onto MORE repositories
+# literally named `jcard`, never onto a real one it does not already name.
+JCARD_REPOSITORY_NAME = "jcard"
+
+
+def jcard_merge_repository_allowed(repo_slug: str) -> bool:
+    """True iff `repo_slug` is exactly `<owner>/JCARD_REPOSITORY_NAME`, with
+    `owner` listed in this install's own `jcard_repository_owners` operator
+    config array — the one guard `mint`'s own `jcard-merge` verb refusal
+    applies (below), exposed here so `agentctl jcard-merge` can apply the
+    SAME check, before it reads any key or makes any network call, rather
+    than reimplementing it.
+
+    Exact string equality throughout, the same as `rehearsal`'s own guard:
+    a look-alike repository name, a differently-cased owner, or a malformed
+    `jcard_repository_owners` (missing, not a list, or holding a non-string
+    entry) all answer False rather than raising."""
+    owner, _, repo_name = repo_slug.partition("/")
+    try:
+        owners = operator_config.get_optional("jcard_repository_owners")
+    except operator_config.OperatorConfigError:
+        owners = None
+    if repo_name != JCARD_REPOSITORY_NAME or not isinstance(owners, list):
+        return False
+    return owner in owners
+
+
+def jcard_merge_key_path() -> Path:
+    """Where the jcard merge App's own key lives: a fixed filename under the
+    real account home (never `$HOME` — the same trust-anchor reasoning
+    `installed_app_dir()` gives), distinct from the convivy-bosun App's own
+    `github-app/app.pem` because this is a SEPARATE App (platform/decisions/
+    0111 item 2), installed on the one jcard repository alone. The filename,
+    `agent-merge-app.pem`, names the App itself (`convivy-agent-merge`)
+    rather than the `jcard-merge` verb. Computed fresh on every call, never
+    cached, so a test redirects it by monkeypatching this function directly
+    rather than `Path.home()`."""
+    return BR.real_account_home() / ".config" / "convivy" / "agent-merge-app.pem"
 
 
 def expected_granted_permissions(verb: str) -> dict[str, str]:
@@ -572,6 +624,11 @@ def mint(repo_slug: str, verb: str, *, key_path: Path, app_id: str,
                 f"rehearsal: refused for {repo_slug!r} — this verb mints only for "
                 f"<owner>/{REHEARSAL_REPOSITORY_NAME} with owner exactly equal to "
                 f"one entry of this install's own rehearsal_repository_owners")
+    if verb == "jcard-merge" and not jcard_merge_repository_allowed(repo_slug):
+        raise Unreadable(
+            f"jcard-merge: refused for {repo_slug!r} — this verb mints only for "
+            f"<owner>/{JCARD_REPOSITORY_NAME} with owner exactly equal to one "
+            f"entry of this install's own jcard_repository_owners")
     problem = key_problem(key_path, label=label)
     if problem:
         raise Unreadable(problem)
@@ -756,6 +813,81 @@ def read_token_pool(*, label: str = "the install's GitHub App",
 # supplies rather than the Library's own fixed `push_url()`.
 
 
+# `convivy-bosun[bot]`'s GitHub user id, read from `GET /users/convivy-bosun%5Bbot%5D`
+# on 2026-11-18: GitHub's own answer for what id that login resolves to, needed because
+# a bot's no-reply commit email embeds the id rather than the login
+# (`<id>+<login>@users.noreply.github.com`, GitHub's documented form). Kept as the one
+# named constant here (CQ·506 slice S8, platform/specs/github-credential-seam) rather
+# than spread across every caller that needs a dispatched run's commit identity — a
+# pending change (CQ·612, PR #1086) will later read the App slug from the install's own
+# config and replace this literal in one place.
+RUN_COMMIT_EMAIL = "319254014+convivy-bosun[bot]@users.noreply.github.com"
+
+
+def _authorization_header_pair(token: str, url: str) -> tuple[str, str]:
+    """The one `GIT_CONFIG_KEY`/`VALUE` pair that carries `token` as an HTTP
+    Basic-auth `extraHeader`, scoped to `url` so git sends it nowhere else —
+    `push_env`'s own header, factored out so `run_git_config_pairs` (below)
+    builds the identical pair rather than a second format of its own."""
+    basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    return f"http.{url}.extraHeader", f"Authorization: Basic {basic}"
+
+
+def run_git_config_pairs(token: str | None, repo_slug: str) -> list[tuple[str, str]]:
+    """The `GIT_CONFIG_KEY`/`VALUE` pairs that make a run's or an interactive
+    session's own `git` fetch `repo_slug` ("owner/repo") over https with a read
+    token instead of ssh (CQ·506 slice S8, platform/specs/github-credential-seam —
+    the operator's 2026-10-17 ruling that `agentctl` is the only thing on this
+    machine that issues GitHub credentials, applied to a dispatched run's `git`,
+    not only its `gh`). Slice S7 (a later change) reuses this SAME function for an
+    interactive session, so the two call sites can never drift onto two shapes of
+    the same three pairs.
+
+    Always returns:
+
+    - an empty `credential.helper`, so git never runs the credential protocol in
+      its place — Apple's bundled git ships `credential.helper = osxkeychain` in
+      its system config, and running that protocol would store the token in the
+      operator's own login Keychain rather than just failing closed;
+    - `url.https://github.com/.insteadOf = git@github.com:`, rewriting an ssh
+      remote (`git@github.com:owner/repo.git`, the form most checkouts already
+      carry as `origin`) to the same https URL the header below is scoped to —
+      before slice S9 ever lands a config/remote change of its own, and before
+      port 22 was denied to this run's network (`run_sandbox`'s `deniedDomains:
+      ["*:22"]`) made an ssh fetch fail outright instead of just going unauthenticated.
+
+    `token`, when given, also gets `_authorization_header_pair`'s own
+    `http.<url>.extraHeader` pair, scoped to exactly `https://github.com/<repo_slug>.git`
+    — the same URL the rewrite above produces, and the same header form `push_env`
+    already uses for a push, so a caller that also pushes doesn't carry two header
+    shapes for the one token. `token=None` (no read token was minted for this
+    repository — `_repo_needs_github_mint`'s "definitely not GitHub" answer, or a
+    failed mint) omits the header: nothing to carry, and nowhere a credential-less
+    fetch needs one. The rewrite and the closed credential helper still apply either
+    way, since neither depends on having a token."""
+    url = f"https://github.com/{repo_slug}.git"
+    pairs = [("credential.helper", ""),
+             ("url.https://github.com/.insteadOf", "git@github.com:")]
+    if token is not None:
+        pairs.append(_authorization_header_pair(token, url))
+    return pairs
+
+
+def strip_git_trace_env(env: dict) -> dict:
+    """Mutate and return `env` with every inherited `GIT_TRACE*` key and
+    `GIT_CURL_VERBOSE` removed — either would print a request's headers,
+    including the `Authorization` header this module's `push_env` and
+    `run_git_config_pairs` both set, to stderr or a configured trace file.
+    The one function both `push_env`, below, and `dispatch_env`'s own
+    seventh-gap header pair (CQ·506 slice S8) call, so a caller that adds
+    the header and a caller that adds the trace strip can never drift onto
+    two different sets of variables."""
+    for key in [k for k in env if k.startswith("GIT_TRACE")]:
+        del env[key]
+    env.pop("GIT_CURL_VERBOSE", None)
+    return env
+
+
 def push_env(token: str, url: str, *, base: dict | None = None) -> dict:
     """The environment for one `git` invocation that pushes or fetches `url` as
     the App.
@@ -777,19 +909,15 @@ def push_env(token: str, url: str, *, base: dict | None = None) -> dict:
     this one is last), so a rejected token fails rather than falling back to the
     operator's `gh auth git-credential` or the Keychain. Askpass is emptied and
     prompts disabled, `GIT_ALLOW_PROTOCOL` limits the invocation to `url`'s own
-    scheme, and every inherited `GIT_TRACE*` is removed — a trace would otherwise
-    print the header, token included, to this process's stderr or a configured
-    trace file."""
-    env = dict(os.environ if base is None else base)
-    for key in [k for k in env if k.startswith("GIT_TRACE")]:
-        del env[key]
+    scheme, and `strip_git_trace_env` removes every inherited `GIT_TRACE*` and
+    `GIT_CURL_VERBOSE` — either would otherwise print the header, token
+    included, to this process's stderr or a configured trace file."""
+    env = strip_git_trace_env(dict(os.environ if base is None else base))
     try:
         existing_count = int(env.get("GIT_CONFIG_COUNT") or "0")
     except ValueError:
         existing_count = 0
-    basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
-    pairs = [("credential.helper", ""),
-             (f"http.{url}.extraHeader", f"Authorization: Basic {basic}")]
+    pairs = [("credential.helper", ""), _authorization_header_pair(token, url)]
     for offset, (key, value) in enumerate(pairs):
         idx = existing_count + offset
         env[f"GIT_CONFIG_KEY_{idx}"] = key

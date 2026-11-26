@@ -26,6 +26,47 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 INSTALLER="$REPO_ROOT/bin/install-individuator"
 
+# A working launchctl stub, reached through INDIVIDUATOR_LAUNCHCTL (never
+# PATH, which tests/bash/lib.sh's own global stub already occupies and
+# which refuses bootstrap/bootout outright): reports the job absent right
+# after `bootout`, and present with a `pid =` line once `bootstrap` has run,
+# standing in for a real daemon across every happy-path run below. The
+# installer now requires exactly that pid line before it reports success
+# (this task), which lib.sh's refusing stub can never produce.
+# INDIVIDUATOR_LAUNCHCTL_TEST_STATE names the one file this stub's state
+# lives in, so each caller gets a fresh daemon by using a fresh state path.
+# When INDIVIDUATOR_LAUNCHCTL_TEST_DAEMON_LOG is also set, `bootstrap`
+# appends INDIVIDUATOR_LAUNCHCTL_TEST_SELF_TEST_LINE to it — standing in for
+# RunAtLoad making the real daemon write its own self-test line, so a test
+# of the wait that follows bootstrap sees a line genuinely written AFTER
+# this run's own offset, never one left over from an earlier call.
+make_working_launchctl_stub() { # -> echoes a dir holding launchctl
+    local dir
+    dir=$(mktemp -d)
+    cat > "$dir/launchctl" <<'STUB'
+#!/bin/bash
+state="${INDIVIDUATOR_LAUNCHCTL_TEST_STATE:?}"
+case "$1" in
+    bootout) rm -f "$state"; exit 0 ;;
+    bootstrap)
+        echo 4242 > "$state"
+        if [ -n "${INDIVIDUATOR_LAUNCHCTL_TEST_DAEMON_LOG:-}" ]; then
+            echo "$INDIVIDUATOR_LAUNCHCTL_TEST_SELF_TEST_LINE" >> "$INDIVIDUATOR_LAUNCHCTL_TEST_DAEMON_LOG"
+        fi
+        exit 0
+        ;;
+    print)
+        [ -f "$state" ] || exit 1
+        printf '%s\n' "	pid = $(cat "$state")"
+        exit 0
+        ;;
+    *) exit 0 ;;
+esac
+STUB
+    chmod +x "$dir/launchctl"
+    echo "$dir"
+}
+
 # A stub individuator binary: every subcommand just logs its full argv to
 # $STUB_LOG, so a test can assert both HOW OFTEN and WITH WHAT ARGUMENTS
 # this script called it. Never special-cases any subcommand — unlike the
@@ -136,6 +177,13 @@ repo=$(make_repo)
 stub_dir=$(mktemp -d)
 make_stub_bin "$stub_dir"
 sudo_dir=$(make_sudo_stub)
+
+# Exported for the rest of this file: every run below, however it invokes
+# the installer, now needs a launchctl that actually reports a pid once
+# bootstrapped, not lib.sh's refusing global stub.
+launchctl_stub_dir=$(make_working_launchctl_stub)
+export INDIVIDUATOR_LAUNCHCTL="$launchctl_stub_dir/launchctl"
+export INDIVIDUATOR_LAUNCHCTL_TEST_STATE="$launchctl_stub_dir/state"
 key_dir=$(mktemp -d)/keys
 install_dir=$(mktemp -d)/opt
 config_path=$(mktemp -d)/config.json
@@ -154,12 +202,13 @@ root_ca_src="$root_ca_dir/library-root.pem"
 echo "fixture library root CA (synthetic; not a real certificate) v1" > "$root_ca_src"
 root_ca_copy="$(dirname "$config_path")/root-ca.pem"
 
-# `launchctl bootstrap` is stubbed to refuse (tests/bash/lib.sh), so the
-# stub daemon never actually runs and never writes its own self-test line
-# — this stands in for it already being there from an earlier real start,
-# so every run below finds it on the very first check, with no waiting.
+# The working launchctl stub's own `bootstrap` case appends this line to
+# $daemon_log each time it runs — standing in for RunAtLoad making the real
+# daemon write its own self-test line — so every run below finds it newly
+# written past that run's own offset, never a line left over from before.
 fake_self_test_line="individuator-daemon: machine key self-test passed (created), effective uid 0, public key fingerprint deadbeef"
-echo "$fake_self_test_line" > "$daemon_log"
+export INDIVIDUATOR_LAUNCHCTL_TEST_DAEMON_LOG="$daemon_log"
+export INDIVIDUATOR_LAUNCHCTL_TEST_SELF_TEST_LINE="$fake_self_test_line"
 
 # run_installer [account ...] — zero or more --account=<name> flags, one
 # per argument, so a test can assert both "repeating --account admits more
@@ -252,6 +301,29 @@ assert_eq "present" "$([ -d "$socket_dir" ] && echo present || echo missing)" \
     "--socket-dir was created for the daemon's Unix socket"
 assert_eq "755" "$(stat -f '%Lp' "$socket_dir")" \
     "the socket directory is mode 0755, matching DaemonSocketDirectory.mode"
+assert_contains "$out1" "Socket directory ready (register.sock, forward.sock, keel.sock bind here): $socket_dir" \
+    "the install reports that the socket directory now serves all three sockets, the Keel one (CQ·688) included"
+
+echo "== --status reports each of the three sockets by its own present/not-present state =="
+# `launchctl bootstrap` is stubbed to refuse (tests/bash/lib.sh), so no real
+# daemon ever ran and none of the three sockets exist yet — this is the
+# ordinary "installed but not yet bound" state, not a failure. The "present"
+# branch of the `[ -S ... ]` check itself is covered by this test's own
+# sandbox only in principle: creating a real AF_UNIX socket special file
+# needs a genuine `bind(2)` (or `mknod`, which needs real root), and this
+# harness's `sudo` stub grants neither — both were confirmed EPERM here
+# directly before writing this comment. `KeelSocketServerTests` covers the
+# daemon side of "a real socket gets created at this path" in Swift, where
+# CI's runner does allow the bind.
+status_out=$("$INSTALLER" --install-dir="$install_dir" --socket-dir="$socket_dir" --status); status_rc=$?
+assert_rc 0 "$status_rc" "--status needs no root and exits 0 once something is deployed"
+assert_contains "$status_out" "individuator_sha256" "--status still prints the DEPLOYED_COMMIT record first"
+assert_contains "$status_out" "register_socket: $socket_dir/register.sock (not present)" \
+    "register.sock is reported absent: the stubbed daemon never bound it"
+assert_contains "$status_out" "forward_socket: $socket_dir/forward.sock (not present)" \
+    "forward.sock is reported absent the same way"
+assert_contains "$status_out" "keel_socket: $socket_dir/keel.sock (not present)" \
+    "keel.sock (CQ·688) is reported absent the same way"
 
 echo "== a changed --root-ca source is recopied, and the run says so =="
 echo "fixture library root CA (synthetic; not a real certificate) v2" > "$root_ca_src"
@@ -383,6 +455,48 @@ assert_rc 0 "$rc15" "a run with no flags at all still installs cleanly"
 assert_eq "$config_before_library_noop" "$(cat "$config_path")" \
     "the config, library_address included, is byte-for-byte untouched"
 
+echo "== --library-redeemer-token-file copies the token into a 0600 root-owned file under --key-dir, never into the config and never named in argv =="
+redeemer_src_dir=$(mktemp -d)
+redeemer_src="$redeemer_src_dir/redeemer.token"
+printf 'fixture-redeemer-token-v1' > "$redeemer_src"
+redeemer_dest="$key_dir/library-redeemer-token"
+out16=$(run_installer_no_bosun --library-redeemer-token-file="$redeemer_src"); rc16=$?
+assert_rc 0 "$rc16" "--library-redeemer-token-file alone installs cleanly"
+assert_contains "$out16" "Library redeemer credential installed" "and it says so"
+assert_eq "present" "$([ -f "$redeemer_dest" ] && echo present || echo missing)" \
+    "the redeemer file was written under --key-dir"
+assert_eq "fixture-redeemer-token-v1" "$(cat "$redeemer_dest")" \
+    "and its content matches the source"
+assert_eq "600" "$(stat -f '%Lp' "$redeemer_dest")" \
+    "the redeemer file is mode 0600"
+case "$(cat "$config_path")" in
+    *"fixture-redeemer-token-v1"*) redeemer_in_config="yes" ;;
+    *) redeemer_in_config="no" ;;
+esac
+assert_eq "no" "$redeemer_in_config" "the redeemer token never reaches the config file"
+
+echo "== a changed --library-redeemer-token-file replaces the installed credential =="
+printf 'fixture-redeemer-token-v2' > "$redeemer_src"
+out17=$(run_installer_no_bosun --library-redeemer-token-file="$redeemer_src"); rc17=$?
+assert_rc 0 "$rc17" "a changed --library-redeemer-token-file installs cleanly"
+assert_eq "fixture-redeemer-token-v2" "$(cat "$redeemer_dest")" \
+    "the redeemer file's content is replaced, not appended to"
+
+echo "== a run with no --library-redeemer-token-file leaves the already-installed credential untouched =="
+out18=$(run_installer_no_bosun); rc18=$?
+assert_rc 0 "$rc18" "a run with no flags at all still installs cleanly"
+assert_eq "fixture-redeemer-token-v2" "$(cat "$redeemer_dest")" \
+    "the redeemer file is unchanged"
+
+echo "== --library-redeemer-token-file naming a missing path is refused before anything is written =="
+out19=$(run_installer_no_bosun --library-redeemer-token-file="$redeemer_src_dir/does-not-exist"); rc19=$?
+assert_rc 2 "$rc19" "a missing --library-redeemer-token-file source is refused"
+assert_contains "$out19" "no such file" "and it names the problem"
+assert_eq "fixture-redeemer-token-v2" "$(cat "$redeemer_dest")" \
+    "and the previously installed credential is untouched"
+
+rm -rf "$redeemer_src_dir"
+
 echo "== --account alone, with no config at --config-path yet, is refused by the first-install gate before any account lookup =="
 fresh_config_path=$(mktemp -d)/config.json
 out12=$(PATH="$sudo_dir:$PATH" sudo "$INSTALLER" \
@@ -398,6 +512,96 @@ assert_contains "$out12" "--bosun-host is required on a first install" \
     "with the first-install reason, not an account error"
 assert_eq "missing" "$([ -f "$fresh_config_path" ] && echo present || echo missing)" \
     "and no config file is written"
+
+# --- E15·2 slice S2: --account=<name>[:<entity>] (platform/decisions/0099
+# item 6; library-protocol contract §2.7). A fresh config and fresh
+# fixtures throughout, so these tests never depend on, or disturb,
+# $config_path's accumulated state from the tests above. ---------------------
+entity_config_path=$(mktemp -d)/config.json
+
+run_entity_installer() { # <config-path> [--account=... ...]
+    local cpath="$1"; shift
+    PATH="$sudo_dir:$PATH" sudo "$INSTALLER" \
+        --repo="$repo" --skip-build --build-dir="$stub_dir" \
+        --bosun-host=bosun-test --bosun-address=127.0.0.1:8710 \
+        --root-ca="$root_ca_src" \
+        --machine-name=test-machine-1 \
+        --key-dir="$key_dir" --install-dir="$install_dir" \
+        --config-path="$cpath" --launch-daemons-dir="$launchd_dir" \
+        --socket-dir="$socket_dir" --daemon-log="$daemon_log" "$@" 2>&1
+}
+
+echo "== --account=<name>:<entity> admits the account with that entity; an --account with no :<entity> has none =="
+out_e1=$(run_entity_installer "$entity_config_path" --account=alice:fixture-entity-one --account=bob)
+rc_e1=$?
+assert_rc 0 "$rc_e1" "a first install naming one entity and one plain account installs cleanly"
+assert_contains "$(cat "$entity_config_path")" '{"uid": 9001, "account": "alice", "entity": "fixture-entity-one"}' \
+    "alice's entity reaches the written config"
+assert_contains "$(cat "$entity_config_path")" '{"uid": 9002, "account": "bob"}' \
+    "bob, given with no :<entity>, has none (no \"entity\" key at all)"
+
+echo "== a reinstall that repeats --account with no :<entity> preserves the entity already on file =="
+out_e2=$(run_entity_installer "$entity_config_path" --account=alice --account=bob)
+rc_e2=$?
+assert_rc 0 "$rc_e2" "a reinstall naming the same accounts with no :<entity> installs cleanly"
+assert_contains "$(cat "$entity_config_path")" '{"uid": 9001, "account": "alice", "entity": "fixture-entity-one"}' \
+    "alice's entity is preserved across the reinstall, though this run's --account named none"
+assert_contains "$(cat "$entity_config_path")" '{"uid": 9002, "account": "bob"}' \
+    "bob still has no entity"
+
+echo "== a reinstall naming a new :<entity> for an account replaces its old one =="
+out_e3=$(run_entity_installer "$entity_config_path" --account=alice:fixture-entity-two --account=bob)
+rc_e3=$?
+assert_rc 0 "$rc_e3" "a reinstall with a changed :<entity> installs cleanly"
+assert_contains "$(cat "$entity_config_path")" '{"uid": 9001, "account": "alice", "entity": "fixture-entity-two"}' \
+    "alice's entity is replaced, not merely appended to"
+case "$(cat "$entity_config_path")" in
+    *"fixture-entity-one"*) old_entity_present="yes" ;;
+    *) old_entity_present="no" ;;
+esac
+assert_eq "no" "$old_entity_present" "and the old entity value is gone"
+
+echo "== an --account entity outside the allowed character class is refused before anything is written =="
+entity_config_before=$(cat "$entity_config_path")
+out_e4=$(run_entity_installer "$entity_config_path" --account='alice:bad!entity' --account=bob)
+rc_e4=$?
+assert_rc 2 "$rc_e4" "an entity outside the character class is refused"
+assert_contains "$out_e4" 'invalid --account entity: bad!entity' "and it names the bad entity"
+assert_eq "$entity_config_before" "$(cat "$entity_config_path")" "the config is untouched"
+
+echo "== an --account entity starting with a digit is refused the same way =="
+out_e5=$(run_entity_installer "$entity_config_path" --account='alice:9bad' --account=bob)
+rc_e5=$?
+assert_rc 2 "$rc_e5" "an entity starting with a digit is refused"
+assert_contains "$out_e5" 'invalid --account entity: 9bad' "and it names the bad entity"
+assert_eq "$entity_config_before" "$(cat "$entity_config_path")" "the config is untouched"
+
+rm -rf "$(dirname "$entity_config_path")"
+
+echo "== entity preservation is keyed by uid, never by account name: a name re-admitted under a new uid inherits no entity =="
+# Hand-written, never produced by this installer: simulates an account
+# deleted and recreated under the same name with a new uid, by recording
+# the OLD uid (9999) against "alice" in admitted_accounts while the id
+# stub still resolves "alice" to today's uid, 9001 (security-reviewer
+# finding on PR 1169: the protocol reads the entity by uid — library-
+# protocol contract §2.7 — so preservation keyed by name would hand the
+# new uid the old uid's entity).
+reused_name_config_path=$(mktemp -d)/config.json
+cat > "$reused_name_config_path" <<'EOF'
+{"admitted_accounts": [{"uid": 9999, "account": "alice", "entity": "fixture-entity-stale"}]}
+EOF
+out_e6=$(run_entity_installer "$reused_name_config_path" --account=alice --account=bob)
+rc_e6=$?
+assert_rc 0 "$rc_e6" "a reinstall naming a reused account name installs cleanly"
+assert_contains "$(cat "$reused_name_config_path")" '{"uid": 9001, "account": "alice"}' \
+    "alice is admitted at today's uid, 9001"
+case "$(cat "$reused_name_config_path")" in
+    *'"account": "alice", "entity"'*) stale_entity_inherited="yes" ;;
+    *) stale_entity_inherited="no" ;;
+esac
+assert_eq "no" "$stale_entity_inherited" \
+    "and alice has no entity: uid 9001 does not inherit uid 9999's entity just because both were named \"alice\""
+rm -rf "$(dirname "$reused_name_config_path")"
 
 # --- REPO resolution under sudo with no --repo (the 2026-11-02 production
 # occurrence: `sudo install-individuator` on its own resolved
@@ -658,7 +862,377 @@ for bad_sudo_user in "a/slash" "a space" "-leading-dash" "shell;metachar"; do
 done
 rm -rf "$charclass_dscl_dir"
 
-rm -rf "$repo" "$stub_dir" "$sudo_dir" "$(dirname "$key_dir")" "$(dirname "$install_dir")" \
+# --- the 2026-11-16 occurrence (work item issue_01M7K03JZ62CNB76TGR55ZZA2A):
+# `launchctl bootout` returns before launchd finishes removing the job, so a
+# `bootstrap` issued right after it can race the removal and be refused
+# (observed: "Bootstrap ... failed (37: Operation already in progress)");
+# the installer used to only warn on that and carry on, and its self-test
+# wait grepped the WHOLE daemon log, so a line left over from an earlier
+# start satisfied it with no daemon actually running. Each fixture below
+# gets its own launchctl stub (never the shared one from the happy path
+# above), so each can control precisely what the installer sees at each
+# call. -----------------------------------------------------------------
+
+echo "== after bootout, the installer polls launchctl print until it reports the job absent, before it ever bootstraps =="
+poll_stub_dir=$(mktemp -d)
+poll_state_dir=$(mktemp -d)
+poll_calls="$poll_state_dir/calls.log"
+poll_print_count="$poll_state_dir/print_count"
+poll_bootstrapped="$poll_state_dir/bootstrapped"
+cat > "$poll_stub_dir/launchctl" <<EOF
+#!/bin/bash
+echo "\$*" >> "$poll_calls"
+case "\$1" in
+    bootout) exit 0 ;;
+    bootstrap) touch "$poll_bootstrapped"; exit 0 ;;
+    print)
+        if [ -f "$poll_bootstrapped" ]; then
+            printf '%s\n' "	pid = 4242"
+            exit 0
+        fi
+        n=\$(( \$(cat "$poll_print_count" 2>/dev/null || echo 0) + 1 ))
+        echo "\$n" > "$poll_print_count"
+        [ "\$n" -le 2 ] && exit 0
+        exit 1
+        ;;
+    *) exit 0 ;;
+esac
+EOF
+chmod +x "$poll_stub_dir/launchctl"
+
+poll_install_dir=$(mktemp -d)/opt
+poll_config_path=$(mktemp -d)/config.json
+poll_launchd_dir=$(mktemp -d)/LaunchDaemons
+poll_socket_dir=$(mktemp -d)/individuator-daemon
+poll_key_dir=$(mktemp -d)/keys
+poll_daemon_log=$(mktemp -d)/individuator.out.log
+
+out_poll=$(INDIVIDUATOR_LAUNCHCTL="$poll_stub_dir/launchctl" \
+    PATH="$sudo_dir:$PATH" sudo "$INSTALLER" \
+    --repo="$repo" --skip-build --build-dir="$stub_dir" \
+    --bosun-host=bosun-test --bosun-address=127.0.0.1:8710 \
+    --root-ca="$root_ca_src" --account=alice \
+    --machine-name=test-machine-1 \
+    --key-dir="$poll_key_dir" --install-dir="$poll_install_dir" \
+    --config-path="$poll_config_path" --launch-daemons-dir="$poll_launchd_dir" \
+    --socket-dir="$poll_socket_dir" --daemon-log="$poll_daemon_log" 2>&1)
+rc_poll=$?
+assert_rc 0 "$rc_poll" "the install succeeds once the poll reports the job absent and bootstrap runs"
+[ "$rc_poll" -ne 0 ] && echo "$out_poll" >&2
+assert_eq "1" "$(grep -c '^bootstrap ' "$poll_calls")" \
+    "bootstrap is called exactly once — the poll, not a retry, is what let it proceed"
+assert_eq "4" "$(grep -c '^print ' "$poll_calls")" \
+    "print was polled 4 times: two 'present', the one 'absent' that ends the wait, and the final pid check"
+
+rm -rf "$poll_stub_dir" "$poll_state_dir" "$(dirname "$poll_install_dir")" \
+    "$(dirname "$poll_config_path")" "$(dirname "$poll_launchd_dir")" \
+    "$(dirname "$poll_socket_dir")" "$(dirname "$poll_key_dir")" "$(dirname "$poll_daemon_log")"
+
+echo "== a bootstrap that fails once (the production occurrence's errno 37) is retried exactly once, and the retry's success is reported =="
+retry_stub_dir=$(mktemp -d)
+retry_state_dir=$(mktemp -d)
+retry_calls="$retry_state_dir/calls.log"
+retry_bootstrap_count="$retry_state_dir/bootstrap_count"
+retry_bootstrapped="$retry_state_dir/bootstrapped"
+cat > "$retry_stub_dir/launchctl" <<EOF
+#!/bin/bash
+echo "\$*" >> "$retry_calls"
+case "\$1" in
+    bootout) exit 0 ;;
+    print)
+        if [ -f "$retry_bootstrapped" ]; then
+            printf '%s\n' "	pid = 4242"
+            exit 0
+        fi
+        exit 1
+        ;;
+    bootstrap)
+        n=\$(( \$(cat "$retry_bootstrap_count" 2>/dev/null || echo 0) + 1 ))
+        echo "\$n" > "$retry_bootstrap_count"
+        if [ "\$n" -eq 1 ]; then
+            echo "Bootstrap failed: 37: Operation already in progress" >&2
+            exit 1
+        fi
+        touch "$retry_bootstrapped"
+        exit 0
+        ;;
+    *) exit 0 ;;
+esac
+EOF
+chmod +x "$retry_stub_dir/launchctl"
+
+retry_install_dir=$(mktemp -d)/opt
+retry_config_path=$(mktemp -d)/config.json
+retry_launchd_dir=$(mktemp -d)/LaunchDaemons
+retry_socket_dir=$(mktemp -d)/individuator-daemon
+retry_key_dir=$(mktemp -d)/keys
+retry_daemon_log=$(mktemp -d)/individuator.out.log
+
+out_retry=$(INDIVIDUATOR_LAUNCHCTL="$retry_stub_dir/launchctl" \
+    PATH="$sudo_dir:$PATH" sudo "$INSTALLER" \
+    --repo="$repo" --skip-build --build-dir="$stub_dir" \
+    --bosun-host=bosun-test --bosun-address=127.0.0.1:8710 \
+    --root-ca="$root_ca_src" --account=alice \
+    --machine-name=test-machine-1 \
+    --key-dir="$retry_key_dir" --install-dir="$retry_install_dir" \
+    --config-path="$retry_config_path" --launch-daemons-dir="$retry_launchd_dir" \
+    --socket-dir="$retry_socket_dir" --daemon-log="$retry_daemon_log" 2>&1)
+rc_retry=$?
+assert_rc 0 "$rc_retry" "the install succeeds once the retry's bootstrap succeeds"
+[ "$rc_retry" -ne 0 ] && echo "$out_retry" >&2
+assert_contains "$out_retry" "37: Operation already in progress" "the first failure's own launchctl message is printed"
+assert_eq "2" "$(cat "$retry_bootstrap_count")" "bootstrap was called exactly twice: the failure and exactly one retry"
+
+rm -rf "$retry_stub_dir" "$retry_state_dir" "$(dirname "$retry_install_dir")" \
+    "$(dirname "$retry_config_path")" "$(dirname "$retry_launchd_dir")" \
+    "$(dirname "$retry_socket_dir")" "$(dirname "$retry_key_dir")" "$(dirname "$retry_daemon_log")"
+
+echo "== a bootstrap that fails every time fails the install outright, rather than warning and reporting success with no daemon running =="
+fail_stub_dir=$(mktemp -d)
+cat > "$fail_stub_dir/launchctl" <<'EOF'
+#!/bin/bash
+case "$1" in
+    bootout) exit 0 ;;
+    print) exit 1 ;;
+    bootstrap) echo "fixture: launchd refuses this job permanently" >&2; exit 1 ;;
+    *) exit 0 ;;
+esac
+EOF
+chmod +x "$fail_stub_dir/launchctl"
+
+fail_install_dir=$(mktemp -d)/opt
+fail_config_path=$(mktemp -d)/config.json
+fail_launchd_dir=$(mktemp -d)/LaunchDaemons
+fail_socket_dir=$(mktemp -d)/individuator-daemon
+fail_key_dir=$(mktemp -d)/keys
+fail_daemon_log=$(mktemp -d)/individuator.out.log
+
+out_fail=$(INDIVIDUATOR_LAUNCHCTL="$fail_stub_dir/launchctl" \
+    PATH="$sudo_dir:$PATH" sudo "$INSTALLER" \
+    --repo="$repo" --skip-build --build-dir="$stub_dir" \
+    --bosun-host=bosun-test --bosun-address=127.0.0.1:8710 \
+    --root-ca="$root_ca_src" --account=alice \
+    --machine-name=test-machine-1 \
+    --key-dir="$fail_key_dir" --install-dir="$fail_install_dir" \
+    --config-path="$fail_config_path" --launch-daemons-dir="$fail_launchd_dir" \
+    --socket-dir="$fail_socket_dir" --daemon-log="$fail_daemon_log" 2>&1)
+rc_fail=$?
+case "$rc_fail" in
+    0) fail_exit_nonzero="no" ;;
+    *) fail_exit_nonzero="yes" ;;
+esac
+assert_eq "yes" "$fail_exit_nonzero" "a bootstrap that fails twice exits non-zero rather than reporting success"
+assert_contains "$out_fail" "fixture: launchd refuses this job permanently" "launchctl's own refusal message is printed"
+assert_contains "$out_fail" "bootstrap failed twice" "and the installer says it gave up after the retry"
+
+rm -rf "$fail_stub_dir" "$(dirname "$fail_install_dir")" "$(dirname "$fail_config_path")" \
+    "$(dirname "$fail_launchd_dir")" "$(dirname "$fail_socket_dir")" "$(dirname "$fail_key_dir")" \
+    "$(dirname "$fail_daemon_log")"
+
+echo "== an old self-test line already in the log, with nothing new written, does not satisfy the wait =="
+old_log_dir=$(mktemp -d)
+old_log="$old_log_dir/individuator.out.log"
+old_stale_line="individuator-daemon: machine key self-test passed (created), effective uid 0, public key fingerprint deadstale"
+echo "$old_stale_line" > "$old_log"
+old_install_dir=$(mktemp -d)/opt
+old_config_path=$(mktemp -d)/config.json
+old_launchd_dir=$(mktemp -d)/LaunchDaemons
+old_socket_dir=$(mktemp -d)/individuator-daemon
+old_key_dir=$(mktemp -d)/keys
+
+out_old=$(PATH="$sudo_dir:$PATH" sudo "$INSTALLER" \
+    --repo="$repo" --skip-build --build-dir="$stub_dir" \
+    --bosun-host=bosun-test --bosun-address=127.0.0.1:8710 \
+    --root-ca="$root_ca_src" --account=alice \
+    --machine-name=test-machine-1 \
+    --key-dir="$old_key_dir" --install-dir="$old_install_dir" \
+    --config-path="$old_config_path" --launch-daemons-dir="$old_launchd_dir" \
+    --socket-dir="$old_socket_dir" --daemon-log="$old_log" \
+    --self-test-wait-seconds=1 2>&1)
+rc_old=$?
+assert_rc 0 "$rc_old" "the install still succeeds (the shared stub reports the daemon running; only the self-test line is stale)"
+[ "$rc_old" -ne 0 ] && echo "$out_old" >&2
+case "$out_old" in
+    *"Daemon self-test: $old_stale_line"*) old_line_reported="yes" ;;
+    *) old_line_reported="no" ;;
+esac
+assert_eq "no" "$old_line_reported" \
+    "the stale line already in the log is never reported as this run's own self-test"
+assert_contains "$out_old" "no self-test line from the daemon" \
+    "the wait reports that nothing new arrived"
+
+rm -rf "$old_log_dir" "$(dirname "$old_install_dir")" "$(dirname "$old_config_path")" \
+    "$(dirname "$old_launchd_dir")" "$(dirname "$old_socket_dir")" "$(dirname "$old_key_dir")"
+
+echo "== a bootstrap that succeeds, but leaves no pid in launchctl print, fails the install rather than reporting success =="
+nopid_stub_dir=$(mktemp -d)
+nopid_state_dir=$(mktemp -d)
+nopid_bootstrapped="$nopid_state_dir/bootstrapped"
+cat > "$nopid_stub_dir/launchctl" <<EOF
+#!/bin/bash
+case "\$1" in
+    bootout) exit 0 ;;
+    bootstrap) touch "$nopid_bootstrapped"; exit 0 ;;
+    print)
+        if [ -f "$nopid_bootstrapped" ]; then
+            printf '%s\n' "com.convivy.individuator = {" "	state = not running" "}"
+            exit 0
+        fi
+        exit 1
+        ;;
+    *) exit 0 ;;
+esac
+EOF
+chmod +x "$nopid_stub_dir/launchctl"
+
+nopid_install_dir=$(mktemp -d)/opt
+nopid_config_path=$(mktemp -d)/config.json
+nopid_launchd_dir=$(mktemp -d)/LaunchDaemons
+nopid_socket_dir=$(mktemp -d)/individuator-daemon
+nopid_key_dir=$(mktemp -d)/keys
+nopid_daemon_log=$(mktemp -d)/individuator.out.log
+
+out_nopid=$(INDIVIDUATOR_LAUNCHCTL="$nopid_stub_dir/launchctl" \
+    PATH="$sudo_dir:$PATH" sudo "$INSTALLER" \
+    --repo="$repo" --skip-build --build-dir="$stub_dir" \
+    --bosun-host=bosun-test --bosun-address=127.0.0.1:8710 \
+    --root-ca="$root_ca_src" --account=alice \
+    --machine-name=test-machine-1 \
+    --key-dir="$nopid_key_dir" --install-dir="$nopid_install_dir" \
+    --config-path="$nopid_config_path" --launch-daemons-dir="$nopid_launchd_dir" \
+    --socket-dir="$nopid_socket_dir" --daemon-log="$nopid_daemon_log" 2>&1)
+rc_nopid=$?
+case "$rc_nopid" in
+    0) nopid_exit_nonzero="no" ;;
+    *) nopid_exit_nonzero="yes" ;;
+esac
+assert_eq "yes" "$nopid_exit_nonzero" "the install fails when launchctl print never shows a pid line"
+assert_contains "$out_nopid" "sudo launchctl bootstrap system" \
+    "and it tells the operator the exact command to run by hand"
+assert_contains "$out_nopid" "$nopid_launchd_dir/com.convivy.individuator.plist" \
+    "...naming this install's own plist path"
+
+rm -rf "$nopid_stub_dir" "$nopid_state_dir" "$(dirname "$nopid_install_dir")" \
+    "$(dirname "$nopid_config_path")" "$(dirname "$nopid_launchd_dir")" \
+    "$(dirname "$nopid_socket_dir")" "$(dirname "$nopid_key_dir")" "$(dirname "$nopid_daemon_log")"
+
+# --- round-2 revise fixtures (PR 1232): wait_for_absent's own timeout
+# branch — the job still reported present after INDIVIDUATOR_LAUNCHCTL_POLL_SECONDS
+# elapses — argued in the PR body to be safe because every path through it
+# still ends in either a running pid or a non-zero exit. The two fixtures
+# below pin each of those two endings directly, both with the poll bound cut
+# to 1s so the branch is actually exercised rather than waited past. --------
+
+echo "== print always reports the job present (wait_for_absent times out on both calls), and a bootstrap that always fails exhausts the retry and fails the install =="
+timeout_fail_stub_dir=$(mktemp -d)
+timeout_fail_state_dir=$(mktemp -d)
+timeout_fail_bootstrap_count="$timeout_fail_state_dir/bootstrap_count"
+cat > "$timeout_fail_stub_dir/launchctl" <<EOF
+#!/bin/bash
+case "\$1" in
+    bootout) exit 0 ;;
+    print) exit 0 ;;
+    bootstrap)
+        n=\$(( \$(cat "$timeout_fail_bootstrap_count" 2>/dev/null || echo 0) + 1 ))
+        echo "\$n" > "$timeout_fail_bootstrap_count"
+        echo "Bootstrap failed: 37: Operation already in progress" >&2
+        exit 1
+        ;;
+    *) exit 0 ;;
+esac
+EOF
+chmod +x "$timeout_fail_stub_dir/launchctl"
+
+timeout_fail_install_dir=$(mktemp -d)/opt
+timeout_fail_config_path=$(mktemp -d)/config.json
+timeout_fail_launchd_dir=$(mktemp -d)/LaunchDaemons
+timeout_fail_socket_dir=$(mktemp -d)/individuator-daemon
+timeout_fail_key_dir=$(mktemp -d)/keys
+timeout_fail_daemon_log=$(mktemp -d)/individuator.out.log
+
+out_timeout_fail=$(INDIVIDUATOR_LAUNCHCTL="$timeout_fail_stub_dir/launchctl" \
+    INDIVIDUATOR_LAUNCHCTL_POLL_SECONDS=1 \
+    PATH="$sudo_dir:$PATH" sudo "$INSTALLER" \
+    --repo="$repo" --skip-build --build-dir="$stub_dir" \
+    --bosun-host=bosun-test --bosun-address=127.0.0.1:8710 \
+    --root-ca="$root_ca_src" --account=alice \
+    --machine-name=test-machine-1 \
+    --key-dir="$timeout_fail_key_dir" --install-dir="$timeout_fail_install_dir" \
+    --config-path="$timeout_fail_config_path" --launch-daemons-dir="$timeout_fail_launchd_dir" \
+    --socket-dir="$timeout_fail_socket_dir" --daemon-log="$timeout_fail_daemon_log" 2>&1)
+rc_timeout_fail=$?
+case "$rc_timeout_fail" in
+    0) timeout_fail_exit_nonzero="no" ;;
+    *) timeout_fail_exit_nonzero="yes" ;;
+esac
+assert_contains "$out_timeout_fail" "still reported after waiting 1s for bootout to finish removing it — bootstrapping anyway" \
+    "wait_for_absent's timeout branch warns rather than hanging, and bootstraps anyway"
+assert_eq "2" "$(cat "$timeout_fail_bootstrap_count")" \
+    "bootstrap was called exactly twice: the timeout branch still bootstraps, and the retry runs once more"
+assert_eq "yes" "$timeout_fail_exit_nonzero" \
+    "a job still reported present throughout, with a bootstrap that always fails, exits non-zero"
+assert_contains "$out_timeout_fail" "bootstrap failed twice" \
+    "and the installer says it gave up after the retry, rather than reporting success with no daemon running"
+
+rm -rf "$timeout_fail_stub_dir" "$timeout_fail_state_dir" "$(dirname "$timeout_fail_install_dir")" \
+    "$(dirname "$timeout_fail_config_path")" "$(dirname "$timeout_fail_launchd_dir")" \
+    "$(dirname "$timeout_fail_socket_dir")" "$(dirname "$timeout_fail_key_dir")" "$(dirname "$timeout_fail_daemon_log")"
+
+echo "== print always reports the job present but never a top-level pid line, and a bootstrap that succeeds on the first try still fails the install on the missing pid =="
+timeout_nopid_stub_dir=$(mktemp -d)
+timeout_nopid_state_dir=$(mktemp -d)
+timeout_nopid_bootstrap_count="$timeout_nopid_state_dir/bootstrap_count"
+cat > "$timeout_nopid_stub_dir/launchctl" <<EOF
+#!/bin/bash
+case "\$1" in
+    bootout) exit 0 ;;
+    print) printf '%s\n' "com.convivy.individuator = {" "	state = not running" "}"; exit 0 ;;
+    bootstrap)
+        n=\$(( \$(cat "$timeout_nopid_bootstrap_count" 2>/dev/null || echo 0) + 1 ))
+        echo "\$n" > "$timeout_nopid_bootstrap_count"
+        exit 0
+        ;;
+    *) exit 0 ;;
+esac
+EOF
+chmod +x "$timeout_nopid_stub_dir/launchctl"
+
+timeout_nopid_install_dir=$(mktemp -d)/opt
+timeout_nopid_config_path=$(mktemp -d)/config.json
+timeout_nopid_launchd_dir=$(mktemp -d)/LaunchDaemons
+timeout_nopid_socket_dir=$(mktemp -d)/individuator-daemon
+timeout_nopid_key_dir=$(mktemp -d)/keys
+timeout_nopid_daemon_log=$(mktemp -d)/individuator.out.log
+
+out_timeout_nopid=$(INDIVIDUATOR_LAUNCHCTL="$timeout_nopid_stub_dir/launchctl" \
+    INDIVIDUATOR_LAUNCHCTL_POLL_SECONDS=1 \
+    PATH="$sudo_dir:$PATH" sudo "$INSTALLER" \
+    --repo="$repo" --skip-build --build-dir="$stub_dir" \
+    --bosun-host=bosun-test --bosun-address=127.0.0.1:8710 \
+    --root-ca="$root_ca_src" --account=alice \
+    --machine-name=test-machine-1 \
+    --key-dir="$timeout_nopid_key_dir" --install-dir="$timeout_nopid_install_dir" \
+    --config-path="$timeout_nopid_config_path" --launch-daemons-dir="$timeout_nopid_launchd_dir" \
+    --socket-dir="$timeout_nopid_socket_dir" --daemon-log="$timeout_nopid_daemon_log" 2>&1)
+rc_timeout_nopid=$?
+case "$rc_timeout_nopid" in
+    0) timeout_nopid_exit_nonzero="no" ;;
+    *) timeout_nopid_exit_nonzero="yes" ;;
+esac
+assert_contains "$out_timeout_nopid" "still reported after waiting 1s for bootout to finish removing it — bootstrapping anyway" \
+    "wait_for_absent's timeout branch warns here too, even though the bootstrap right after it succeeds"
+assert_eq "1" "$(cat "$timeout_nopid_bootstrap_count")" \
+    "bootstrap was called exactly once — it succeeded on the first try, so no retry ran"
+assert_eq "yes" "$timeout_nopid_exit_nonzero" \
+    "the install still fails, on the missing pid, rather than reporting success"
+assert_contains "$out_timeout_nopid" "has no pid after install" \
+    "and it names that reason specifically"
+
+rm -rf "$timeout_nopid_stub_dir" "$timeout_nopid_state_dir" "$(dirname "$timeout_nopid_install_dir")" \
+    "$(dirname "$timeout_nopid_config_path")" "$(dirname "$timeout_nopid_launchd_dir")" \
+    "$(dirname "$timeout_nopid_socket_dir")" "$(dirname "$timeout_nopid_key_dir")" "$(dirname "$timeout_nopid_daemon_log")"
+
+rm -rf "$repo" "$stub_dir" "$sudo_dir" "$launchctl_stub_dir" "$(dirname "$key_dir")" "$(dirname "$install_dir")" \
     "$(dirname "$config_path")" "$(dirname "$launchd_dir")" "$(dirname "$socket_dir")" \
     "$(dirname "$daemon_log")" "$(dirname "$missing_log")" "$(dirname "$fresh_config_path")" \
     "$root_ca_dir" "$STUB_LOG"

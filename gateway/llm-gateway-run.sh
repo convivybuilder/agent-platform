@@ -556,4 +556,19 @@ _gateway_expose_database "$DB_OK" "$DB_URL"
 # upgrade needs --provision-db to run again.
 export DISABLE_SCHEMA_UPDATE=true
 
-exec "$LITELLM" --config "$CONFIG" --port 4000 --host 127.0.0.1
+# RENDER THE ACTIVE CONFIGURATION (CQ·670 / E34). gateway/config.yaml defines only
+# Anthropic and OpenAI model groups; every other provider's model groups, pricing and
+# routing aliases live in their own gateway/providers/<name>.yaml fragment. render_config.py
+# merges the base with whatever fragment the model-providers record enables into
+# ACTIVE_CONFIG, dropping any fallback a disabled provider leaves dangling, and this runs on
+# every start (not only at install) so a provider disabled after the last render is absent
+# from what starts next. A render failure must never fall back to the unrendered base — that
+# would start on a fuller configuration than the record enables — so it exits 78 instead.
+ACTIVE_CONFIG="$GATEWAY_LIB/active-config.yaml"
+if ! "$PY" "$GATEWAY_LIB/render_config.py" "$CONFIG" "$GATEWAY_LIB/providers" "$ACTIVE_CONFIG"; then
+  echo "llm-gateway: failed to render the active configuration from $CONFIG and $GATEWAY_LIB/providers" >&2
+  echo "llm-gateway: refusing to start on a fuller configuration than the model-providers record enables" >&2
+  exit 78
+fi
+
+exec "$LITELLM" --config "$ACTIVE_CONFIG" --port 4000 --host 127.0.0.1

@@ -1,4 +1,4 @@
-#!/usr/bin/env python3.11
+#!/usr/bin/env python3
 """Are the live-deployed primary checkouts still on main? (substrate ARCH-437)
 
 WHAT THIS PROTECTS. Several repos are deployed by being READ where they sit.
@@ -86,7 +86,12 @@ import re
 import subprocess
 import sys
 from typing import Any, NamedTuple
+
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib" / "agent-platform"))
+
+import python_floor  # noqa: E402
+python_floor.ensure_floor("check-primary-checkouts", __file__)
+
 import builder_root as BR  # noqa: E402
 import projects  # noqa: E402
 
@@ -576,7 +581,8 @@ def assert_one(repo: str, convivy_root: pathlib.Path, *, actor: str) -> int:
         return 0
     print(f"REFUSING: the {repo} primary checkout is {reason}, not main.\n"
           f"  {actor} was about to act on it, and {cfg['reads']}.\n"
-          f"  Fix:  cd {convivy_root}/{repo} && git switch main && git pull --ff-only\n"
+          f"  Fix:  cd {convivy_root}/{repo} && git switch main && "
+          f"agentctl git -R {projects.repo_github_slug(repo)} pull --ff-only\n"
           f"  Work in progress there belongs in a worktree "
           f"({cfg['adr']}; check-primary-checkouts logs the alert signal).",
           file=sys.stderr)
@@ -713,7 +719,8 @@ def main(argv: list[str] | None = None) -> int:
             f"So un-merged code is live right now, and stays live until someone "
             f"moves the checkout back. {cfg['adr']} is the decision this enforces.\n\n"
             f"Fix:\n\n"
-            f"```\ncd {convivy_root}/{repo}\ngit switch main && git pull --ff-only\n```\n\n"
+            f"```\ncd {convivy_root}/{repo}\ngit switch main && "
+            f"agentctl git -R {projects.repo_github_slug(repo)} pull --ff-only\n```\n\n"
             f"If there is work in progress there, move it to a worktree first — "
             f"feature work in a primary is what strands it off main:\n\n"
             f"```\ngit worktree add -b <branch> {convivy_root}/{repo}-wt/<name>\n```\n\n"

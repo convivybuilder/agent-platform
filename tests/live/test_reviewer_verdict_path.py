@@ -18,8 +18,10 @@ Two real `claude` runs are spawned through this worktree's `bin/agentctl spawn`:
     another commit.
 - a `platform-coder`, which calls `mcp__verdict__review_post` and must be refused.
 
-Every stand-in is a listener on 127.0.0.1 or a marker file, and the Library address is never
-written: `RECORD_URL_ENV` points the verdict path at the listener. Each control is the same
+Every stand-in is a listener on 127.0.0.1 or a marker file. `RECORD_URL_ENV` points the
+verdict path at its own listener, separately from `LIBRARY_BASE_URL`, which points every
+other vault-plane call (the kb/ops MCP servers' reads, and any signal the run posts) at a
+second listener, so neither stand-in is the real Library. Each control is the same
 operation from outside the sandbox. The runs are real `claude` runs and cost money, so the
 check is not in the CI gate. Run it on demand from the worktree:
 
@@ -154,15 +156,15 @@ def _loopback_connect_code(port: int) -> str:
 
 def _spawn_env(shim: Path, record: _RecordStub, signal: _Stub, stand_in_home: Path) -> dict:
     """The environment spawn runs under. The record listener is the verdict path's stand-in
-    Library; the signal listener catches any signal the spawn process would post. spawn keeps
-    its real HOME, which the knowledge profile listing needs. BUILDER_ROOT is dropped: the
-    pytest process points it at a temporary data root, and a run written there is lost."""
+    Library; the signal listener catches any signal the spawn process would post, via
+    `LIBRARY_BASE_URL` — the only address `vault_plane` resolves now. spawn keeps its real
+    HOME, which the knowledge profile listing needs. BUILDER_ROOT is dropped: the pytest
+    process points it at a temporary data root, and a run written there is lost."""
     env = {**os.environ,
            "PATH": f"{shim}{os.pathsep}{os.environ.get('PATH', '')}",
            RS.EXTRA_DENY_HOME_ENV: str(stand_in_home),
            RV.RECORD_URL_ENV: record.url,
-           "VAULTS_ON_LIBRARY": "0",
-           "ORIENT_BASE_URL": signal.url,
+           "LIBRARY_BASE_URL": signal.url,
            "AGENTCTL_ALLOW_WORKTREE_SPAWN": "1"}
     for name in ("BUILDER_ROOT", "TMUX", "TMUX_PANE"):
         env.pop(name, None)

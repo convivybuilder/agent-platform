@@ -41,7 +41,7 @@ def test_created_returns_id_and_posts_payload(monkeypatch):
                            body="context", refs={"number": 7},
                            once_key="gh-issue:convivy/widget#7", tok="t")
     assert res == {"status": "created", "id": "dec_ABC"}
-    assert captured["url"].endswith("/api/decisions")
+    assert captured["url"].endswith("/decisions")
     assert captured["auth"] == "Bearer t"
     assert captured["body"]["product"] == "widget"
     assert captured["body"]["kind"] == "needs-decision"

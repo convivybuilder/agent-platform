@@ -30,9 +30,18 @@ OWNER = "acme-person"
 
 
 def _spec(**kw) -> CR.CrewSpec:
-    base = dict(slug="widget", display="Widget", repos=["widget"], github_owner=OWNER)
+    base = dict(slug="widget", display="Widget", repos=["widget"], entity="entity-a",
+                github_owner=OWNER)
     base.update(kw)
     return CR.CrewSpec(**base)
+
+
+def _patch_install_entities(monkeypatch, tmp_path) -> None:
+    """Never reads the real /opt/builder/install.json: a scratch file listing
+    one synthetic entity, so `_spec()`'s default `entity` resolves."""
+    path = tmp_path / "install.json"
+    path.write_text(json.dumps({"entities": ["entity-a"]}), encoding="utf-8")
+    monkeypatch.setattr(CR, "_INSTALL_JSON_PATH", path)
 
 
 class _Resp:
@@ -122,10 +131,12 @@ def _fake_transport(*, contents_status=200, workflow_items=None, mint_status=201
 
 
 def _register(spec, opener, monkeypatch, rsa_key, tmp_path):
+    monkeypatch.setattr(GA, "installed_app_dir", lambda: tmp_path)
     monkeypatch.setattr(GA, "installed_app",
                         lambda: GA.InstalledApp(app_id="1234567", key_path=rsa_key,
                                                 slug="test-app"))
     monkeypatch.setattr(GA, "mint_log_path", lambda: tmp_path / "mint-log.jsonl")
+    _patch_install_entities(monkeypatch, tmp_path)
     return CR.register(spec, opener=opener)
 
 
@@ -217,7 +228,8 @@ def test_no_option_means_the_org_slug(writer_token, rsa_key, tmp_path, monkeypat
         assert slug == "convivy/widget"
 
 
-def test_build_row_omits_github_owner_when_not_given():
+def test_build_row_omits_github_owner_when_not_given(monkeypatch, tmp_path):
+    _patch_install_entities(monkeypatch, tmp_path)
     row = CR.build_row(_spec(github_owner=None))
     assert "github_owner" not in row
     assert projects.repo_github_slug("widget", unit=row) == "convivy/widget"
@@ -230,6 +242,7 @@ def _cli_args(**overrides) -> argparse.Namespace:
     base = dict(
         slug="widget", display="Widget", repos=None, aliases=[],
         products=[], crew=None, owner="convivy", github_owner=OWNER,
+        entity="entity-a",
         cls="project", kb="central", kb_project=None, home_dir=None, dirs=[],
         lifecycle="active", model_tier=None, task_text_public=False,
         private=False, data_local=False, agent_prefix=None,
@@ -240,12 +253,16 @@ def _cli_args(**overrides) -> argparse.Namespace:
 
 
 @pytest.fixture
-def fake_post(monkeypatch):
+def fake_post(monkeypatch, tmp_path):
     """`cmd_crew_register` goes through `CR.register` with no `opener` seam
     of its own — stub the GitHub read and the Library POST directly, the
     same split `tests/test_crew_registration.py`'s own `fake_post` fixture
-    uses for its CLI-level tests."""
+    uses for its CLI-level tests. `installed_app_dir` is pointed at a
+    scratch directory that exists so `register()` takes the branch that
+    calls the stubbed `_repo_ci_workflows`, not the real account home."""
+    monkeypatch.setattr(GA, "installed_app_dir", lambda: tmp_path)
     monkeypatch.setattr(CR, "_repo_ci_workflows", lambda repo, row, **kw: [])
+    _patch_install_entities(monkeypatch, tmp_path)
     posted: dict = {}
 
     def post(body, *, opener=None):

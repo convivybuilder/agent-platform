@@ -40,7 +40,8 @@ exists before it acts:
 
   - step 1 accepts a registry row identical to the one this run would write,
     and refuses a different one, naming the fields that differ;
-  - step 3 keeps an existing spec for the same crew, with its `sessionId`;
+  - step 3 keeps an existing spec for the same crew, with its `sessionId`, and
+    sets its `theme` when a given theme differs from what the spec already has;
   - step 4 does not propose twice. It skips when the profile is already in the
     knowledge checkout or served, and it reports the URL of a proposal an
     earlier run recorded in `.git/crew-create/`;
@@ -63,6 +64,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import subprocess
 import tempfile
 from dataclasses import dataclass, replace
@@ -71,6 +73,7 @@ from typing import Any, Callable
 
 import crew_registration as CR
 import projects
+import session_crews as SC
 
 DONE = "done"
 PENDING = "pending"
@@ -140,9 +143,11 @@ def _refuse(env: Env, crew: str, step: str, detail: str) -> int:
     return 1
 
 
-def _write_json(path: Path, body: dict[str, Any]) -> None:
-    """Atomic, and mode 0644, which every spec in crews.d carries. `mkstemp` makes
-    0600, and Deck reads these files from another process on the same account."""
+def _write_json(path: Path, body: dict[str, Any], *, mode: int = 0o644) -> None:
+    """Atomic. `mode` defaults to 0644, which every spec in crews.d carries;
+    `mkstemp` makes 0600 and Deck reads these files from another process on the
+    same account. Pass the file's own current mode when rewriting it in place,
+    so the rewrite carries forward whatever already governed it."""
     path.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(body, indent=2, ensure_ascii=False) + "\n"
     fd, tmp = tempfile.mkstemp(prefix=f".{path.stem}.", suffix=".tmp", dir=str(path.parent))
@@ -151,7 +156,7 @@ def _write_json(path: Path, body: dict[str, Any]) -> None:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
-        os.chmod(tmp, 0o644)
+        os.chmod(tmp, mode)
         os.replace(tmp, path)
     except Exception:
         try:
@@ -242,7 +247,8 @@ def _step_directory(env: Env, crew: str, working_dir: Path) -> int | None:
     return None
 
 
-def _step_deck_spec(env: Env, crew: str, display: str, working_dir: Path) -> tuple[int | None, dict]:
+def _step_deck_spec(env: Env, crew: str, display: str, working_dir: Path,
+                    theme: str | None) -> tuple[int | None, dict]:
     """Step 3. The keys follow the specs crews.d already holds (see session_crews,
     the reader). `sessionId` is added by step 7, once the session exists."""
     spec_path = env.crews_dir / f"{crew}.json"
@@ -253,6 +259,8 @@ def _step_deck_spec(env: Env, crew: str, display: str, working_dir: Path) -> tup
         "host": env.host,
         "sessions": [],
     }
+    if theme is not None:
+        want["theme"] = theme
     if not spec_path.exists():
         _write_json(spec_path, want)
         _report(env, crew, "step 3 deck spec", DONE, f"wrote {spec_path}")
@@ -266,6 +274,16 @@ def _step_deck_spec(env: Env, crew: str, display: str, working_dir: Path) -> tup
             have.get(k) != want[k] for k in ("id", "displayName", "workingDirectory")):
         return _refuse(env, crew, "step 3 deck spec",
                        f"{spec_path} names a different crew; not overwritten"), {}
+    if theme is not None and have.get("theme") != theme:
+        updated = {**have, "theme": theme}
+        _write_json(spec_path, updated, mode=stat.S_IMODE(spec_path.stat().st_mode))
+        _report(env, crew, "step 3 deck spec", DONE,
+                f"{spec_path} already written; changed its theme to {theme!r}")
+        return None, updated
+    if theme is not None:
+        _report(env, crew, "step 3 deck spec", DONE,
+                f"{spec_path} already written; its theme is already {theme!r}")
+        return None, have
     _report(env, crew, "step 3 deck spec", DONE,
             f"{spec_path} already written (its sessionId is kept)")
     return None, have
@@ -354,9 +372,14 @@ def _step_tmux(env: Env, crew: str, working_dir: Path, body: dict) -> int | None
     return None
 
 
-def create(crew: str, *, display: str, working_dir: Path, spec: Any, env: Env) -> int:
+def create(crew: str, *, display: str, working_dir: Path, spec: Any, env: Env,
+           theme: str | None = None) -> int:
     """Run the eight steps for `crew`. Returns the exit status: 1 on a refusal,
     otherwise the doctor's status."""
+    if theme is not None and theme not in SC.CREW_THEMES:
+        return _refuse(env, crew, "step 0 preflight",
+                       f"{theme!r} is not a catalog theme; choose one of "
+                       f"{', '.join(SC.CREW_THEMES)}")
     root = projects.crews_root().resolve()
     working_dir = working_dir.resolve()
     try:
@@ -377,7 +400,7 @@ def create(crew: str, *, display: str, working_dir: Path, spec: Any, env: Env) -
         return refused
     if (refused := _step_directory(env, crew, working_dir)) is not None:
         return refused
-    refused, body = _step_deck_spec(env, crew, display, working_dir)
+    refused, body = _step_deck_spec(env, crew, display, working_dir, theme)
     if refused is not None:
         return refused
 

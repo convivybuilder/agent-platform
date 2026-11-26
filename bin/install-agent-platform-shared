@@ -636,7 +636,12 @@ rm -f "$ARCHIVE"
 # Archiving it anyway would put a file in the deploy that nothing reads and
 # that looks authoritative — the next person to find it would reasonably
 # assume it is the one in use.
-DEPLOY_PATHS="bin lib/agent-platform lib/knowledge eval requirements.txt gateway/config.yaml tools/review-eval/variant-agents tools/review-eval/pre828-agents tools/review-eval/post828-agents tools/review-eval/fix832-agents"
+# `gateway/render_config.py` and `gateway/providers` joined `gateway/config.yaml`
+# (CQ·670 / E34): render_config.py merges the base config with whichever provider
+# fragment is enabled, and lib/agent-platform/review_eval_spend.py's price reader
+# reads the fragments the same way, so both need to be in this tree alongside the
+# base config they were split from.
+DEPLOY_PATHS="bin lib/agent-platform lib/knowledge eval requirements.txt gateway/config.yaml gateway/render_config.py gateway/providers tools/review-eval/variant-agents tools/review-eval/pre828-agents tools/review-eval/post828-agents tools/review-eval/fix832-agents"
 
 for _p in $DEPLOY_PATHS; do
   if ! git -C "$REPO" cat-file -e "$SHA:$_p" 2>/dev/null; then

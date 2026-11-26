@@ -48,7 +48,24 @@ set -u
 # is the only reason the lock below has any test at all: it runs at the top of
 # the script rather than inside a function, so nothing can lift it out the way
 # the tests lift read_int and healthy.
-TS="${TAILSCALE_WATCHDOG_CLI:-/Applications/Tailscale.app/Contents/MacOS/Tailscale}"
+#
+# TWO FORMS, CHOSEN BY WHAT THE HOST HAS, NEVER BY ITS NAME. One host runs the
+# Tailscale Mac app; another runs tailscaled installed by Homebrew as the
+# system daemon, with no app to relaunch (platform/decisions/0106). The app's
+# own CLI existing is the test for which form this host has — a watchdog that
+# instead branched on a hostname would be wrong the moment that host's role
+# changed again. TAILSCALE_WATCHDOG_APP_PATH makes the existence test
+# overridable, the same way TAILSCALE_WATCHDOG_CLI and _STATE below are, so a
+# test can drive either form without touching the real /Applications.
+APP_CLI="${TAILSCALE_WATCHDOG_APP_PATH:-/Applications/Tailscale.app/Contents/MacOS/Tailscale}"
+if [ -x "$APP_CLI" ]; then
+    APP_FORM=1
+    DEFAULT_TS="$APP_CLI"
+else
+    APP_FORM=0
+    DEFAULT_TS="/opt/homebrew/bin/tailscale"
+fi
+TS="${TAILSCALE_WATCHDOG_CLI:-$DEFAULT_TS}"
 STATE="${TAILSCALE_WATCHDOG_STATE:-$HOME/.local/state/tailscale-watchdog}"
 LOG=$STATE/watchdog.log
 FAILS=$STATE/consecutive-failures
@@ -271,16 +288,22 @@ if [ $(( now - last )) -lt "$COOLDOWN" ]; then
 fi
 echo "$now" > "$LAST"
 
+if [ "$APP_FORM" -eq 1 ]; then FORM_NAME=app; else FORM_NAME=daemon; fi
+log "recovery attempt using the $FORM_NAME form (CLI=$TS)"
+
 # Step 1: start the app. On the macsys build this is what owns the tunnel, and
 # a stopped app is the likeliest reason the node is offline while the machine
 # is otherwise fine. On 2026-10-15 the app stayed running and an App Store
 # update to the extension set WantRunning=false instead — a shape this step
-# does not see, which step 2 below is what covers.
-if ! /usr/bin/pgrep -f "Tailscale.app/Contents/MacOS/Tailscale$" >/dev/null 2>&1; then
-    log "ACTION: app not running — open -a Tailscale"
-    /usr/bin/open -a Tailscale 2>>"$LOG"
-    sleep 20
-    if healthy; then log "RECOVERED — app relaunch was enough"; echo 0 > "$FAILS"; exit 0; fi
+# does not see, which step 2 below is what covers. The daemon form has no app
+# to relaunch, so it goes straight to step 2.
+if [ "$APP_FORM" -eq 1 ]; then
+    if ! /usr/bin/pgrep -f "Tailscale.app/Contents/MacOS/Tailscale$" >/dev/null 2>&1; then
+        log "ACTION: app not running — open -a Tailscale"
+        /usr/bin/open -a Tailscale 2>>"$LOG"
+        sleep 20
+        if healthy; then log "RECOVERED — app relaunch was enough"; echo 0 > "$FAILS"; exit 0; fi
+    fi
 fi
 
 # Step 2: ask the backend to connect. On a node with default prefs this is
@@ -380,13 +403,19 @@ services_before = read_services()
 out = run_up(["--timeout=30s"])
 print("UP: %s" % out.strip())
 
-if REFUSAL in out:
+# The real CLI wraps its refusal sentence across lines ("...mentioning all\nnon-default
+# flags...") and wraps the suggested command onto an indented line of its own, so both
+# the REFUSAL match and the suggestion parse below run against whitespace collapsed to
+# single spaces rather than against the raw, possibly-wrapped text.
+norm = " ".join(out.split())
+
+if REFUSAL in norm:
     # The CLI's own suggested command is always the LAST "tailscale up " in the
     # message — an earlier mention ("changing settings via 'tailscale up'
     # requires...") is quoted prose, not a command to run. rfind, not the first
     # match, is what tells those two apart.
-    idx = out.rfind("tailscale up ")
-    tokens = out[idx + len("tailscale up "):].split() if idx != -1 else []
+    idx = norm.rfind("tailscale up ")
+    tokens = norm[idx + len("tailscale up "):].split() if idx != -1 else []
     if not tokens:
         print("RERUN_REFUSED: no suggested command found in the refusal")
     else:

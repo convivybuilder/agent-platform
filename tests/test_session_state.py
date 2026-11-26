@@ -719,6 +719,107 @@ def test_session_states_batch_shares_one_list_sessions_call(SS, monkeypatch):
         "one `list-sessions` for the whole batch, not one per session")
 
 
+def test_session_state_threads_panes_table_and_process_table_to_claude_pane(SS, monkeypatch):
+    """issue_01M7GGWPY0469DPG7W25FM215T. AT MAIN (BEFORE THIS FIX) THIS TEST
+    FAILS: `session_state` has no `panes_table`/`process_table` parameters,
+    so this call raises `TypeError` — verified by restoring the pre-fix
+    module and running this test alone.
+
+    Drives the REAL `TT.claude_pane` (and so the real pane-list lookup and
+    process-tree walk beneath it) rather than stubbing it, with `TT._run`
+    wired to fail the test outright — the only way this can resolve the
+    pane is through the given `panes_table`/`process_table`, never a fresh
+    subprocess call.
+    """
+    def boom(argv, stdin=None):
+        raise AssertionError(f"session_state must not shell out when given "
+                              f"panes_table/process_table: {argv}")
+    monkeypatch.setattr(SS.TT, "_run", boom)
+    monkeypatch.setattr(SS.TT, "meta_for_pid", lambda pid, days=3, index=None, process_table=None: {
+        "session_id": "aaaa", "cwd": "/x", "transcript_path": None})
+    monkeypatch.setattr(SS, "_pid_alive", lambda pid: True)
+    monkeypatch.setattr(SS, "_hook_log_root", lambda cwd: (None, "no hook log in this fixture"))
+
+    panes_table = {"deck": [("%1", 4242)]}
+    process_table = SS.TT.ProcessTable([(4242, 1, "claude")])
+
+    got = SS.session_state("deck", client_table=None, panes_table=panes_table,
+                            process_table=process_table)
+
+    assert got["pane"] == "%1"
+    assert got["pid"] == 4242
+
+
+def test_session_state_with_a_panes_table_matches_the_unbatched_reading(SS, monkeypatch):
+    """The rows a batched `/sessions` request serves must be identical to
+    what the same session reads one at a time — the batching is an internal
+    cost fix, never a behaviour change."""
+    monkeypatch.setattr(SS.TT, "meta_for_pid", lambda pid, days=3, index=None, process_table=None: {
+        "session_id": "aaaa", "cwd": "/x", "transcript_path": None})
+    monkeypatch.setattr(SS, "_pid_alive", lambda pid: True)
+    monkeypatch.setattr(SS, "_hook_log_root", lambda cwd: (None, "no hook log in this fixture"))
+
+    def fake_run(argv, stdin=None):
+        if argv[:2] == ["tmux", "list-sessions"]:
+            return "$1 deck"
+        if argv[:2] == ["tmux", "list-panes"] and argv[-1] == "#{pane_id} #{pane_pid}":
+            return "%1 4242"
+        if argv[:3] == ["ps", "-axo", "pid=,ppid="]:
+            return "4242 1"
+        if argv[:2] == ["ps", "-o"] and "command=" in argv:
+            return "claude"
+        return None
+    monkeypatch.setattr(SS.TT, "_run", fake_run)
+
+    unbatched = SS.session_state("deck")
+
+    panes_table = {"deck": [("%1", 4242)]}
+    process_table = SS.TT.ProcessTable([(4242, 1, "claude")])
+    batched = SS.session_state("deck", client_table=None, panes_table=panes_table,
+                                process_table=process_table)
+
+    assert batched["pane"] == unbatched["pane"] == "%1"
+    assert batched["pid"] == unbatched["pid"] == 4242
+    assert batched["state"] == unbatched["state"]
+    assert batched["alive"] == unbatched["alive"]
+
+
+def test_session_state_threads_process_table_to_meta_for_pid(SS, monkeypatch):
+    """CQ·699 round 2, issue_01M7GGWPY0469DPG7W25FM215T's meta.json half:
+    `meta_for_pid` now takes a `process_table` too, so it can read a pid's
+    start time from the batch's own whole-machine `ps` read instead of
+    shelling out to `ps -o lstart=` again for every row — round 1 added the
+    parameter to `claude_pane` alone and left this call unwired (round 1
+    reviewer finding).
+
+    AT THIS PR'S HEAD, BEFORE THIS COMMIT, THIS TEST FAILS: `session_state`
+    calls `TT.meta_for_pid(claude_pid, days=days, index=meta_index)`, never
+    passing `process_table` through, so the spy below records `None` for it
+    rather than the table this test hands `session_state`.
+    """
+    received = {}
+
+    def spy_meta_for_pid(pid, days=3, index=None, process_table=None):
+        received["process_table"] = process_table
+        return {"session_id": "aaaa", "cwd": "/x", "transcript_path": None}
+    monkeypatch.setattr(SS.TT, "meta_for_pid", spy_meta_for_pid)
+    monkeypatch.setattr(SS, "_pid_alive", lambda pid: True)
+    monkeypatch.setattr(SS, "_hook_log_root", lambda cwd: (None, "no hook log in this fixture"))
+
+    def boom(argv, stdin=None):
+        raise AssertionError(f"session_state must not shell out when given "
+                              f"panes_table/process_table: {argv}")
+    monkeypatch.setattr(SS.TT, "_run", boom)
+
+    panes_table = {"deck": [("%1", 4242)]}
+    process_table = SS.TT.ProcessTable([(4242, 1, "claude")])
+
+    SS.session_state("deck", client_table=None, panes_table=panes_table,
+                      process_table=process_table)
+
+    assert received["process_table"] is process_table
+
+
 # MARK: - clients: who is attached to this session's tmux (CQ·521)
 #
 # Synthetic addresses and device names throughout (never a real one): the
@@ -763,7 +864,7 @@ def _fake_client_world(processes=None, cmdlines=None, peers=None, whois=None,
             return f"{ppid} {comm}"
         if argv[:2] == ["ps", "-o"] and argv[2] == "command=":
             return cmdlines.get(int(argv[-1]))
-        if argv[:2] == ["lsof", "-a"]:
+        if argv[:2] == ["/usr/sbin/lsof", "-a"]:
             pid = int(argv[argv.index("-p") + 1])
             return peers.get(pid)
         if argv[:2] == ["tailscale", "whois"]:
@@ -919,6 +1020,9 @@ def test_ssh_peer_ip_requests_numeric_output_and_parses_a_bracketed_ipv6_literal
     monkeypatch.setattr(SS.TT, "run", fake)
     assert SS._ssh_peer_ip(5001) == "2001:db8::99"
     assert "-n" in seen[0] and "-P" in seen[0]
+    assert seen[0][0] == "/usr/sbin/lsof", (
+        "a launchd job's PATH omits /usr/sbin; lsof must be invoked by its "
+        "absolute path (agent-platform issue_01M7672SRP2D2P7NQPC6QWCKJ9)")
 
 
 def test_ssh_peer_ip_nulls_a_value_that_does_not_parse_as_an_ip(SS, monkeypatch):
@@ -1059,7 +1163,7 @@ def test_session_states_batch_shares_one_tailscale_whois_call_for_the_same_peer(
             return f"{info[0]} {info[1]}" if info else None
         if argv[:2] == ["ps", "-o"] and argv[2] == "command=":
             return {501: "tmux attach -t alpha", 601: "tmux attach -t beta"}.get(int(argv[-1]))
-        if argv[:2] == ["lsof", "-a"]:
+        if argv[:2] == ["/usr/sbin/lsof", "-a"]:
             pid = int(argv[argv.index("-p") + 1])
             # Both sshd processes have the same peer, deliberately: the one
             # device attached to both sessions in this batch.

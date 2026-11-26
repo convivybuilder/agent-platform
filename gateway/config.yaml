@@ -1,43 +1,14 @@
 # LiteLLM proxy config for the Convivy agent-platform gateway (Phase C, ARCH-102).
 #
-# MODEL STRINGS (coder notes for the operator's review):
-#   deepseek/deepseek-flash  — DeepSeek's current fast model, explicit id.
-#       Repointed from the legacy `deepseek-v4-flash` id: DeepSeek's pricing page
-#       (api-docs.deepseek.com/quick_start/pricing, read 2026-10-20) names
-#       `deepseek-v4-flash` a legacy, still-accepted alias with no stated
-#       retirement date, served by DeepSeek-V4.1-Flash-1017 under the
-#       `deepseek-flash` id — same model, same price, new durable name. Pricing is
-#       pinned in model_info below (LiteLLM's map has no deepseek-flash entry).
-#       Keep this, MODEL_ALIASES, GATEWAY_MODEL_GROUPS, and the model_group_alias
-#       in bin/agentctl (+ bin/metric-alerts' alias map and the test fixtures) in
-#       sync — test_gateway_routing enforces the alias↔deployment match.
-#
-#   deepseek/deepseek-v4-pro  — DeepSeek V4 Pro, the model trial 2 arm (CQ·524).
-#       Pricing is pinned in model_info below — same reason as deepseek-flash
-#       above (LiteLLM's map has no deepseek-v4-pro entry). Keep this,
-#       MODEL_ALIASES, GATEWAY_MODEL_GROUPS, and the model_group_alias in
-#       bin/agentctl (+ bin/metric-alerts' alias map and the test fixtures) in
-#       sync — test_gateway_routing enforces the alias↔deployment match.
-#
-#   moonshot/kimi-k2.6  — Moonshot AI direct (256k context window).
-#       Confirmed available on the existing MOONSHOT_API_KEY (GET /v1/models,
-#       2026-06-11) — no OpenRouter key needed, contrary to the original note.
-#       Replaced moonshot-v1-32k (ARCH-130): as the deepseek fallback it must
-#       absorb deepseek-sized contexts (50k+ tokens), which 32k cannot, and it
-#       must accept response_format json_schema (verified 2026-06-11; emits a
-#       whitespace run before the JSON body, which JSON parsers tolerate).
-#       Keep this and MODEL_ALIASES in bin/agentctl in sync.
-#
-#   moonshot/kimi-k2.7-code  — Moonshot's coding-specialized model (released
-#       2026-06-12, 256k context). Wired as the `kimi-code` group for the
-#       refactorer experiment (replacing deepseek there; "watch it" via the
-#       scorecard). Distinct from the `kimi` (k2.6) generalist that backs the
-#       deepseek fallback — k2.7-code is coding-tuned, so it stays scoped to
-#       coding agents, not the general fallback. New enough that it is absent
-#       from LiteLLM's pricing map, so pricing is pinned below. Falls back to
-#       `kimi` (k2.6) on failure since k2.7-code is unproven on our json_schema
-#       adapter path. Keep this and MODEL_ALIASES/GATEWAY_MODEL_GROUPS in
-#       bin/agentctl in sync.
+# PROVIDERS (CQ·670 / E34). This base defines Anthropic and OpenAI model groups
+# only — gpt5 below, plus Claude models, which bypass the proxy entirely and
+# never appear here. Every other provider (DeepSeek, Moonshot, Xiaomi, Z.ai) is
+# disabled until the operator enables it by name (steward ruling, 2026-10-23):
+# its model groups, pricing and routing aliases live in their own fragment
+# under gateway/providers/, and gateway/render_config.py merges in only the
+# fragments the model-providers record enables, into active-config.yaml, which
+# is what LiteLLM actually reads. See gateway/README.md for the enable
+# procedure and gateway/providers/*.yaml for each provider's model strings.
 #
 # SECRETS: every api_key field references an env var — no literal key material here.
 # This file is safe to track in git. The live plist (gitignored) carries the secrets.
@@ -66,139 +37,6 @@ model_list:
       model: openai/gpt-5
       api_key: "os.environ/OPENAI_API_KEY"
 
-  - model_name: deepseek
-    litellm_params:
-      model: deepseek/deepseek-flash
-      api_key: "os.environ/DEEPSEEK_API_KEY"
-    # Repointed from the legacy `deepseek-v4-flash` id to the current
-    # `deepseek-flash` id: DeepSeek's pricing page (api-docs.deepseek.com/
-    # quick_start/pricing, read 2026-10-20) names `deepseek-v4-flash` a legacy,
-    # still-accepted alias with no stated retirement date, served by
-    # DeepSeek-V4.1-Flash-1017 under the `deepseek-flash` id — same model, same
-    # price, so this is a rename rather than a model change. Pin pricing on the
-    # deployment so cost is correct regardless of what the API echoes: LiteLLM
-    # 1.86.2's map has no deepseek-flash entry → completion_cost() would error →
-    # usd:0 in the spend log. These model_info costs feed the cache-aware map
-    # path (cache_read_input_token_cost is honored there, unlike the flat
-    # custom_cost_per_token path).
-    #
-    # DeepSeek's billed PEAK rates for deepseek-flash (CQ·515, steward ruling
-    # 2026-10-19), derived from DeepSeek's per-category billing export for
-    # 2026-10-18/19: off-peak cache-miss $0.15/M, cache-hit $0.003/M, output
-    # $0.60/M; peak (01:00–04:00 and 06:00–10:00 UTC weekdays) doubles each to
-    # $0.30/M, $0.006/M, $1.20/M. The prior pin ($0.14/$0.0028/$0.28/M)
-    # undercounted the real bill by 2 to 4 times. This pins the peak rate, so
-    # the ledger and the model trial's $50-per-arm cap, which reads this
-    # ledger, can overcount a request billed off-peak but never undercount one
-    # billed at peak.
-    model_info:
-      input_cost_per_token: 0.0000003
-      cache_read_input_token_cost: 0.000000006
-      output_cost_per_token: 0.0000012
-
-  - model_name: deepseek-pro
-    litellm_params:
-      model: deepseek/deepseek-v4-pro
-      api_key: "os.environ/DEEPSEEK_API_KEY"
-    # Model trial 2's second arm (CQ·524): DeepSeek V4 Pro. Pin pricing for the
-    # same reason as the deepseek deployment above — LiteLLM 1.86.2's map has
-    # no deepseek-v4-pro entry, so completion_cost() would error and the real
-    # spend would log usd:0, undercounting the trial's $50-per-arm cost cap.
-    #
-    # DeepSeek's billed PEAK rates for deepseek-v4-pro (api-docs.deepseek.com/
-    # quick_start/pricing, read 2026-10-20): input $1.32/M, cache-hit
-    # $0.044/M, output $3.96/M.
-    model_info:
-      input_cost_per_token: 0.00000132
-      cache_read_input_token_cost: 0.000000044
-      output_cost_per_token: 0.00000396
-
-  - model_name: kimi
-    litellm_params:
-      model: moonshot/kimi-k2.6
-      api_key: "os.environ/MOONSHOT_API_KEY"
-    # Pin pricing for the same reason as deepseek above: if Moonshot's API
-    # echoes a model name absent from the installed LiteLLM map (the
-    # deepseek-flash failure mode), completion_cost() errors → usd:0 in the
-    # spend log. Source: litellm upstream map 2026-06-11 (matches Azure's
-    # kimi-k2.6 listing): input cache-miss $0.95/M, cache-hit $0.16/M,
-    # output $4.00/M.
-    model_info:
-      input_cost_per_token: 0.00000095
-      cache_read_input_token_cost: 0.00000016
-      output_cost_per_token: 0.000004
-
-  - model_name: kimi-code
-    litellm_params:
-      model: moonshot/kimi-k2.7-code
-      api_key: "os.environ/MOONSHOT_API_KEY"
-    # Pin pricing — k2.7-code (released 2026-06-12) is too new for the installed
-    # LiteLLM map, so completion_cost() would error → usd:0 (the deepseek-flash
-    # failure mode). Source: Moonshot's published k2.7-code rates (platform.kimi.ai,
-    # 2026-06): input cache-miss $0.95/M, cache-hit $0.19/M, output $4.00/M. The
-    # cache-read tier (added ARCH-181) matters: agent loops are cache-read-dominated
-    # (system prompt + tools + history re-sent each turn). With NO cache_read tier
-    # set, LiteLLM's completion_cost billed cache-read tokens at $0 (verified on the
-    # 5 past kimi-k2.7-code runs: logged usd == cache_miss*$0.95 + out*$4 exactly),
-    # which UNDER-counted cost and biased the refactorer experiment in kimi's favor —
-    # NOT an overcharge. Pinning $0.19/M (up from k2.6's $0.16/M) bills cache reads
-    # at the real rate; past run costs were retroactively corrected (+~15%) too.
-    model_info:
-      input_cost_per_token: 0.00000095
-      cache_read_input_token_cost: 0.00000019
-      output_cost_per_token: 0.000004
-
-  - model_name: mimo
-    # Xiaomi MiMo-V2.5-Pro (released 2026-04-22, flagship, software-engineering
-    # tuned, 1M context). Trial model for the `refactorer` agent (ARCH-201,
-    # replacing deepseek there; watch via the scorecard, same as the kimi-code
-    # refactorer experiment). LiteLLM 1.86.2 has a `xiaomi_mimo` provider ENUM but
-    # no transformation module, so we route via the OpenAI-compatible path with an
-    # explicit api_base (Xiaomi's API is OpenAI- and Anthropic-compatible). The
-    # provider string stays `openai/mimo-v2.5-pro` — distinct from gpt5's
-    # `openai/gpt-5`, so per-model cost attribution is unambiguous (billing_source
-    # labels it provider_api:openai, the litellm handler, not xiaomi — cosmetic).
-    litellm_params:
-      model: openai/mimo-v2.5-pro
-      api_base: "https://api.xiaomimimo.com/v1"
-      api_key: "os.environ/XIAOMI_MIMO_API_KEY"
-      # NOTE: agents reach this via the /v1/messages anthropic bridge (claude -p).
-      # By default that bridge routes the `openai` provider to the OpenAI Responses
-      # API (/v1/responses), which Xiaomi doesn't serve → 404. The litellm_settings
-      # flag `use_chat_completions_url_for_anthropic_messages: true` (below) forces
-      # /chat/completions instead, which Xiaomi serves (ARCH-210 Fix 1). openai_like
-      # is NOT an option here — it's unmapped on the anthropic bridge.
-    # Pin pricing — mimo-v2.5-pro is absent from the installed LiteLLM map
-    # (completion_cost() → usd:0, the deepseek-flash failure mode). Source:
-    # Xiaomi MiMo open platform pricing (mimo.mi.com, June 2026, after the
-    # 2026-05-26 permanent reduction): input cache-miss $0.435/M, output $0.87/M,
-    # cache-hit $0.0036/M (a 99% cache-read cut). Cache-read tier pinned for the
-    # same reason as kimi-code: agent loops are cache-read-dominated, and an unset
-    # tier bills cache reads at $0 and biases the trial in mimo's favor. The
-    # $0.0036/M figure is strikingly low — verify against the first real invoice.
-    model_info:
-      input_cost_per_token: 0.000000435
-      cache_read_input_token_cost: 0.0000000036
-      output_cost_per_token: 0.00000087
-
-  - model_name: glm
-    # Z.ai GLM-5.2 (coding-optimized, 1M context, MoE). Trial model for the
-    # `bug-fixer` agent (ARCH-201, replacing deepseek there; watch via the
-    # scorecard). LiteLLM 1.86.2 has a native `zai/` provider (base
-    # https://api.z.ai/api/paas/v4, env ZAI_API_KEY) that preserves cache_control,
-    # so prompt caching works on the adapter path.
-    litellm_params:
-      model: zai/glm-5.2
-      api_key: "os.environ/ZAI_API_KEY"
-    # Pin pricing — glm-5.2 is absent from the installed LiteLLM map (only glm-5 /
-    # glm-4.7 are mapped) → completion_cost() → usd:0. Source: Z.ai published
-    # GLM-5.2 rates (z.ai, June 2026): input cache-miss $1.40/M, cache-hit $0.26/M,
-    # output $4.40/M. Cache-read tier pinned (cache-read-dominated agent loops).
-    model_info:
-      input_cost_per_token: 0.0000014
-      cache_read_input_token_cost: 0.00000026
-      output_cost_per_token: 0.0000044
-
 general_settings:
   master_key: "os.environ/LITELLM_MASTER_KEY"
   # Virtual keys live in this database; the URL comes from llm-gateway.env (E17·1).
@@ -216,21 +54,25 @@ router_settings:
   # The alias stays as a routing safety net for any straggler caller still
   # sending the provider string; such calls get no fallback. The legacy
   # `deepseek-v4-flash` entry stays for any straggler still sending that id.
-  model_group_alias:
-    "deepseek/deepseek-flash": "deepseek"
-    "deepseek/deepseek-v4-flash": "deepseek"
-    "deepseek/deepseek-v4-pro": "deepseek-pro"
+  # DeepSeek's own model_group_alias entries moved to gateway/providers/
+  # deepseek.yaml (CQ·670): this base defines no provider but gpt5, so it has
+  # no alias of its own to carry.
+  #
   # Fallbacks removed (ARCH-186) — kimi is cut. The `deepseek → kimi` net was
   # added (ARCH-130) for DeepSeek's 2026-06-11 json_schema 400-storm (it disabled
   # response_format json_schema, the shape every Claude-CLI structured-output
   # request takes on the adapter path, and deepseek workers died in 400-retry
   # storms). That issue has passed — deepseek is healthy again (91% merge over 146
-  # recent runs) — so the net is dormant, and kimi is being fully removed. The
-  # `kimi-code → kimi` net is dead now that nothing routes to kimi-code (refactorer
-  # moved to deepseek). If DeepSeek's json_schema regresses, re-add a NON-kimi
-  # rescue (e.g. `deepseek → gpt5`); it'll show in the overnight digest. The
-  # kimi/kimi-code deployments below are left dormant + unreachable (trivially
-  # re-enableable), not yet deleted.
+  # recent runs) — so the net is dormant, and kimi is being fully removed. Neither
+  # deployment lives in this file any more (CQ·670): kimi and kimi-code are in
+  # gateway/providers/moonshot.yaml, merged into the active configuration only
+  # when the operator enables Moonshot, and that fragment declares no fallback
+  # either. If DeepSeek's json_schema regresses, re-add a NON-kimi rescue (e.g.
+  # `deepseek → gpt5`, in gateway/providers/deepseek.yaml); it'll show in the
+  # overnight digest. gateway/render_config.py drops any fallback whose source
+  # or target model group a disabled provider leaves absent from the merged
+  # configuration, so a fallback declared here or in a fragment can never reach
+  # a provider the operator has not enabled.
   fallbacks: []
 
   # Gateway 429/overload backpressure (ARCH-303, task #9 audit). Before this, a

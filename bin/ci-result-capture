@@ -1,4 +1,4 @@
-#!/usr/bin/env python3.11
+#!/usr/bin/env python3
 """ci-result-capture — every tracked repository's CI results, captured as
 signals in the Library's Archives (CQ-455, issue_01M4J1ASMSFFPC6S0RQ6VVVT57).
 
@@ -56,6 +56,37 @@ scheme a retired push used before it (see that file's own docstring), so a
 run captured by either path first makes the other's post a no-op
 `duplicate`, never a second row.
 
+**CQ-692 (issue_01M7ESGSQ1MP2N8X7PB11P0Y01, 2026-11-14) adds three fields to
+a completed run's own `meta`, so a reader can compute CI duration without a
+second fetch**: `meta.started_at` (the run's own `run_started_at`, always
+present on a completed run's signal), `meta.completed_at` (the LATEST
+`completed_at` across that run's own attempt's jobs, fetched from `GET
+/repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{run_attempt}/jobs` —
+never the run's own `updated_at`, which moves whenever the run is touched
+again, long after it finished), and `meta.duration_s` (whole seconds from
+`started_at` to `completed_at`, as an int). A self-hosted runner's job
+(the ci1 Linux pool, the Mac Studio's own runner) comes back from this same
+route, so it needs no special handling.
+
+**ROUND 2 fetches each attempt's own jobs by `run_attempt` rather than
+`filter=latest`, and bounds the fetch by the pass's own deadline**:
+`filter=latest` returns the RUN's newest attempt's jobs regardless of which
+attempt `signal_from_run` is about to post a signal for, so a re-run whose
+newer attempt was still running could have its jobs credited to the OLDER,
+already-completed attempt's signal — `gh_run_jobs` now takes the completed
+run's own `run_attempt` and fetches that attempt's route explicitly (see
+that function's own docstring). The jobs fetch also now takes the same
+pass-wide `deadline` every other GitHub read in this module already
+takes — without it, a jobs fetch repeated across every completed run in
+a large pass could spend the pass's whole posting budget
+(`_RUN_DEADLINE_SECONDS`) before anything posts at all. A jobs fetch
+that hits the deadline, fails outright, or returns no job carrying
+`completed_at`, all leave the signal posted with `started_at` alone — a
+run's own completion must never be dropped, and the whole pass must
+never fail, over a detail this is. The in-flight marker
+(`in_flight_signal_from_run`) carries none of these three fields and makes
+no jobs call, since a still-running run has no completion to time.
+
 **CQ-533 (issue_01M5FM5NFRPHFJVD8XFK85ABHP, 2026-10-21) appends the run's own
 `run_attempt` to `dedup_key` from the SECOND attempt on**
 (`ci:<product>:<workflow-slug>:<run-id>:<run-attempt>`), never for the
@@ -71,16 +102,117 @@ check); the unconditional suffix this fix could have used instead would
 have changed every row's key, first attempt included, with no way from here
 to confirm that is safe.
 
-**CQ-533 ALSO MOVES `produced_at` FROM THE RUN'S `created_at` TO ITS
-`updated_at`**: a re-run keeps attempt 1's `created_at`, so attempt 2's row
-would otherwise carry attempt 1's timestamp — identical to attempt 1's own
-`produced_at` — despite reporting the opposite conclusion, breaking the
-field's documented meaning ("when the reported thing was true",
-`signal_client.py`) and leaving a reader with no way to tell the two rows
-apart by time. `produced_at` is the only field `signal_from_run` derives
-from either timestamp; every other field (`refs`, `meta`, `dedup_key`,
-`body`) is read from the run's id, conclusion or other attributes, none of
-which this change touches.
+**CQ-679 (issue_01M74DZB48QEQ8M4BX7ZW3T7NC, 2026-11-11) adds a SEPARATE,
+one-row-per-attempt in-flight marker signal for every incomplete run that
+is not stale-pending** (`in_flight_signal_from_run`), posted beside the
+ordinary completed-run signal above. Measured on convivy/vivy#1538: a
+draft-lint run of one workflow completed before the full-suite run on the
+same head finished, and for the 22 minutes between them the Library's `GET
+/signals/pr-state` read the lint run's `success` as the commit's
+`ci_conclusion` — "ready to merge" — while the full suite was still
+running, because nothing posted told it otherwise. The marker's
+`dedup_key` is the ordinary one from `signal_from_run`, suffixed
+`:in-flight` — never the bare, unsuffixed key the run's own later
+completion signal uses — so the two can never collide and the completion
+is never dropped as this marker's duplicate.
+
+**CQ-679 ROUND 2 posts this same marker for a RE-RUN attempt that is still
+in flight, from `capture_reruns` rather than `capture_workflow`.**
+`capture_workflow`'s own forward, `created`-filtered window stops asking
+for a run once its cursor passes that run's `created_at`, so a re-run
+(`run_attempt` > 1) started after the cursor has already moved past its
+run's original `created_at` is invisible to that window whether or not it
+has finished — `capture_reruns`, which is what still sees it (see the
+re-run paragraph below), is where this marker is posted for one instead.
+Measured on convivy/vivy#1538: the full suite's own re-run took 19 minutes
+against this job's 5-minute `OVERLAP`, so the window a re-run's in-flight
+period outlasts the forward cursor's overlap margin is the ordinary case
+here, not an edge one. `capture_reruns` posts this marker for every run it
+fetches whose CURRENT attempt is not `completed` and not stale-pending,
+judged the same way `capture_workflow` judges its own
+(`run_started - updated_at > STALE_PENDING_AFTER`) — through the same
+`in_flight_signal_from_run`, same `produced_at` basis, same `:in-flight`
+`dedup_key` suffix, same idempotence across repeated polls of the same
+still-running attempt.
+
+**CQ-679 ROUND 1 orders both the marker and the completion signal by the
+run's own `run_started_at`, not `updated_at`.** The Library's join (`GET
+/signals/pr-state`, `app.py`'s `_pr_ci_for_page` as reported to the Bosun,
+the Library confirmed at library 9d266ed) keeps one `test-result` row per commit across
+every workflow and run for that commit:
+
+    ROW_NUMBER() OVER (PARTITION BY json_extract(refs,'$.commit')
+                       ORDER BY produced_at DESC NULLS LAST,
+                                ingested_at DESC, id DESC) = 1
+
+"newest run wins" only holds when `produced_at` orders runs by when each one
+STARTED — ordering by `updated_at` instead (CQ-533's choice, the paragraph
+below) lets a newer-started run's marker lose to an OLDER run that happens
+to COMPLETE later, because a completed run's `updated_at` is its own
+completion time while an in-flight run's `updated_at` is only whenever it
+was last polled. Measured on convivy/vivy#1538: the full-suite run started
+at 04:05 and was polled at 04:06, posting a marker whose `produced_at` (then
+`updated_at`) was about 04:05; the draft-lint run, started earlier at 04:04,
+completed at 04:07 and so posted `produced_at: 04:07`, winning the partition
+over the full run's still-in-flight marker — the commit read the lint run's
+conclusion while the newer, still-running full suite was the one that
+should have governed it. The reverse matters too: a marker must never
+outrank its own run's later completion, or the commit reads in flight
+forever once that run finishes.
+
+`run_started_at` answers both directions at once: GitHub resets it on
+re-run (same as `run_attempt`, the CQ-533 paragraph below), fixes it at the
+moment an attempt starts, and never moves it again — the newest-STARTED
+attempt for a commit always wins over every older attempt, whichever of its
+own marker or completion is posted and whenever either finishes. A run's
+own marker and its own completion then tie on `produced_at` (same attempt,
+same `run_started_at`); the completion wins the join's own
+`ingested_at DESC` tiebreak because it is always posted, and so ingested,
+after the marker — never because of a difference in `produced_at` itself.
+
+`signal_from_run` now raises `CaptureError` for a run with no
+`run_started_at`, the same way it already does for a missing `id` — GitHub
+documents this field for every run that has reached or passed `queued`, so
+there is no value this function could fall back to without silently
+breaking the very ordering this fix exists to guarantee.
+
+`produced_at` is each attempt's own `run_started_at` on both the in-flight
+marker and the completion signal, so the newest-started attempt for a
+commit wins the partition regardless of which of its two signals is read,
+and an attempt's completion beats its own marker only on the join's
+`ingested_at DESC` tiebreak, never on a difference in `produced_at`. A
+re-run attempt's own marker — posted by `capture_reruns` rather than
+`capture_workflow` (CQ-679 ROUND 2 above) — is ordered the same way, since
+it carries that attempt's own `run_started_at` too. This
+depends on the marker's `dedup_key` (`in_flight_signal_from_run`'s
+`:in-flight` suffix) differing from its run's completion `dedup_key`
+(`signal_from_run`'s, unsuffixed) — were the two equal, the Library's `POST
+/signals` dedup would store whichever posted first and drop the other as a
+duplicate, and the completion this ordering exists to let win would never
+reach a row at all. **THE ASSUMPTION**: this ordering holds while each push
+or ready-for-review event on a head starts one run of one captured
+workflow. A repository that adds a second captured workflow breaks it: a
+second workflow's run that starts after the first workflow's full run but
+finishes before it would post a completion with a newer `run_started_at`
+than the full run's own marker, outrank that marker in the partition, and
+let the commit read the second workflow's conclusion while the full run is
+still going — the same failure CQ-679 round 1 fixed, reopened by a second
+run competing with the first's `run_started_at` rather than its
+`updated_at`. Revisit this ordering before adding a second captured
+workflow to any repository.
+
+**CQ-533 ALSO MOVED `produced_at` FROM THE RUN'S `created_at` TO ITS
+`updated_at`** (superseded for `produced_at` by CQ-679 round 1 above, which
+orders it by `run_started_at` instead; kept here because the reasoning for
+why `produced_at` is not simply `created_at` still applies): a re-run keeps
+attempt 1's `created_at`, so attempt 2's row would otherwise carry attempt
+1's timestamp — identical to attempt 1's own `produced_at` — despite
+reporting the opposite conclusion, breaking the field's documented meaning
+("when the reported thing was true", `signal_client.py`) and leaving a
+reader with no way to tell the two rows apart by time. `produced_at` is the
+only field `signal_from_run` derives from a run timestamp; every other
+field (`refs`, `meta`, `dedup_key`, `body`) is read from the run's id,
+conclusion or other attributes, none of which this change touches.
 
 **THE CURSOR INVARIANTS ARE THE SAME ONES `ci_result_fetch.py`'s MODULE
 DOCSTRING DERIVES FROM A PRODUCTION BUG (2026-08-31)**, carried over here
@@ -227,6 +359,10 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib" / "agent-platform"))
+
+import python_floor  # noqa: E402
+python_floor.ensure_floor("ci-result-capture", __file__)
+
 
 import github_app as GA  # noqa: E402
 import projects as PR  # noqa: E402
@@ -440,6 +576,13 @@ GITHUB_CREATED_FILTER_CAP = 1000
 # no matter how many pages this loop asks for.
 _MAX_PAGES = GITHUB_CREATED_FILTER_CAP // _PAGE_SIZE + 1
 
+# `gh_run_jobs`'s own page size and pagination-loop guard — GitHub documents
+# no cap on the jobs-list endpoint comparable to `GITHUB_CREATED_FILTER_CAP`,
+# so this is a loop-termination bound only, not a cap this code ever expects
+# a real run's jobs count to reach.
+_JOBS_PAGE_SIZE = 100
+_MAX_JOB_PAGES = 20
+
 # A page that comes back 502, 503 or 504 is retried rather than discarded —
 # issue_01M4XKXB63T8B4RJNAKFPQN7HF (2026-10-14): one transient 502 anywhere
 # in convivy-deck's 34-request split-window fetch threw away every page
@@ -619,11 +762,20 @@ def conclusion_to_meta_status(conclusion: str | None) -> str | None:
     return _CONCLUSION_TO_META_STATUS.get(conclusion)
 
 
-def signal_from_run(run: dict, product: str, workflow: str) -> dict:
+def signal_from_run(run: dict, product: str, workflow: str,
+                    timing: dict | None = None) -> dict:
     """One completed GitHub Actions run -> one Library `POST /signals` body,
     matching `ci_result_fetch.py`'s `signal_from_run` field for field except
     `produced_at` (see below and the module docstring). Raises `CaptureError`
-    when the run is missing a field this function reads (`id`, `updated_at`).
+    when the run is missing a field this function reads (`id`, `run_started_at`).
+
+    *timing*, when given, is merged into `meta` as-is — `_run_timing`'s own
+    `started_at`/`completed_at`/`duration_s` (CQ-692, see the module
+    docstring's signal-contract section), fetched by the caller rather than
+    here: this function stays a pure transform, no network, so every
+    existing test of it keeps calling it with no `timing` at all.
+    `in_flight_signal_from_run` never passes one, since a still-running run
+    has no completion to time.
 
     `dedup_key` carries the run's own `run_attempt` from the second attempt
     on (CQ-533, issue_01M5FM5NFRPHFJVD8XFK85ABHP), so a failed run's re-run
@@ -631,15 +783,22 @@ def signal_from_run(run: dict, product: str, workflow: str) -> dict:
     dropped as a `duplicate` — see the module docstring's signal-contract
     section for why attempt 1 keeps the unsuffixed key unchanged.
 
-    **`produced_at` comes from the run's `updated_at`, not its `created_at`**
-    (also CQ-533): a re-run keeps attempt 1's `created_at`, so a `produced_at`
-    read from it would tie attempt 2's row to attempt 1's timestamp even
-    though the two report opposite conclusions. `produced_at` documents "when
-    the reported thing was true" (`signal_client.py`'s own docstring), and
-    for attempt 2 that is its own completion time, not attempt 1's start."""
+    **`produced_at` comes from the run's `run_started_at`** (CQ-679 round 1,
+    issue_01M74DZB48QEQ8M4BX7ZW3T7NC — superseding CQ-533's choice of
+    `updated_at`; see the module docstring's "CQ-679 ROUND 1" section for
+    the ordering hole that choice left open and why `run_started_at` closes
+    it): GitHub resets `run_started_at` on re-run exactly as it resets
+    `run_attempt`, and fixes it at the moment that attempt starts rather
+    than moving it every time the run is touched again, which is what lets
+    a reader joining by commit always prefer the newest-STARTED run's row
+    over an older run's, whichever of the two finishes or is last polled
+    later. `produced_at` documents "when the reported thing was true"
+    (`signal_client.py`'s own docstring), and for a re-run that is when
+    THIS attempt began, not attempt 1's start nor either attempt's own
+    completion or last-touched time."""
     run_id = run.get("id")
-    updated_at = run.get("updated_at")
-    if not isinstance(run_id, int) or not updated_at:
+    run_started_at = run.get("run_started_at")
+    if not isinstance(run_id, int) or not run_started_at:
         raise CaptureError(f"malformed workflow run in GitHub's response: {run!r}")
     conclusion = run.get("conclusion")
     meta = {"run_number": run.get("run_number"), "event": run.get("event"),
@@ -647,6 +806,8 @@ def signal_from_run(run: dict, product: str, workflow: str) -> dict:
     status = conclusion_to_meta_status(conclusion)
     if status is not None:
         meta["status"] = status
+    if timing is not None:
+        meta.update(timing)
     dedup_key = f"ci:{product}:{workflow}:{run_id}"
     run_attempt = run.get("run_attempt")
     if isinstance(run_attempt, int) and run_attempt != 1:
@@ -665,9 +826,48 @@ def signal_from_run(run: dict, product: str, workflow: str) -> dict:
             "run_url": run.get("html_url"),
         },
         "meta": meta,
-        "produced_at": updated_at,
+        "produced_at": run_started_at,
         "dedup_key": dedup_key,
     }
+
+
+def in_flight_signal_from_run(run: dict, product: str, workflow: str) -> dict:
+    """One INCOMPLETE run -> a marker `POST /signals` body for the same
+    commit, so a reader joining by `refs.commit` (`GET /signals/pr-state`;
+    `platform/contracts/library-protocol` §3.2 compares a `test-result` row's
+    `produced_at`, and the route joins by commit per this module's own
+    docstring) sees this run's commit as still in flight rather than an
+    earlier, already-completed run's conclusion (CQ-679,
+    issue_01M74DZB48QEQ8M4BX7ZW3T7NC, measured on convivy/vivy#1538: a
+    draft-lint run completing before the full suite it was superseded by
+    left the PR reading `ci_conclusion: success` — "ready to merge" — for
+    22 minutes while the full suite was still running).
+
+    Built from `signal_from_run`, with `conclusion` left at the run's own
+    (null for anything still running) and `dedup_key` suffixed `:in-flight`.
+    That suffix is the whole fix for the hazard CQ-679 names: without it,
+    this marker and the SAME run's later completion signal would share one
+    `dedup_key` (same `id`, same `run_attempt`), and the completion would be
+    dropped as this marker's own duplicate, leaving the commit reading in
+    flight forever once the run actually finished.
+
+    Also inherits `signal_from_run`'s `produced_at`, the run's own
+    `run_started_at` (CQ-679 round 1 — see the module docstring's "CQ-679
+    ROUND 1" section): this marker and the same run's later completion
+    signal always tie on `produced_at`, so the join relies on the
+    completion landing in the Archives AFTER the marker (always true,
+    since the marker can only be posted while the run is still incomplete)
+    to prefer it once it exists — never on a difference in `produced_at`
+    itself.
+
+    Posting this is idempotent and safe to repeat: the stable, run-attempt-
+    keyed `dedup_key` means a second post for the same still-running attempt
+    (`capture_workflow` calls this once per incomplete run it sees, every
+    poll) is a harmless `duplicate`, never a second row."""
+    signal = signal_from_run(run, product, workflow)
+    signal["body"] = f"{workflow}: in flight ({run.get('status') or 'unknown'})"
+    signal["dedup_key"] = f"{signal['dedup_key']}:in-flight"
+    return signal
 
 
 # --- I/O: GitHub fetch, signal post, cursor and token files -----------------
@@ -888,6 +1088,107 @@ def gh_reruns(repo: str, workflow_file: str, since: str, token, *,
                            token, opener=opener, deadline=deadline)
 
 
+def gh_run_jobs(repo: str, run_id: int, run_attempt: int, token, *,
+                opener=urllib.request.urlopen,
+                deadline: float | None = None) -> list[dict]:
+    """Every job GitHub Actions ran for one run's own `run_attempt`, via `GET
+    /repos/{repo}/actions/runs/{run_id}/attempts/{run_attempt}/jobs` —
+    `_run_timing`'s one fetch (CQ-692, issue_01M7ESGSQ1MP2N8X7PB11P0Y01), so
+    a completed run's signal can carry `meta.completed_at`/`meta.duration_s`.
+    Named to this attempt explicitly, not `.../jobs?filter=latest` (round
+    2 of this fix): `filter=latest` returns the jobs of the run's NEWEST
+    attempt regardless of which attempt is completing right now, so a
+    newer attempt still running could have its jobs credited to an older,
+    already-completed attempt's signal — `_run_timing` passes this function
+    the completed run's own `run_attempt`, so the jobs fetched are always
+    that same signal's own attempt's. A self-hosted runner's job (the ci1
+    Linux pool, the Mac Studio's own runner) comes back from this same
+    route, so this needs no special casing for one.
+
+    *deadline* is the same pass-wide wall-clock budget every other GitHub
+    read in this module already takes (`_RUN_DEADLINE_SECONDS`), checked
+    before each page the way `_gh_runs_window` checks it before each
+    sub-window (round 2 of this fix) — a jobs fetch repeated across every
+    completed run in a batch must not spend what's left of the pass's
+    posting budget before anything posts. Raises `CaptureError` once
+    reached, exactly as a non-200 response would.
+
+    Paginated the same way `_gh_runs_page` paginates the runs endpoint: a
+    page shorter than `_JOBS_PAGE_SIZE` ends the loop; `_MAX_JOB_PAGES`
+    without one logs a warning and returns what was read rather than
+    looping without bound.
+
+    Reuses this module's one GitHub transport (`GA.request`) and token
+    resolution (`_resolve_gh_token`) rather than a new client. Raises
+    `CaptureError` on any non-200 or malformed response too — `_run_timing`
+    catches this (and the deadline case above) and times the run with
+    `started_at` alone rather than letting a jobs-fetch failure reach
+    `capture_workflow`/`capture_reruns`'s own `CaptureError` handling, which
+    would abort posting the run's own completion signal over it."""
+    current_token, _ = _resolve_gh_token(token)
+    out: list[dict] = []
+    for page in range(1, _MAX_JOB_PAGES + 1):
+        if deadline is not None and time.monotonic() >= deadline:
+            raise CaptureError(
+                f"{repo}: run {run_id} attempt {run_attempt}'s jobs fetch "
+                f"exceeded the pass's deadline")
+        url = (f"{GA.API}/repos/{repo}/actions/runs/{run_id}/attempts/"
+              f"{run_attempt}/jobs?per_page={_JOBS_PAGE_SIZE}&page={page}")
+        code, payload = GA.request("GET", url, current_token, None, opener=opener)
+        jobs = payload.get("jobs") if isinstance(payload, dict) else None
+        if code != 200 or not isinstance(jobs, list):
+            raise CaptureError(
+                f"{repo}: run {run_id} attempt {run_attempt}'s jobs could "
+                f"not be read ({code})")
+        out.extend(jobs)
+        if len(jobs) < _JOBS_PAGE_SIZE:
+            return out
+    print(f"ci-result-capture: {repo}: run {run_id} attempt {run_attempt}: "
+         f"hit the {_MAX_JOB_PAGES}-page jobs pagination guard without a "
+         f"short page; returning what was read rather than looping without "
+         f"bound", file=sys.stderr)
+    return out
+
+
+def _run_timing(repo: str, run: dict, gh_token, *, jobs_fetcher,
+                deadline: float | None = None) -> dict:
+    """One completed run's own `started_at`/`completed_at`/`duration_s`
+    (CQ-692, issue_01M7ESGSQ1MP2N8X7PB11P0Y01) — `started_at` is always the
+    run's own `run_started_at`; `completed_at` is the LATEST `completed_at`
+    across `jobs_fetcher`'s jobs for this run's own `run_attempt`, and
+    `duration_s` the whole seconds between the two.
+
+    Degrades to `started_at` alone, never raises, when the jobs fetch fails
+    — a non-200 response, the pass's `deadline` reached (see
+    `gh_run_jobs`) — or when no job in its response carries `completed_at`.
+    Assumes GitHub's own `completed_at` is always either null or a
+    parseable ISO-8601 timestamp, as it documents. A run missing its own
+    `run_started_at` returns `{}` instead, leaving `signal_from_run`'s own
+    `CaptureError` for that (the same one it already raises for a missing
+    `id`) to raise rather than this function guessing."""
+    run_id = run.get("id")
+    started_at = run.get("run_started_at")
+    if not started_at:
+        return {}
+    timing = {"started_at": started_at}
+    try:
+        jobs = jobs_fetcher(repo, run_id, run["run_attempt"], gh_token, deadline=deadline)
+    except Exception as ex:
+        print(f"ci-result-capture: {repo}: run {run_id}: jobs could not be read "
+             f"({type(ex).__name__}: {ex}); posting the completion signal "
+             f"without completed_at/duration_s", file=sys.stderr)
+        return timing
+    completed_ats = [j.get("completed_at") for j in jobs
+                     if isinstance(j, dict) and j.get("completed_at")]
+    if not completed_ats:
+        return timing
+    latest = max(completed_ats, key=_parse_timestamp)
+    timing["completed_at"] = latest
+    timing["duration_s"] = int(
+        (_parse_timestamp(latest) - _parse_timestamp(started_at)).total_seconds())
+    return timing
+
+
 def signal_token() -> str | None:
     """`SIGNAL_TOKEN_ENV` or the 0600 file `SIGNAL_TOKEN_FILE`, or None —
     `main()` falls back to the shared agent-platform signal credential
@@ -1022,7 +1323,7 @@ def save_rotation_start(start_key: str) -> None:
 
 def capture_workflow(repo: str, workflow_file: str, product: str, since: str,
                      gh_token: str, sig_tok: str | None, *,
-                     fetcher=None, poster=None, run_started=None,
+                     fetcher=None, poster=None, jobs_fetcher=None, run_started=None,
                      deadline: float | None = None, sleep=time.sleep,
                      stale_pending_after: dt.timedelta | None = None) -> dict:
     """One tracked (repo, workflow_file) pair. Returns a tally dict with keys
@@ -1046,6 +1347,16 @@ def capture_workflow(repo: str, workflow_file: str, product: str, since: str,
     re-run — see `capture_reruns`, called independently by `main()` against
     the same `since`, for the one that does.
 
+    **Every incomplete run that is not stale-pending also gets an in-flight
+    marker signal** (`in_flight_signal_from_run`, posted after the completed
+    batch, CQ-679, issue_01M74DZB48QEQ8M4BX7ZW3T7NC) — without it, a commit
+    with an older completed run and a newer still-running one on the same
+    workflow read that older run's conclusion for as long as the newer one
+    took, which is the whole bug this fix answers (see that function's own
+    docstring for the production occurrence). A post failure for one of
+    these markers is tallied as an ordinary error but never sets
+    `rate_limited` or trips the completed batch's own 429 handling.
+
     `fetcher`/`poster` default to the module-level `gh_runs`/
     `signal_client.post_signal`, resolved at call time so a caller going
     through `main()` still gets whatever the module currently names; a test
@@ -1054,12 +1365,16 @@ def capture_workflow(repo: str, workflow_file: str, product: str, since: str,
     is passed to `fetcher` the same way it already was to `poster`.
 
     A fetch failure, OR one run — completed or not — with no parseable
-    `created_at` or `updated_at`, aborts the WHOLE window before anything is
-    posted — the watermark cannot be computed safely without both (the
-    former for the cursor itself, the latter for staleness and for
-    `signal_from_run`'s own `produced_at`), so the whole window aborts
-    rather than guessing. `fetcher` raising `FetchBudgetExceeded` instead is
-    NOT this case: it carries its own proven-complete prefix (`ex.runs`,
+    `created_at` or `run_started_at` (`created_at` for the cursor itself;
+    `run_started_at` for `signal_from_run`'s/`in_flight_signal_from_run`'s
+    own `produced_at` — CQ-679 round 1, see the module docstring's "CQ-679
+    ROUND 1" section), OR an INCOMPLETE run with no parseable `updated_at`
+    too (needed there alone, for its own staleness check — a completed
+    run's `updated_at` is never read by this function), aborts the WHOLE
+    window before anything is posted — the watermark cannot be computed
+    safely without them, so the whole window aborts rather than guessing.
+    `fetcher` raising `FetchBudgetExceeded` instead is NOT this case: it
+    carries its own proven-complete prefix (`ex.runs`,
     `ex.safe_until`), which this function posts and bounds the watermark to
     exactly the way a sustained 429 already does below — see that
     exception's own docstring.
@@ -1084,9 +1399,23 @@ def capture_workflow(repo: str, workflow_file: str, product: str, since: str,
     fetch), and the loop continues — only a sustained 429 or an exhausted
     fetch budget, and nothing else wrong in the same batch, is a case where
     the already-delivered prefix is still trustworthy enough to advance
-    past."""
+    past.
+
+    `jobs_fetcher` defaults to the module-level `gh_run_jobs`, resolved at
+    call time like `fetcher`/`poster` — `_run_timing` calls it once per
+    completed run, passing this function's own `deadline` through exactly
+    as `fetcher`/`poster` already receive it (round 2 of CQ-692: a jobs
+    fetch across many runs must not spend what's left of the pass's budget
+    before anything posts), to add `meta.started_at`/`completed_at`/
+    `duration_s` (CQ-692, issue_01M7ESGSQ1MP2N8X7PB11P0Y01) before the
+    run's signal is posted; a failure there never raises past
+    `_run_timing`, so it cannot affect this function's own
+    `CaptureError`/batch handling above. Never called for an incomplete
+    run's in-flight marker — see `in_flight_signal_from_run`'s own
+    docstring."""
     fetcher = fetcher if fetcher is not None else gh_runs
     poster = poster if poster is not None else SC.post_signal
+    jobs_fetcher = jobs_fetcher if jobs_fetcher is not None else gh_run_jobs
     run_started = run_started if run_started is not None else dt.datetime.now(dt.timezone.utc)
     stale_pending_after = (stale_pending_after if stale_pending_after is not None
                            else STALE_PENDING_AFTER)
@@ -1114,13 +1443,17 @@ def capture_workflow(repo: str, workflow_file: str, product: str, since: str,
     incomplete_runs = [r for r in runs if r.get("status") != "completed"]
 
     def _require_timestamp(r: dict, field: str) -> dt.datetime:
-        """`r`'s own `field` (`created_at` or `updated_at`), parsed — raises
-        `CaptureError` when it is missing or unparseable, since this
-        pair's forward cursor (held on `created_at`, since that's the only
-        time filter GitHub's own endpoint honours — see the module
-        docstring's cursor-invariants section) and its staleness check
-        (judged on `updated_at`) both need every fetched run, completed or
-        still in flight, dated this way."""
+        """`r`'s own `field` (`created_at`, `updated_at` or
+        `run_started_at`), parsed — raises `CaptureError` when it is
+        missing or unparseable. Called with `created_at` for every fetched
+        run, completed or still in flight (this pair's forward cursor is
+        held on it, the only time filter GitHub's own endpoint honours —
+        see the module docstring's cursor-invariants section); with
+        `updated_at` for an incomplete run alone (its own staleness check);
+        and with `run_started_at` for every fetched run, completed or still
+        in flight (`signal_from_run`'s/`in_flight_signal_from_run`'s own
+        `produced_at` — CQ-679 round 1, see the module docstring's "CQ-679
+        ROUND 1" section)."""
         value = r.get(field)
         if not value:
             raise CaptureError(
@@ -1139,14 +1472,20 @@ def capture_workflow(repo: str, workflow_file: str, product: str, since: str,
             ((_require_timestamp(r, "created_at"), r) for r in completed_runs),
             key=lambda pair: pair[0])
         for _, r in completed_by_created:
-            _require_timestamp(r, "updated_at")  # signal_from_run needs it too
-        payloads = [signal_from_run(r, product, workflow) for _, r in completed_by_created]
+            _require_timestamp(r, "run_started_at")  # signal_from_run needs it for produced_at
+        payloads = [signal_from_run(
+                       r, product, workflow,
+                       timing=_run_timing(repo, r, gh_token, jobs_fetcher=jobs_fetcher,
+                                         deadline=deadline))
+                   for _, r in completed_by_created]
         created_dts = [created_dt for created_dt, _ in completed_by_created]
 
         in_flight_created_ats = []
+        in_flight_payloads = []
         for r in incomplete_runs:
             created_dt = _require_timestamp(r, "created_at")
             updated_dt = _require_timestamp(r, "updated_at")
+            _require_timestamp(r, "run_started_at")  # the marker needs it for produced_at
             age = run_started - updated_dt
             if age > stale_pending_after:
                 print(f"ci-result-capture: {repo}/{workflow_file}: STALE_PENDING "
@@ -1157,6 +1496,11 @@ def capture_workflow(repo: str, workflow_file: str, product: str, since: str,
                 tally["stale_pending"] += 1
             else:
                 in_flight_created_ats.append(created_dt)
+                # A stale-pending run above is excluded here too: it is
+                # abandoned, not in flight, and marking its commit in flight
+                # would hold that reading forever for a run that will never
+                # complete (see this function's own docstring and CQ-679).
+                in_flight_payloads.append(in_flight_signal_from_run(r, product, workflow))
     except CaptureError as ex:
         print(f"ci-result-capture: {ex}", file=sys.stderr)
         tally["errors"] += 1
@@ -1199,6 +1543,30 @@ def capture_workflow(repo: str, workflow_file: str, product: str, since: str,
                 tally["reason"] = f"post failed: {result} ({payload['dedup_key']})"
             ordinary_post_failure = True
 
+    # Posted after the completed batch, never gating or gated by its
+    # rate-limit/429 handling above — a stuck in-flight marker must not stop
+    # a clean completed batch from advancing, the same reasoning
+    # `capture_reruns`'s own posting loop already applies to its re-run
+    # channel. A failure here is tallied as an ordinary error (so this pair
+    # is retried next pass, same as any other post failure) but never sets
+    # `ordinary_post_failure` or `rate_limited`, which are for the completed
+    # batch's own 429/advance decision above.
+    for payload in in_flight_payloads:
+        result = poster(payload, tok=sig_tok, timeout=_SIGNAL_TIMEOUT,
+                        deadline=deadline, sleep=sleep)
+        if result == "created":
+            tally["created"] += 1
+        elif result == "duplicate":
+            tally["duplicate"] += 1
+        else:
+            print(f"ci-result-capture: {repo}/{workflow_file}: in-flight "
+                 f"marker post failed: {result} ({payload['dedup_key']})",
+                 file=sys.stderr)
+            tally["errors"] += 1
+            if tally["reason"] is None:
+                tally["reason"] = (f"in-flight marker post failed: {result} "
+                                   f"({payload['dedup_key']})")
+
     watermark_candidates = [run_started - OVERLAP, *in_flight_created_ats]
     if rate_limited and first_unposted_dt is not None:
         watermark_candidates.append(first_unposted_dt)
@@ -1212,7 +1580,9 @@ def capture_workflow(repo: str, workflow_file: str, product: str, since: str,
 
 def capture_reruns(repo: str, workflow_file: str, product: str, since: str,
                    gh_token, sig_tok: str | None, *, fetcher=None, poster=None,
-                   deadline: float | None = None, sleep=time.sleep) -> dict:
+                   jobs_fetcher=None, deadline: float | None = None, sleep=time.sleep,
+                   run_started: dt.datetime | None = None,
+                   stale_pending_after: dt.timedelta | None = None) -> dict:
     """Independently of `capture_workflow`'s own forward cursor, posts every
     re-run `capture_workflow` can no longer see: a run GitHub `created`
     before `since` (so it is behind this pair's forward window and
@@ -1220,29 +1590,73 @@ def capture_reruns(repo: str, workflow_file: str, product: str, since: str,
     `since` (so it was touched again since this pair's last poll) and is
     now `completed` — see the module docstring's re-run paragraph.
 
+    **CQ-679 ROUND 2 (issue_01M74DZB48QEQ8M4BX7ZW3T7NC) also posts an
+    in-flight marker for a re-run attempt that is still running.** `fetcher`
+    (`gh_reruns`, see that function) applies no status filter — it already
+    returns a re-run's current attempt whatever state GitHub has it in, the
+    same way `gh_runs` does for `capture_workflow`'s own forward window
+    (`test_gh_runs_fetches_every_status_not_just_completed` pins this for
+    the fetch layer both share). What made a still-running re-run invisible
+    was this function's own post-fetch filter, `if r.get("status") !=
+    "completed"): continue` — origin/main throws the attempt away before
+    ever looking at it again. Now a run whose CURRENT attempt (`run_attempt`
+    an int `> 1`, the signature of a re-run — never true of a pair's
+    ordinary first attempt, which is `capture_workflow`'s own to mark) is
+    not `completed` and not stale-pending (judged exactly as
+    `capture_workflow` judges its own: `run_started - updated_at >
+    stale_pending_after`) gets `in_flight_signal_from_run` posted for it,
+    the same marker `capture_workflow` already posts for an in-flight first
+    attempt — same `produced_at` basis (the attempt's own `run_started_at`),
+    same `:in-flight` `dedup_key` suffix, same idempotence across repeated
+    polls of the same still-running attempt. Without this, the window
+    between a re-run starting and finishing left the commit reading
+    whatever an EARLIER, already-completed attempt or workflow posted for
+    it — measured on convivy/vivy#1538, where the full suite's own re-run
+    took 19 minutes against this job's 5-minute `OVERLAP`, long enough for
+    that window to be the ordinary case, not an edge one.
+
     Returns a tally dict with keys `created`/`duplicate`/`errors`/`reason`
     only — no `next_since`, `rate_limited` or `budget_exceeded`: this
     function owns no cursor of its own and never advances or holds back
     `capture_workflow`'s. `dedup_key`'s `run_attempt` suffix (CQ-533) makes
-    reposting the same re-run on a later pass harmless, so running this
-    check every pass with no cursor is safe, if not the cheapest possible
-    design.
+    reposting the same re-run on a later pass harmless, and the marker's own
+    `:in-flight` suffix (CQ-679) makes reposting it on a later poll of the
+    same still-running attempt harmless too, so running this check every
+    pass with no cursor is safe, if not the cheapest possible design.
 
     `fetcher` defaults to `gh_reruns` (the bounded, `RERUN_LOOKBACK`-wide
     fetch); `poster` defaults to `signal_client.post_signal`, resolved at
-    call time like `capture_workflow`'s own. A `CaptureError` tallies one
-    error and stops this function's own work for this pair this pass — the
-    lookback is retried from scratch next pass. `FetchBudgetExceeded` is
-    different: its `ex.runs` is the proven-complete PREFIX of the lookback
-    window (see that exception's own docstring), and this function takes it
-    and carries on checking it for re-runs exactly as if it were the whole
-    window, tallying no error for the budget cut itself. (`capture_workflow`
-    tallies one error and reports it on `FetchBudgetExceeded`; the two
-    functions' handling differs.) Neither ever raises past this
-    function (a stuck re-run check must not cost `capture_workflow`'s own
-    forward progress its turn in `main()`'s loop)."""
+    call time like `capture_workflow`'s own. `run_started` defaults to
+    `dt.datetime.now(dt.timezone.utc)` and `stale_pending_after` to
+    `STALE_PENDING_AFTER` — the same defaulting `capture_workflow` applies
+    to its own in-flight check, so a caller going through `main()` (which
+    passes its own shared `run_started`) and a test that passes neither
+    both get one consistent "now" for the staleness judgment. A
+    `CaptureError` tallies one error and stops this function's own work for
+    this pair this pass — the lookback is retried from scratch next pass.
+    `FetchBudgetExceeded` is different: its `ex.runs` is the proven-complete
+    PREFIX of the lookback window (see that exception's own docstring), and
+    this function takes it and carries on checking it for re-runs exactly as
+    if it were the whole window, tallying no error for the budget cut
+    itself. (`capture_workflow` tallies one error and reports it on
+    `FetchBudgetExceeded`; the two functions' handling differs.) Neither
+    ever raises past this function (a stuck re-run check must not cost
+    `capture_workflow`'s own forward progress its turn in `main()`'s
+    loop).
+
+    `jobs_fetcher` defaults to `gh_run_jobs`, resolved like `fetcher`/
+    `poster` — `_run_timing` calls it once per completed re-run, passing
+    this function's own `deadline` through the same way `fetcher`/`poster`
+    already receive it, to add `meta.started_at`/`completed_at`/
+    `duration_s` (CQ-692, issue_01M7ESGSQ1MP2N8X7PB11P0Y01) before the
+    re-run's own signal is posted, never for a still-running re-run
+    attempt's in-flight marker."""
     fetcher = fetcher if fetcher is not None else gh_reruns
     poster = poster if poster is not None else SC.post_signal
+    jobs_fetcher = jobs_fetcher if jobs_fetcher is not None else gh_run_jobs
+    run_started = run_started if run_started is not None else dt.datetime.now(dt.timezone.utc)
+    stale_pending_after = (stale_pending_after if stale_pending_after is not None
+                           else STALE_PENDING_AFTER)
     workflow = workflow_slug(workflow_file)
     tally = {"created": 0, "duplicate": 0, "errors": 0, "reason": None}
     since_dt = _parse_timestamp(since)
@@ -1258,9 +1672,8 @@ def capture_reruns(repo: str, workflow_file: str, product: str, since: str,
         return tally
 
     reruns = []
+    in_flight_attempts = []
     for r in runs:
-        if r.get("status") != "completed":
-            continue
         updated_at = r.get("updated_at")
         if not updated_at:
             continue
@@ -1268,12 +1681,31 @@ def capture_reruns(repo: str, workflow_file: str, product: str, since: str,
             updated_dt = _parse_timestamp(updated_at)
         except (ValueError, AttributeError, TypeError):
             continue
-        if updated_dt > since_dt:
-            reruns.append((updated_dt, r))
+        if r.get("status") == "completed":
+            if updated_dt > since_dt:
+                reruns.append((updated_dt, r))
+            continue
+        # Not completed. A still-running FIRST attempt (run_attempt 1, or
+        # absent) is not a re-run at all — `capture_workflow`'s own forward
+        # window is what marks and holds the cursor for that one; this
+        # function only ever acts on an attempt `run_attempt` itself marks
+        # as a re-run (CQ-679 ROUND 2, see this function's own docstring).
+        run_attempt = r.get("run_attempt")
+        if not (isinstance(run_attempt, int) and run_attempt > 1):
+            continue
+        if not r.get("run_started_at"):
+            continue  # in_flight_signal_from_run needs it for produced_at
+        if run_started - updated_dt > stale_pending_after:
+            continue  # abandoned, not in flight — same ceiling capture_workflow applies
+        in_flight_attempts.append((updated_dt, r))
     reruns.sort(key=lambda pair: pair[0])
+    in_flight_attempts.sort(key=lambda pair: pair[0])
 
     for _, r in reruns:
-        payload = signal_from_run(r, product, workflow)
+        payload = signal_from_run(
+            r, product, workflow,
+            timing=_run_timing(repo, r, gh_token, jobs_fetcher=jobs_fetcher,
+                              deadline=deadline))
         result = poster(payload, tok=sig_tok, timeout=_SIGNAL_TIMEOUT,
                         deadline=deadline, sleep=sleep)
         if result == "created":
@@ -1308,6 +1740,28 @@ def capture_reruns(repo: str, workflow_file: str, product: str, since: str,
             tally["errors"] += 1
             if tally["reason"] is None:
                 tally["reason"] = f"re-run post failed: {result} ({payload['dedup_key']})"
+
+    # Posted after the completed re-runs above, never gating or gated by
+    # their own 429/error handling — a stuck in-flight marker for a
+    # still-running re-run attempt must not stop an otherwise-clean re-run
+    # batch, the same reasoning `capture_workflow` already applies between
+    # its own completed batch and its own in-flight markers.
+    for _, r in in_flight_attempts:
+        payload = in_flight_signal_from_run(r, product, workflow)
+        result = poster(payload, tok=sig_tok, timeout=_SIGNAL_TIMEOUT,
+                        deadline=deadline, sleep=sleep)
+        if result == "created":
+            tally["created"] += 1
+        elif result == "duplicate":
+            tally["duplicate"] += 1
+        else:
+            print(f"ci-result-capture: {repo}/{workflow_file}: re-run "
+                 f"channel: in-flight marker post failed: {result} "
+                 f"({payload['dedup_key']})", file=sys.stderr)
+            tally["errors"] += 1
+            if tally["reason"] is None:
+                tally["reason"] = (f"re-run in-flight marker post failed: "
+                                   f"{result} ({payload['dedup_key']})")
     return tally
 
 
@@ -1445,7 +1899,8 @@ def main() -> int:
                 "rate_limited": False, "budget_exceeded": False}
         try:
             rerun_t = capture_reruns(entry["repo"], entry["workflow_file"], entry["product"],
-                                     since, gh_token, sig_tok, deadline=deadline)
+                                     since, gh_token, sig_tok, deadline=deadline,
+                                     run_started=run_started)
         except Exception as ex:
             print(f"ci-result-capture: {key}: re-run lookback: unexpected "
                  f"failure: {type(ex).__name__}: {ex}", file=sys.stderr)

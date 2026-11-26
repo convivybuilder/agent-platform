@@ -101,9 +101,8 @@ def check_merge_admission(repo: str, pr: str | int, head_sha: str, requester: st
     `get_item_from_default_library`/`post_review_record`, against the
     Library's FIXED default address, and for the same reason: the answer
     AUTHORISES a merge, so nothing the calling process's environment
-    controls — `LIBRARY_BASE_URL`, `VAULTS_ON_LIBRARY`, `ORIENT_BASE_URL`,
-    `http_proxy` and friends — may change where this question goes or what
-    it trusts."""
+    controls — `LIBRARY_BASE_URL`, `VAULTS_ON_LIBRARY`, `http_proxy` and
+    friends — may change where this question goes or what it trusts."""
     tok = tok or token()
     if not tok:
         raise MergeAdmissionError("no-token", "no agent-platform bearer token available")
@@ -130,6 +129,67 @@ def check_merge_admission(repo: str, pr: str | int, head_sha: str, requester: st
     if not isinstance(body, dict) or "approved" not in body:
         raise MergeAdmissionError("bad-body", "response was not a JSON object with 'approved'")
     return body
+
+
+def merge_reconcile(item_id: str, *, pr_url: str, merge_commit_sha: str, merged_at: str,
+                    merged_by: str, owner: str, tok: str, timeout: float = _TIMEOUT) -> dict[str, Any]:
+    """`POST /items/{id}/merge-reconcile` (library-protocol §6.9) — the Bosun's
+    own call, once it has confirmed a merge on GitHub itself, to release the
+    epic root's live lease (when it was taken for this item) and resolve the
+    item fixed with the proof fields.
+
+    Never raises. Returns one of:
+      - `{"status": "ok", "item": <the resolved item, as /resolve returns it>}`
+      - `{"status": "held", "lease": <the lease in the refusal body>}` — 409
+        `reason: "held"`; the item stays pr-open, fenced by another lease.
+      - `{"status": "blocked", "prerequisites": <the prerequisites in the
+        refusal body>}` — 409 `reason: "blocked"`; the item's post-merge
+        check is an unmet prerequisite (ADR-0074), the item stays pr-open,
+        and nothing was written.
+      - `{"status": "already_fixed"}` — 409 `error` naming `"already <state>"`;
+        the caller reads this as done, whether this call or an earlier one
+        (possibly lost in transit) is what fixed it.
+      - `{"status": f"error:<code>", "error": <body or text>}` for any other
+        refusal (a malformed proof, an unapproved epic, a pr_url mismatch, a
+        transport failure).
+
+    Runs through the SAME proxy-free, redirect-refusing opener as
+    `check_merge_admission`/`get_item_from_default_library`, against the
+    Library's FIXED default address, for the same reason: this call ends
+    another holder's live lease and resolves the item, so nothing the
+    calling process's environment controls may change where it goes or
+    whose identity it uses. `tok` is required rather than defaulted from
+    `token()` — the caller (bosun_merge_reconcile.py) holds its own
+    narrowly-scoped credential and must never fall back to the shared
+    agent-platform token, which does not carry `item.merge_reconcile`."""
+    payload = {"pr_url": pr_url, "merge_commit_sha": merge_commit_sha, "merged_at": merged_at,
+              "merged_by": merged_by, "owner": owner}
+    try:
+        req = urllib.request.Request(
+            vault_plane.fixed_library_url(
+                f"/items/{urllib.parse.quote(item_id, safe='')}/merge-reconcile"),
+            data=json.dumps(payload).encode("utf-8"),
+            headers=vault_plane.library_headers(token=tok, json_body=True),
+            method="POST")
+        with pinned_opener().open(req, timeout=timeout) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+            return {"status": "ok", "item": body}
+    except urllib.error.HTTPError as e:
+        try:
+            err_body = json.loads(e.read().decode("utf-8"))
+        except Exception:
+            err_body = {}
+        if e.code == 409 and isinstance(err_body, dict):
+            if err_body.get("reason") == "held":
+                return {"status": "held", "lease": err_body.get("lease"), "error": err_body}
+            if err_body.get("reason") == "blocked":
+                return {"status": "blocked", "prerequisites": err_body.get("prerequisites"),
+                       "error": err_body}
+            if isinstance(err_body.get("error"), str) and err_body["error"].startswith("already "):
+                return {"status": "already_fixed", "error": err_body}
+        return {"status": f"error:{e.code}", "error": err_body or str(e)}
+    except Exception as e:
+        return {"status": f"error:{e.__class__.__name__}", "error": str(e)}
 
 
 def _issue_path(issue_id: str, action: str) -> str:
@@ -217,9 +277,9 @@ def get_item_from_default_library(issue_id: str, *, tok: str | None = None,
     `agentctl spawn --issue` lets this read's result exempt a dispatch from the
     origin refusal, so NOTHING the dispatching process controls may change where
     the request goes, what it trusts, or whose identity it uses. That rules out
-    `vault_plane.url()` (`LIBRARY_BASE_URL`, `VAULTS_ON_LIBRARY`,
-    `ORIENT_BASE_URL`), the process-wide opener (its stock ProxyHandler honours
-    `http_proxy` and friends), and `signal_client.token()` (which prefers
+    `vault_plane.url()` (`LIBRARY_BASE_URL`, `VAULTS_ON_LIBRARY`), the
+    process-wide opener (its stock ProxyHandler honours `http_proxy` and
+    friends), and `signal_client.token()` (which prefers
     `AGENT_SIGNAL_TOKEN`). The route is the Library's `/items/{id}` and the
     request carries the `Library-Protocol` header."""
     # The Bosun's token FILE, read directly: `token()` prefers the
@@ -534,6 +594,14 @@ def list_issues_by_state(state: str, product: str | None = None, tok: str | None
                 payload = json.loads(resp.read().decode("utf-8"))
         except Exception as e:
             raise IssueQueueUnavailable(f"could not read the issue queue: {e}") from e
+        # `payload.get` below assumes a dict — a 200 whose body is valid JSON
+        # but not an object (a list, a string, a number) would otherwise
+        # raise AttributeError straight out of this call rather than the
+        # IssueQueueUnavailable this function's own docstring promises on
+        # every failure (round 2 of #1158, reviewer finding 1).
+        if not isinstance(payload, dict):
+            raise IssueQueueUnavailable(
+                f"issue queue returned a non-object body: {payload!r:.200}")
         items = payload.get("items")
         if not isinstance(items, list):
             raise IssueQueueUnavailable(f"issue queue returned no items list: {payload!r:.200}")
@@ -774,6 +842,162 @@ def list_ledger_entries(*, epic_id: str | None = None, item_id: str | None = Non
     raise IssueQueueUnavailable(
         f"ledger entries still report more after {_MAX_PAGES} pages ({len(out)} entries); "
         "refusing to keep paging")
+
+
+def list_leases(state: str = "all", tok: str | None = None) -> list[dict[str, Any]]:
+    """Every lease in `state` (`GET /leases`; `bin/mcp-ops-server`'s own
+    `lease_list`). `state="all"` includes released and dead leases, which is
+    where Goal 4's history lives (`keel_goals.wip_report`) — `state="live"`
+    (`_release_run_leases`'s own use) would see only what is held right now.
+
+    Follows pagination to the end, passing `limit=200` explicitly the way
+    `/lease-refusals` is read (`platform/contracts/library-protocol` §3.7),
+    the same shape `list_ledger_entries` already follows and for the same
+    reason: a Goal 4 reading that read only the first page would report
+    fewer root items ever held than the lease table actually records.
+
+    RAISES IssueQueueUnavailable on any failure, the same posture as
+    `list_issues_by_state`: a caller building a reading from this cannot
+    tell an empty lease table from an unreachable Library, and reporting a
+    quiet one while blind is worse than refusing to report at all."""
+    tok = tok or token()
+    if not tok:
+        raise IssueQueueUnavailable("no ops API token available")
+    out: list[dict[str, Any]] = []
+    offset = 0
+    for _ in range(_MAX_PAGES):
+        url = vault_plane.url(
+            f"/api/leases?state={urllib.parse.quote(state, safe='')}"
+            f"&limit=200&offset={offset}")
+        try:
+            req = urllib.request.Request(url, headers=vault_plane.headers(token=tok))
+            with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+        except Exception as e:
+            raise IssueQueueUnavailable(f"could not read leases: {e}") from e
+        if not isinstance(payload, dict):
+            raise IssueQueueUnavailable(
+                f"lease list returned a non-object body: {payload!r:.200}")
+        leases = payload.get("leases")
+        if not isinstance(leases, list):
+            raise IssueQueueUnavailable(
+                f"lease list returned no leases list: {payload!r:.200}")
+        out.extend(leases)
+        if not payload.get("truncated") or not leases:
+            return out
+        offset += len(leases)
+    raise IssueQueueUnavailable(
+        f"lease list still reports more after {_MAX_PAGES} pages ({len(out)} leases); "
+        "refusing to keep paging")
+
+
+def list_lease_refusals(tok: str | None = None) -> list[dict[str, Any]]:
+    """Every recorded lease refusal, newest first (`GET /lease-refusals`,
+    `platform/contracts/library-protocol` §3.7 — item.read; `limit` 50 by
+    default and 200 at most, `offset` up to 10,000). Goal 1's own data
+    source (`keel_goals.churn_report`): each row carries `actor`, `at`,
+    `blocking_holder`, `blocking_lease_id`, `blocking_root_id`,
+    `blocking_taken_for`, `blocks_by`, `id`, `product`, `requested_item_id`
+    and `requester`.
+
+    Follows pagination to the end, passing `limit=200` explicitly — the
+    same shape `list_leases` already follows for this exact route (its own
+    comment named `/lease-refusals` before this client existed) and for
+    the same reason: a churn reading that read only the first page would
+    report fewer refusals than the Library actually recorded.
+
+    RAISES IssueQueueUnavailable on any failure, the same posture as
+    `list_leases`: a caller building Goal 1's reading from this cannot
+    tell an empty refusal table from an unreachable Library, and reporting
+    a quiet one while blind is worse than refusing to report at all."""
+    tok = tok or token()
+    if not tok:
+        raise IssueQueueUnavailable("no ops API token available")
+    out: list[dict[str, Any]] = []
+    offset = 0
+    for _ in range(_MAX_PAGES):
+        url = vault_plane.url(f"/api/lease-refusals?limit=200&offset={offset}")
+        try:
+            req = urllib.request.Request(url, headers=vault_plane.headers(token=tok))
+            with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+        except Exception as e:
+            raise IssueQueueUnavailable(f"could not read lease refusals: {e}") from e
+        if not isinstance(payload, dict):
+            raise IssueQueueUnavailable(
+                f"lease refusals returned a non-object body: {payload!r:.200}")
+        refusals = payload.get("refusals")
+        if not isinstance(refusals, list):
+            raise IssueQueueUnavailable(
+                f"lease refusals returned no refusals list: {payload!r:.200}")
+        out.extend(refusals)
+        if not payload.get("truncated") or not refusals:
+            return out
+        offset += len(refusals)
+    raise IssueQueueUnavailable(
+        f"lease refusals still report more after {_MAX_PAGES} pages ({len(out)} refusals); "
+        "refusing to keep paging")
+
+
+def get_runs_view(tok: str | None = None) -> dict[str, Any]:
+    """The Library's forwarded view of the Bosun's run register (`GET
+    /runs`, `platform/contracts/library-protocol` §3.7 — item.read; no
+    pagination, no parameters). Goal 3's crew-view layer
+    (`keel_goals.transparency_report`'s own `runs_view` argument): the body
+    carries `runs`, `available`, `reason`, `generated_at` and
+    `stale_after_seconds`. A run carries `run_id`, `agent`, `task`,
+    `started_at`, `repo`, `worktree`, `pid`, `parent_run` and `holds` (the
+    item its live lease is rooted at, or null).
+
+    RAISES IssueQueueUnavailable on a transport failure or a malformed
+    body — the same posture as every other reader in this module. A 200
+    whose `available` is `false` is NOT one of those: §3.7 documents that
+    answer for "the registry cannot be read" or "the register cannot be
+    reached", a fact about the Bosun's own register rather than about this
+    read, so it is returned as-is for the caller to act on
+    (`keel_goals.transparency_report` reports "cannot be measured" rather
+    than an empty sample)."""
+    tok = tok or token()
+    if not tok:
+        raise IssueQueueUnavailable("no ops API token available")
+    url = vault_plane.url("/api/runs")
+    try:
+        req = urllib.request.Request(url, headers=vault_plane.headers(token=tok))
+        with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        raise IssueQueueUnavailable(f"could not read the run view: {e}") from e
+    if not isinstance(payload, dict) or not isinstance(payload.get("runs"), list):
+        raise IssueQueueUnavailable(f"run view returned no runs list: {payload!r:.200}")
+    return payload
+
+
+def get_sessions_view(tok: str | None = None) -> dict[str, Any]:
+    """The Library's forwarded view of the Bosun's co-session register
+    (`GET /sessions`, `platform/contracts/library-protocol` §3.7 —
+    item.read; no pagination, no parameters). Goal 3's crew-view layer
+    (`keel_goals.transparency_report`'s own `sessions_view` argument): the
+    body carries `sessions`, `available`, `reason` and `generated_at`. A
+    session carries `session`, `crew`, `state`, `alive`, `progressing`,
+    `last_event_age`, `ctx_pct`, `agent_run_count` and `working_on` (an
+    object of `text`, `age`, `since` and `stale`).
+
+    RAISES IssueQueueUnavailable on a transport failure or a malformed
+    body — see `get_runs_view`'s own docstring for why a 200 with
+    `available: false` is NOT one of those."""
+    tok = tok or token()
+    if not tok:
+        raise IssueQueueUnavailable("no ops API token available")
+    url = vault_plane.url("/api/sessions")
+    try:
+        req = urllib.request.Request(url, headers=vault_plane.headers(token=tok))
+        with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        raise IssueQueueUnavailable(f"could not read the session view: {e}") from e
+    if not isinstance(payload, dict) or not isinstance(payload.get("sessions"), list):
+        raise IssueQueueUnavailable(f"session view returned no sessions list: {payload!r:.200}")
+    return payload
 
 
 def list_claimable_issues(product: str | None = None,

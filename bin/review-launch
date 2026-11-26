@@ -12,7 +12,7 @@ As root: mints a read-only installation token from the approver App's key
 both to the run directory as files. Builds the session's persona and task
 itself (`review_launch.build_prompt`) from what it just fetched — nothing
 here comes from this process's own argv, environment or inherited stdin —
-and runs it as the `reviewers` account (`ClaudeSession`, below) from a
+and runs it as the RESOLVED reviewers account (`ClaudeSession`, below) from a
 fresh, per-run `CLAUDE_CONFIG_DIR` with `--setting-sources user`, so a PR
 that ships a `SessionStart` hook cannot run it. Reads the session's verdict
 back from ITS OWN stdout (round 4 of #732, finding 2 — never a file under
@@ -21,6 +21,36 @@ that session itself exited 0, re-reads the PR's current base, mints a
 write-scoped token, posts the PR comment and (only when the base was `main`
 at both fetch and post) the `builder/review/<role>` check, and revokes both
 tokens.
+
+CQ·665 (the Bosun's half of Shipwright's CQ·92; comment 6952's agreed
+format) GIVES EACH ENTITY ITS OWN ACCOUNT PAIR: Builder 0.8.0 lets an install
+list several entities in `/opt/builder/install.json`, each with its own
+`<entity>-agents`/`<entity>-reviewers` accounts and reviewers Claude token
+path. `RL.resolve_accounts` finds the entity owning `--repo` (from the SAME
+registry document `main` already fetched once for CQ·563) and resolves its
+account pair from `INSTALL_JSON_PATH`; `main`, below, refuses the launch —
+before any key is read — when that resolution fails, OR when the sudo
+caller's OWN account (`_caller_account`, resolved from `SUDO_UID`, never
+argv or this process's environment) is not that entity's `agents` account.
+`session_factory`/`run_dir_for`, below, are what let `RL.main` build the
+reviewer session and place its run directory under the RESOLVED reviewers
+account only once every refusal has already passed, rather than the single,
+hardcoded `reviewers` account and fixed token path this launcher used before.
+
+A SEPARATE CQ·665 FOLLOW-UP FIXES WHERE *THIS PROCESS'S OWN* REGISTRY-READER
+CREDENTIAL COMES FROM. `main`, below, fetches the project registry through
+`projects.raw_document()` before any of the above runs — a real three-
+account install found this failing closed with "no registry token", because
+`projects._registry_token()`'s plain env-then-`Path.home()` order resolves
+`Path.home()` to THIS (root) process's own home (`/var/root`, `_ROOT_ENV`
+above), and no install writes a credential there. `REGISTRY_TOKEN_PATH`,
+below, is the fixed, root-owned path an install's own separate delivery
+step writes this credential to instead; `RL.main`'s `registry_token_path`
+parameter sets it on `projects.REGISTRY_TOKEN_PATH_OVERRIDE` immediately
+before that one `raw_document()` call, so this one caller reads it from
+there — never from an environment variable, and never changing where any
+OTHER reader of `projects._registry_token` (`bin/ci-result-capture`
+included) looks.
 
 ALL ORCHESTRATION LOGIC IS IN `review_launch.py` (`lib/agent-platform/`).
 This file supplies the real GitHub calls, the real key path and a real
@@ -99,6 +129,16 @@ from pathlib import Path
 # ENTIRE ENVIRONMENT IS REPLACED BEFORE ANYTHING ELSE IMPORTS".
 _ROOT_ENV = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": "/var/root"}
 
+# CQ·665: captured BEFORE `os.environ.clear()` below, since nothing later in
+# this process's life can recover a variable that clear() already dropped.
+# `sudo`'s `env_reset` (kept — see the module docstring's shebang/environment
+# notes) sets this to the CALLING user's uid; it is the only way this process
+# can learn who actually invoked `sudo` rather than trusting a name the
+# caller could spell however it likes (argv, the rest of the environment).
+# `_caller_account`, below, resolves it to an account name; never read again
+# after this line.
+_SUDO_UID_RAW = os.environ.get("SUDO_UID")
+
 if __name__ == "__main__":
     os.environ.clear()
     os.environ.update(_ROOT_ENV)
@@ -106,8 +146,6 @@ if __name__ == "__main__":
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib" / "agent-platform"))
 
 import review_launch as RL  # noqa: E402
-
-OWNER = "convivy"
 
 # `/opt/builder` is root-owned and fixed (platform/specs/builder-runs-as-two-
 # accounts Handoff: "Root-owned tree /opt/builder"), never home-relative: this
@@ -120,14 +158,42 @@ OWNER = "convivy"
 # home-relative because the `agents` account's own key lives under its home.
 KEY_PATH = Path("/opt/builder/etc/approver-app.pem")
 
-# The reviewers' own Claude token (platform/specs/builder-runs-as-two-accounts
-# Handoff: "root-owned, exported only into the session").
-CLAUDE_TOKEN_PATH = Path("/opt/builder/etc/reviewers-claude-token")
+# issue_01M88B9M7CTPZ8G7Q58301QB2W: the approver App's own numeric id,
+# written root-owned mode 600 by Shipwright's `github-gate --place-key`
+# once GitHub has vouched for the key at `KEY_PATH` — same root-owned-
+# fixed-path reasoning as `KEY_PATH` just above. Passed into
+# `RL.read_approver_app_id`, below, so a test can point it at a fixture
+# file instead; that function refuses before `RL.ProductionGate` is ever
+# constructed, which used to take a hardcoded `"0"` here instead.
+APPROVER_APP_ID_PATH = Path("/opt/builder/etc/approver-app-id")
 
-# The account the reviewer session runs as (platform/decisions/0090's second
-# account). Round 2 of #732, finding 2: `ClaudeSession` below drops to this
-# account before `claude -p` ever starts — this script itself runs as root
-# (from `sudo`), but nothing a reviewer session does should.
+# CQ·665: the install's entities and (on a multi-entity install) its account
+# map, same root-owned-fixed-path reasoning as `KEY_PATH` just above — never
+# home-relative, never an environment override. Passed into
+# `RL.resolve_accounts` the same way `KEY_PATH` is passed into
+# `RL.ProductionGate`, so a test can point it at a fixture file instead.
+INSTALL_JSON_PATH = Path("/opt/builder/install.json")
+
+# CQ·665 follow-up: the registry-reader credential this (root) process sends
+# the Library for `GET /registry` — `projects._registry_token()`'s plain
+# env-then-`Path.home()` order has nowhere to find it here, since this
+# process's own `HOME` is `/var/root` (`_ROOT_ENV`, above) and no install
+# writes a credential there for root. Same root-owned-fixed-path reasoning
+# as `KEY_PATH`/`INSTALL_JSON_PATH`: never home-relative, never an
+# environment override. The installer delivers this file separately; this
+# constant does not create it. Passed into `RL.main` as `registry_token_path`,
+# which sets it on `projects.REGISTRY_TOKEN_PATH_OVERRIDE` immediately before
+# its one `projects.raw_document()` call — see that function's own docstring.
+REGISTRY_TOKEN_PATH = Path("/opt/builder/etc/registry-reader-token")
+
+# The account a reviewer session runs as when `RL.resolve_accounts` falls
+# back to the pre-CQ·665, one-entity shape (platform/decisions/0090's second
+# account; `RL._SINGLE_ENTITY_REVIEWERS_ACCOUNT` carries the same literal).
+# `ClaudeSession` below drops to the RESOLVED account `main` hands
+# `session_factory` before `claude -p` ever starts — this script itself
+# runs as root (from `sudo`), but nothing a reviewer session does should —
+# this is ONLY `ClaudeSession.__init__`'s default, for a caller (every test
+# in `tests/test_review_launch_bin.py`) that never passes `account=` at all.
 REVIEWERS_ACCOUNT = "reviewers"
 
 # How much of the session's stdout `ClaudeSession.run` asks the pipe for in
@@ -136,6 +202,35 @@ REVIEWERS_ACCOUNT = "reviewers"
 # the final request to just enough to detect an overflow by one byte,
 # rather than always asking for a full chunk past the cap.
 _READ_CHUNK = 65536
+
+
+class CallerUnresolved(Exception):
+    """Why the sudo caller's own account could not be resolved — refused,
+    naming the problem, before anything else runs (CQ·665)."""
+
+
+def _caller_account(sudo_uid: "str | None", *, getpwuid=pwd.getpwuid) -> str:
+    """The sudo caller's account name, resolved from `sudo_uid` (`_SUDO_UID_
+    RAW`, captured above BEFORE `os.environ.clear()` ran) via `getpwuid` —
+    never from argv or any other variable in this process's own environment,
+    both of which the caller controls. `RL.main` checks the returned name
+    against the resolved entity's `agents` account (CQ·665, point 4); this
+    function only resolves who is asking, nothing about whether they are
+    allowed to.
+
+    Raises `CallerUnresolved`, naming the problem, when `sudo_uid` is
+    missing, is not a base-10 non-negative integer (`str.isdigit()` already
+    refuses a leading `-`, which `int()` alone would accept), or does not
+    resolve to a known account. `getpwuid` is injected, defaulting to the
+    real `pwd.getpwuid`, so a test can fake the account without a real uid
+    on the machine running it — see `tests/test_review_launch_bin.py`."""
+    if sudo_uid is None or not sudo_uid.isdigit():
+        raise CallerUnresolved(f"SUDO_UID must be a non-negative integer, got {sudo_uid!r}")
+    try:
+        pwent = getpwuid(int(sudo_uid))
+    except KeyError as e:
+        raise CallerUnresolved(f"SUDO_UID {sudo_uid!r} names no account") from e
+    return pwent.pw_name
 
 
 def _readable(stream, timeout: float) -> bool:
@@ -248,10 +343,13 @@ def _handle_terminate(signum, frame):  # noqa: ARG001 — frame unused; signal.s
 
 class ClaudeSession:
     """The real reviewer session. Round 2 of #732, finding 2: constructed as
-    root, but `run` drops to `REVIEWERS_ACCOUNT` before `claude -p` ever
-    starts, and `home()` reads that account's OWN passwd entry rather than
-    this (root) process's `$HOME` or `os.path.expanduser("~")`, either of
-    which would answer root's home instead. `stdin=subprocess.DEVNULL`
+    root, but `run` drops to `self._account` (CQ·665: the RESOLVED reviewers
+    account `main`'s `session_factory` passes as `account=`, defaulting to
+    `REVIEWERS_ACCOUNT` only for a caller — every test in `tests/test_review_
+    launch_bin.py` — that never passes one) before `claude -p` ever starts,
+    and `home()` reads that account's OWN passwd entry rather than this
+    (root) process's `$HOME` or `os.path.expanduser("~")`, either of which
+    would answer root's home instead. `stdin=subprocess.DEVNULL`
     (finding 1) is what stops the session from inheriting whatever is
     sitting on the sudo caller's own stdin — `review_launch.build_prompt`
     already supplies the session's entire task as the command's final
@@ -281,7 +379,8 @@ class ClaudeSession:
     a root-owned file into it, or renaming the whole directory away and
     leaving a symlink at its old name) needed in the first place.
     `review_launch.prepare_run_dir` now creates AND owns every entry the
-    session needs — `pr.json`, `diff.patch`, `worktree/`, `claude/` — itself,
+    session needs — `inputs/` (holding `pr.json`, `diff.patch` and
+    `registry.json`), `worktree/`, `claude/` — itself,
     by file descriptor, before `RL.main` ever calls this method, and leaves
     the run directory itself root-owned and non-writable by anyone else (see
     `prepare_run_dir`'s own docstring). `run` below creates nothing and
@@ -604,6 +703,25 @@ class ClaudeSession:
         return proc.returncode, RL.extract_verdict(b"".join(chunks), max_bytes=max_bytes)
 
 
+def _build_gate() -> "RL.ProductionGate":
+    """The approver App id and owner (issue_01M88B9M7CTPZ8G7Q58301QB2W),
+    read from the install — `APPROVER_APP_ID_PATH` and `INSTALL_JSON_PATH`'s
+    own `org` key — and used to construct `RL.ProductionGate`. Factored out
+    of `main` so a test can call this alone, without also installing
+    `main`'s own process-wide signal handlers or resolving a real sudo
+    caller.
+
+    Raises `RL.LaunchRefused`, naming the file, before any JWT is signed or
+    GitHub call made — `main` catches it the same way it catches
+    `CallerUnresolved`. At main bc66364e6, this read `app_id=RL.
+    APPROVER_APP_ID` (a hardcoded `"0"`) and `owner=OWNER` (a hardcoded
+    `"convivy"`) instead; neither constant exists any more."""
+    approver_app_id = RL.read_approver_app_id(APPROVER_APP_ID_PATH)
+    owner = RL.read_owner(INSTALL_JSON_PATH)
+    return RL.ProductionGate(key_path=KEY_PATH, app_id=approver_app_id, owner=owner,
+                             opener=urllib.request.urlopen)
+
+
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     # Round 7 of #732, finding 3: `agentctl kill` reaches this process as a
@@ -624,19 +742,50 @@ def main(argv=None) -> int:
     # close a cleanup gap SIGINT already had.
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(sig, _handle_terminate)
-    gate = RL.ProductionGate(key_path=KEY_PATH, app_id=RL.APPROVER_APP_ID, owner=OWNER,
-                             opener=urllib.request.urlopen)
-    session = ClaudeSession(oauth_token_path=CLAUDE_TOKEN_PATH)
-    # Run directories live under the `reviewers` account's OWN home
-    # (platform/specs/builder-runs-as-two-accounts Handoff: "Session start:
-    # CLAUDE_CONFIG_DIR=<REVIEWERS_ACCOUNT's home>/runs/<run-id>/claude"), never under
-    # the root-owned `/opt/builder` tree — `review_launch.prepare_run_dir`
-    # chowns `pr.json`/`diff.patch`/`worktree/`/`claude/` to that account
-    # (never the run directory itself — round 4 of #732, finding 1) once
-    # `ClaudeSession.owner()` tells it who to chown them to.
+
+    # CQ·665, point 1: resolved from `SUDO_UID` (captured before the
+    # environment was cleared at import), never from argv or this process's
+    # own (now root-fixed) environment. Refused here, before the approver
+    # key is read or the registry is even fetched, the same way a malformed
+    # `--repo`/`--pr`/`--role`/`--run-id` already is.
     try:
-        return RL.main(argv, gate=gate, session=session,
-                       run_dir_for=lambda run_id: session.home() / "runs" / run_id)
+        caller_account = _caller_account(_SUDO_UID_RAW)
+    except CallerUnresolved as e:
+        print(f"review-launch: {e}", file=sys.stderr)
+        return 2
+
+    try:
+        gate = _build_gate()
+    except RL.LaunchRefused as e:
+        print(f"review-launch: {e}", file=sys.stderr)
+        return 2
+
+    def session_factory(*, account: str, oauth_token_path: Path) -> "ClaudeSession":
+        # CQ·665: `RL.main` calls this only after every refusal — the
+        # entity/account resolution and the caller check included — has
+        # already passed, with the RESOLVED reviewers account and token
+        # path, never a hardcoded one.
+        return ClaudeSession(oauth_token_path=oauth_token_path, account=account)
+
+    def run_dir_for(account: str, run_id: str) -> Path:
+        # Run directories live under the RESOLVED reviewers account's OWN
+        # home (platform/specs/builder-runs-as-two-accounts Handoff:
+        # "Session start: CLAUDE_CONFIG_DIR=<reviewers account's home>/runs/
+        # <run-id>/claude"), never under the root-owned `/opt/builder` tree
+        # or a fixed account name (CQ·665) — `review_launch.prepare_run_dir`
+        # chowns `inputs/`/`worktree/`/`claude/` to that account
+        # (never the run directory itself — round 4 of #732, finding 1) once
+        # `ClaudeSession.owner()` tells it who to chown them to. Looked up by
+        # name directly, rather than through the `session_factory` above, so
+        # this run's own reuse check (`RL.main`, before any key is read)
+        # never has to construct a session first.
+        return Path(pwd.getpwnam(account).pw_dir) / "runs" / run_id
+
+    try:
+        return RL.main(argv, gate=gate, session_factory=session_factory,
+                       run_dir_for=run_dir_for, caller_account=caller_account,
+                       install_json_path=INSTALL_JSON_PATH,
+                       registry_token_path=REGISTRY_TOKEN_PATH)
     except _Terminated as e:
         # The process-group kill and any token revocation already ran, via
         # the `finally` blocks the exception unwound through on its way

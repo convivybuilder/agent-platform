@@ -18,6 +18,7 @@ import agent_policy as AP
 import docs_merge as DM
 import kb_merge as KM
 import review_protocol as RP
+from mint_token_lifecycle import RevocationLedger
 
 HEAD = "a" * 40
 REPOS = ("acme/docs-repo",)
@@ -349,6 +350,136 @@ def test_repo_root_uses_the_worktrees_layout(monkeypatch, tmp_path):
 ])
 def test_valid_repo_shape(repo, ok):
     assert DM.valid_repo_shape(repo) is ok
+
+
+# --- fetch_pr_and_main: the GitHub credential seam (E10 S10a, platform/specs/
+# github-credential-seam) — authenticates with a minted convivy-bosun read
+# token rather than this process's own ambient ssh key or `gh` login --------
+
+
+def _bare_origin_checkout(tmp_path):
+    """A bare `origin`, a checkout cloned from it, and PR #42's own head
+    pushed to `refs/pull/42/head` (GitHub's own ref) — everything
+    `fetch_pr_and_main`'s two fetches need present on `origin`."""
+    import subprocess
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+    seed = tmp_path / "seed"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(seed)], check=True)
+    subprocess.run(["git", "-C", str(seed), "-c", "user.email=t@t.example",
+                    "-c", "user.name=t", "commit", "--allow-empty", "-qm", "c1"], check=True)
+    subprocess.run(["git", "-C", str(seed), "push", "-q", str(origin), "main"], check=True)
+    subprocess.run(["git", "-C", str(seed), "push", "-q", str(origin),
+                    "HEAD:refs/pull/42/head"], check=True)
+    checkout = tmp_path / "checkout"
+    subprocess.run(["git", "clone", "-q", str(origin), str(checkout)], check=True)
+    return checkout
+
+
+def test_fetch_pr_and_main_carries_the_minted_tokens_header_in_git_config_not_argv(
+        tmp_path, monkeypatch):
+    """Drives the real `GA.run_git_config_pairs` (only `GA.installed_app` and
+    `GA.mint_token` are stubbed): each fetch gets the minted token's
+    extraHeader and an empty credential.helper in `GIT_CONFIG_*`, and the
+    token never appears in argv.
+
+    The stubbed `mint_token` revokes its token the instant the `with` block
+    that yielded it exits; `fake_run` asserts the token it was handed is
+    still live, catching a fetch that ran after that block had already
+    closed (PR #1254's `publish_scan` shape)."""
+    import base64
+    import subprocess
+
+    checkout = _bare_origin_checkout(tmp_path)
+    # `_git` strips every ambient GIT_* variable, including this sandbox's own
+    # GIT_CONFIG_GLOBAL=/dev/null — without a HOME of its own, git would then
+    # read the real ~/.gitconfig, which this sandbox denies.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(
+        DM.GA, "installed_app",
+        lambda: DM.GA.InstalledApp(app_id="1", key_path=tmp_path / "x.pem", slug=None))
+
+    ledger = RevocationLedger()
+
+    def _check(repo_slug, verb):
+        assert repo_slug == "acme/docs-repo"
+        assert verb == "read"
+
+    monkeypatch.setattr(DM.GA, "mint_token",
+                        ledger.mint_token_stub(token="ghs_minted_token", check=_check))
+
+    captured: list = []
+    real_run = subprocess.run
+
+    def fake_run(argv, **kwargs):
+        if "fetch" in argv:
+            env = kwargs.get("env") or {}
+            pairs = {
+                env[k]: env[f"GIT_CONFIG_VALUE_{k.rsplit('_', 1)[-1]}"]
+                for k in env if k.startswith("GIT_CONFIG_KEY_")
+            }
+            header_key = "http.https://github.com/acme/docs-repo.git.extraHeader"
+            basic = pairs[header_key].rsplit(" ", 1)[-1]
+            token = base64.b64decode(basic).decode().split(":", 1)[-1]
+            ledger.assert_live(token)
+            captured.append((list(argv), env))
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(DM.subprocess, "run", fake_run)
+
+    problem = DM.fetch_pr_and_main(checkout, 42, "acme/docs-repo")
+    assert problem is None
+    assert len(captured) == 2
+    for argv, env in captured:
+        assert "ghs_minted_token" not in argv
+        pairs = {
+            env[k]: env[f"GIT_CONFIG_VALUE_{k.rsplit('_', 1)[-1]}"]
+            for k in env if k.startswith("GIT_CONFIG_KEY_")
+        }
+        assert pairs.get("credential.helper") == ""
+        header_key = "http.https://github.com/acme/docs-repo.git.extraHeader"
+        assert header_key in pairs
+        basic = pairs[header_key].rsplit(" ", 1)[-1]
+        assert base64.b64decode(basic).decode() == "x-access-token:ghs_minted_token"
+
+
+def test_fetch_pr_and_main_a_failed_mint_fetches_nothing(tmp_path, monkeypatch):
+    """A failed mint never falls back to the ambient ssh key or `gh` login: no
+    `git fetch` runs, and the refusal names the mint failure in the same
+    shape as any other failed fetch."""
+    import subprocess
+    from contextlib import contextmanager
+
+    checkout = _bare_origin_checkout(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(
+        DM.GA, "installed_app",
+        lambda: DM.GA.InstalledApp(app_id="1", key_path=tmp_path / "x.pem", slug=None))
+
+    @contextmanager
+    def failing_mint_token(repo_slug, verb, *, key_path, app_id,
+                           label="the install's GitHub App", opener=None):
+        raise DM.GA.Unreadable("no App key configured at .../app.pem")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(DM.GA, "mint_token", failing_mint_token)
+
+    calls: list = []
+    real_run = subprocess.run
+
+    def fake_run(argv, **kwargs):
+        if "fetch" in argv:
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(DM.subprocess, "run", fake_run)
+
+    problem = DM.fetch_pr_and_main(checkout, 42, "acme/docs-repo")
+    assert problem is not None
+    assert "cannot mint a read-only GitHub token" in problem
+    assert calls == []
 
 
 # --- the credential: installation_for, merge_token, merge_pr ------------------

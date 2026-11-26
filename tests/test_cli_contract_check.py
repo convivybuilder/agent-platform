@@ -68,9 +68,9 @@ def _subprocess_env() -> dict:
     on a machine that holds one, sending `--no-slack` breaches into finch's and
     beacon's live signal streams on every test run. AGENT_SIGNAL_TOKEN is stripped and
     HOME is repointed at an empty directory so neither source can resolve to a
-    real credential; VAULTS_ON_LIBRARY/LIBRARY_BASE_URL/ORIENT_BASE_URL are
-    stripped too, as defense in depth, so even a would-be post has nowhere real
-    to go. A missing credential makes signal_client.post_alert return
+    real credential; VAULTS_ON_LIBRARY/LIBRARY_BASE_URL are stripped too, as
+    defense in depth, so even a would-be post has nowhere real to go. A
+    missing credential makes signal_client.post_alert return
     "skip" before any network call, so detection and reporting on
     stdout/stderr are unaffected.
 
@@ -87,8 +87,7 @@ def _subprocess_env() -> dict:
     lib = str(REPO / "lib" / "agent-platform")
     existing = env.get("PYTHONPATH")
     env["PYTHONPATH"] = f"{lib}{os.pathsep}{existing}" if existing else lib
-    for var in ("AGENT_SIGNAL_TOKEN", "VAULTS_ON_LIBRARY", "LIBRARY_BASE_URL",
-                "ORIENT_BASE_URL"):
+    for var in ("AGENT_SIGNAL_TOKEN", "VAULTS_ON_LIBRARY", "LIBRARY_BASE_URL"):
         env.pop(var, None)
     env["HOME"] = _FAKE_HOME
     env["PROJECTS_JSON"] = str(REPO / "tests" / "fixtures" / "rich_registry.json")
@@ -476,7 +475,6 @@ def test_breach_never_posts_even_with_a_parent_token(setup, monkeypatch):
         monkeypatch.setenv("AGENT_SIGNAL_TOKEN", "fake-token-for-test")
         monkeypatch.setenv("VAULTS_ON_LIBRARY", "1")
         monkeypatch.setenv("LIBRARY_BASE_URL", stub_url)
-        monkeypatch.setenv("ORIENT_BASE_URL", stub_url)
 
         convivy_root = pathlib.Path(setup["convivy_root"])
         finch = convivy_root / "finch"

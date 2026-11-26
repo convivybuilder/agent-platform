@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -230,6 +231,40 @@ def test_pane_pids_sees_every_window_not_only_the_active_one(TT, monkeypatch):
     assert TT.panes("twowin") == [("%1", 111), ("%2", 222)]
 
 
+# MARK: - all_panes: one `list-panes -a` for every session at once
+# (issue_01M7GGWPY0469DPG7W25FM215T)
+
+
+def test_all_panes_groups_by_session_from_one_list_panes_a_call(TT, monkeypatch):
+    seen = []
+
+    def fake(argv, stdin=None):
+        seen.append(argv)
+        return "deck|%1|111\ndeck|%2|222\ngalley|%9|999\n"
+    monkeypatch.setattr(TT, "_run", fake)
+
+    got = TT.all_panes()
+
+    assert got == {"deck": [("%1", 111), ("%2", 222)], "galley": [("%9", 999)]}
+    assert seen == [["tmux", "list-panes", "-a", "-F",
+                     "#{session_name}|#{pane_id}|#{pane_pid}"]]
+
+
+def test_all_panes_skips_a_malformed_line(TT, monkeypatch):
+    monkeypatch.setattr(TT, "_run", lambda argv, stdin=None: (
+        "deck|%1|111\n"
+        "not|enough\n"
+        "deck|notapane|222\n"
+        "deck|%3|notadigit\n"
+    ))
+    assert TT.all_panes() == {"deck": [("%1", 111)]}
+
+
+def test_all_panes_is_empty_when_the_tmux_call_itself_fails(TT, monkeypatch):
+    monkeypatch.setattr(TT, "_run", lambda argv, stdin=None: None)
+    assert TT.all_panes() == {}
+
+
 # MARK: - client_table: one `list-clients` for the whole batch (CQ·521)
 
 
@@ -375,6 +410,109 @@ def test_children_survive_a_malformed_ps_line(TT, monkeypatch):
         TT, "_run",
         lambda argv, stdin=None: "?? ??\n200 100\nheader junk\n300 100\n")
     assert TT._children(100) == [200, 300]
+
+
+# MARK: - ProcessTable/process_table: one `ps` for the whole machine
+# (issue_01M7GGWPY0469DPG7W25FM215T)
+
+
+def test_process_table_builds_children_and_commands_from_one_ps_call(TT, monkeypatch):
+    seen = []
+
+    def fake(argv, stdin=None):
+        seen.append(argv)
+        if argv == ["ps", "-axo", "pid=,ppid=,command="]:
+            return "  100     1 /sbin/launchd\n  200   100 claude --resume x\n  300   100 rg foo\n"
+        if argv == ["ps", "-axo", "pid=,lstart="]:
+            return "200 Mon Jul 20 22:30:05 2026\n300 Mon Jul 20 22:30:06 2026\n"
+        return None
+    monkeypatch.setattr(TT, "_run", fake)
+
+    table = TT.process_table()
+
+    assert seen == [["ps", "-axo", "pid=,ppid=,command="], ["ps", "-axo", "pid=,lstart="]]
+    assert sorted(table.children_of(100)) == [200, 300]
+    assert table.children_of(200) == []
+    assert table.command_of(200) == "claude --resume x"
+    assert table.command_of(999) == ""
+    assert table.start_time_of(200) == datetime(2026, 7, 20, 22, 30, 5).astimezone()
+    assert table.start_time_of(999) is None
+
+
+def test_process_table_skips_a_malformed_line(TT, monkeypatch):
+    monkeypatch.setattr(
+        TT, "_run",
+        lambda argv, stdin=None: "?? ?? junk\n200 100 claude\nheader junk\n300 100 rg\n")
+    table = TT.process_table()
+    assert sorted(table.children_of(100)) == [200, 300]
+
+
+def test_process_table_is_empty_when_the_ps_call_itself_fails(TT, monkeypatch):
+    monkeypatch.setattr(TT, "_run", lambda argv, stdin=None: None)
+    table = TT.process_table()
+    assert table.children_of(100) == []
+    assert table.command_of(100) == ""
+    assert table.start_time_of(100) is None
+
+
+def test_process_table_start_times_skips_an_unparseable_line(TT, monkeypatch):
+    """One pid's unparseable `lstart` costs that pid its start time, not the
+    whole table — the same per-row degradation `process_table` already
+    applies to a malformed pid/ppid/command line."""
+    def fake(argv, stdin=None):
+        if argv == ["ps", "-axo", "pid=,ppid=,command="]:
+            return "200 100 claude\n300 100 rg\n"
+        if argv == ["ps", "-axo", "pid=,lstart="]:
+            return "200 not a date at all\n300 Mon Jul 20 22:30:06 2026\n??? junk\n"
+        return None
+    monkeypatch.setattr(TT, "_run", fake)
+
+    table = TT.process_table()
+
+    assert table.start_time_of(200) is None
+    assert table.start_time_of(300) == datetime(2026, 7, 20, 22, 30, 6).astimezone()
+
+
+def test_children_reads_a_given_process_table_without_shelling_out(TT, monkeypatch):
+    """AT MAIN (BEFORE THIS FIX) THIS TEST FAILS: `_children` took only a
+    `pid`, so passing a `process_table` raises `TypeError` — verified by
+    restoring the pre-fix module and running this test alone, which then
+    fails on that call rather than on the assertion below."""
+    def boom(argv, stdin=None):
+        raise AssertionError(f"_children must not shell out when given a process_table: {argv}")
+    monkeypatch.setattr(TT, "_run", boom)
+    table = TT.ProcessTable([(200, 100, "claude"), (300, 100, "rg")])
+    assert sorted(TT._children(100, table)) == [200, 300]
+
+
+def test_command_of_reads_a_given_process_table_without_shelling_out(TT, monkeypatch):
+    def boom(argv, stdin=None):
+        raise AssertionError(f"_command_of must not shell out when given a process_table: {argv}")
+    monkeypatch.setattr(TT, "_run", boom)
+    table = TT.ProcessTable([(200, 100, "claude --resume x")])
+    assert TT._command_of(200, table) == "claude --resume x"
+    assert TT._command_of(999, table) == ""
+
+
+def test_claude_pids_under_walks_a_given_process_table_with_no_subprocess_calls(TT, monkeypatch):
+    """AT MAIN (BEFORE THIS FIX) THIS TEST FAILS: `claude_pids_under` has no
+    `process_table` parameter at all, so this call raises `TypeError` —
+    verified by restoring the pre-fix module and running this test alone."""
+    calls = []
+    monkeypatch.setattr(TT, "_run", lambda argv, stdin=None: calls.append(argv) or None)
+    table = TT.ProcessTable([(200, 100, "/bin/zsh"), (300, 200, "claude --resume x")])
+
+    assert TT.claude_pids_under(100, process_table=table) == [300]
+    assert calls == []
+
+
+def test_claude_pids_for_pane_uses_a_given_process_table_with_no_subprocess_calls(TT, monkeypatch):
+    calls = []
+    monkeypatch.setattr(TT, "_run", lambda argv, stdin=None: calls.append(argv) or None)
+    table = TT.ProcessTable([(500, 1, "claude")])
+
+    assert TT.claude_pids_for_pane(500, process_table=table) == [500]
+    assert calls == []
 
 
 # MARK: - Finding claude in the pane's tree
@@ -599,6 +737,31 @@ def test_the_search_does_not_read_days_before_the_process_existed(TT, runs, monk
     assert TT.meta_for_pid(4242) is None
 
 
+def test_meta_for_pid_reads_the_start_time_from_a_given_process_table(TT, runs, monkeypatch):
+    """CQ·699 round 2, issue_01M7GGWPY0469DPG7W25FM215T's meta.json half:
+    `meta_for_pid` must use a given `process_table`'s own start time
+    instead of its per-pid `ps -o lstart=` fallback — with `TT._run` wired
+    to fail the test outright, the only way the search window below can
+    land on the right day at all is through the table.
+
+    AT THIS PR'S HEAD, BEFORE THIS COMMIT, THIS TEST FAILS: `meta_for_pid`
+    has no `process_table` parameter, so this call raises `TypeError`.
+    """
+    def boom(argv, stdin=None):
+        raise AssertionError(f"meta_for_pid must not shell out for a start "
+                              f"time when given a process_table: {argv}")
+    monkeypatch.setattr(TT, "_run", boom)
+
+    from datetime import date, timedelta
+    long_ago = date.today() - timedelta(days=TT.SEARCH_DAYS + 4)
+    runs(long_ago.isoformat(), "aaaaaaaa-1111", ppid=4242, transcript=Path("/tmp/a.jsonl"))
+    when = TT._parse_ps_lstart_full(long_ago.strftime("%a %b %d 22:30:05 %Y"))
+    table = TT.ProcessTable([], {4242: when})
+
+    assert TT.meta_for_pid(4242, process_table=table)["session_id"] == "aaaaaaaa-1111"
+    assert TT.meta_for_pid(9999, process_table=table) is None
+
+
 # MARK: - private-crew run dirs (agent-platform#421 / issue_01M0GVMBXCX10F0R3ZAGHGEKFZ)
 #
 # `session-event-log.py` routes a private crew's SessionStart/Stop identity
@@ -706,6 +869,115 @@ def test_the_same_session_found_twice_is_not_treated_as_a_collision(TT, runs, tm
     runs(yesterday, "bbbbbbbb-2222", ppid=4242, transcript=Path("/tmp/b.jsonl"))
 
     assert TT.meta_for_pid(4242)["session_id"] == "bbbbbbbb-2222"
+
+
+# MARK: - MetaIndex: the same answer, cached (issue_01M7GGWPY0469DPG7W25FM215T)
+#
+# `MetaIndex` exists to let several `meta_for_pid` calls in one request share
+# one glob-and-parse per day directory. Every case below proves the answer
+# with a shared index is identical to the answer with none — the cache must
+# change nothing about what `meta_for_pid` returns, in every shape its own
+# docstring enumerates: the start-date window, a record from an earlier
+# process that held this pid, a two-session_id collision, a malformed
+# record, and a private-crew run root.
+
+
+def test_meta_index_matches_the_start_date_window(TT, runs, monkeypatch):
+    """Same case as `test_a_session_older_than_the_fixed_window_is_still_found`."""
+    from datetime import date, timedelta
+    long_ago = date.today() - timedelta(days=TT.SEARCH_DAYS + 4)
+    runs(long_ago.isoformat(), "aaaaaaaa-1111", ppid=4242, transcript=Path("/tmp/a.jsonl"))
+    _started(TT, monkeypatch, long_ago.strftime("%a %b %d 22:30:05 %Y"))
+
+    direct = TT.meta_for_pid(4242)
+    indexed = TT.meta_for_pid(4242, index=TT.MetaIndex())
+    assert direct == indexed
+    assert indexed["session_id"] == "aaaaaaaa-1111"
+
+
+def test_meta_index_matches_a_predating_occupant_being_skipped(TT, runs, monkeypatch):
+    """Same case as
+    `test_a_stale_record_from_an_earlier_process_holding_the_same_pid_is_skipped`."""
+    today = date.today()
+    yesterday = today - timedelta(days=1)
+    process_start = datetime(today.year, today.month, today.day, 21, 28, 31)
+    own_started_at = process_start + timedelta(seconds=6)
+    stale_started_at = datetime(yesterday.year, yesterday.month, yesterday.day, 14, 43, 32)
+
+    runs(today.isoformat(), "3c1840e9-live", ppid=49951, transcript=Path("/tmp/live.jsonl"),
+         started_at=own_started_at.astimezone().isoformat())
+    runs(yesterday.isoformat(), "4585fc67-dead", ppid=49951, transcript=Path("/tmp/dead.jsonl"),
+         started_at=stale_started_at.astimezone().isoformat())
+    _started(TT, monkeypatch, process_start.strftime("%a %b %d %H:%M:%S %Y"))
+
+    direct = TT.meta_for_pid(49951)
+    indexed = TT.meta_for_pid(49951, index=TT.MetaIndex())
+    assert direct == indexed
+    assert indexed["session_id"] == "3c1840e9-live"
+
+
+def test_meta_index_matches_a_two_session_id_collision_refusing(TT, runs, tmp_path, monkeypatch):
+    """Same case as `test_two_distinct_records_claiming_one_pid_refuse_rather_than_guess`."""
+    home = _private_home(tmp_path, TT, monkeypatch)
+    day = _today(TT)
+    runs(day, "bbbbbbbb-2222", ppid=4242, transcript=Path("/tmp/b.jsonl"))
+    d = home / "agent-runs" / day / "co-aaaaaaaa-1111"
+    d.mkdir(parents=True)
+    (d / "meta.json").write_text(json.dumps(
+        {"kind": "co-session", "session_id": "aaaaaaaa-1111", "ppid": 4242}))
+
+    direct = TT.meta_for_pid(4242)
+    indexed = TT.meta_for_pid(4242, index=TT.MetaIndex())
+    assert direct == indexed is None
+
+
+def test_meta_index_matches_a_malformed_record_being_skipped(TT, runs, tmp_path):
+    """Same case as `test_a_malformed_meta_does_not_hide_the_others`."""
+    day = _today(TT)
+    bad = TT.RUNS_ROOT / day / "co-broken"
+    bad.mkdir(parents=True)
+    (bad / "meta.json").write_text("{not json")
+    runs(day, "aaaaaaaa-1111", ppid=4242, transcript=Path("/tmp/a.jsonl"))
+
+    direct = TT.meta_for_pid(4242)
+    indexed = TT.meta_for_pid(4242, index=TT.MetaIndex())
+    assert direct == indexed
+    assert indexed["session_id"] == "aaaaaaaa-1111"
+
+
+def test_meta_index_matches_a_private_crew_run_root(TT, runs, tmp_path, monkeypatch):
+    """Same case as `test_a_private_crews_run_dir_is_found_without_knowing_cwd_first`."""
+    home = _private_home(tmp_path, TT, monkeypatch)
+    day = _today(TT)
+    d = home / "agent-runs" / day / "co-aaaaaaaa-1111"
+    d.mkdir(parents=True)
+    (d / "meta.json").write_text(json.dumps(
+        {"kind": "co-session", "session_id": "aaaaaaaa-1111", "ppid": 4242}))
+
+    direct = TT.meta_for_pid(4242)
+    indexed = TT.meta_for_pid(4242, index=TT.MetaIndex())
+    assert direct == indexed
+    assert indexed["session_id"] == "aaaaaaaa-1111"
+
+
+def test_meta_index_shared_across_pids_still_matches_each_pids_own_direct_answer(TT, runs, tmp_path, monkeypatch):
+    """THE PRODUCTION SHAPE: one index reused across several pids' lookups in
+    one request, not a fresh index per call. A second pid's lookup must not
+    see a cached day's records answer for the FIRST pid, or vice versa."""
+    home = _private_home(tmp_path, TT, monkeypatch)
+    day = _today(TT)
+    runs(day, "aaaaaaaa-1111", ppid=4242, transcript=Path("/tmp/a.jsonl"))
+    runs(day, "bbbbbbbb-2222", ppid=5000, transcript=Path("/tmp/b.jsonl"))
+    d = home / "agent-runs" / day / "co-cccccccc-3333"
+    d.mkdir(parents=True)
+    (d / "meta.json").write_text(json.dumps(
+        {"kind": "co-session", "session_id": "cccccccc-3333", "ppid": 6000}))
+
+    shared = TT.MetaIndex()
+    assert TT.meta_for_pid(4242, index=shared)["session_id"] == TT.meta_for_pid(4242)["session_id"]
+    assert TT.meta_for_pid(5000, index=shared)["session_id"] == TT.meta_for_pid(5000)["session_id"]
+    assert TT.meta_for_pid(6000, index=shared)["session_id"] == TT.meta_for_pid(6000)["session_id"]
+    assert TT.meta_for_pid(9999, index=shared) is TT.meta_for_pid(9999) is None
 
 
 # MARK: - Failure reporting
@@ -827,6 +1099,40 @@ def test_claude_pane_finds_an_execd_session(TT, monkeypatch):
     assert TT.claude_pane("scratch") == ("%171", 500)
 
 
+def test_claude_pane_reads_a_given_panes_table_without_listing_panes_itself(TT, monkeypatch):
+    """AT MAIN (BEFORE THIS FIX) THIS TEST FAILS: `claude_pane` had no
+    `panes_table` parameter, so this call raises `TypeError` — verified by
+    restoring the pre-fix module and running this test alone."""
+    def boom(name, table=None):
+        raise AssertionError(f"claude_pane must not call panes() when given a panes_table: {name!r}")
+    monkeypatch.setattr(TT, "panes", boom)
+    _tree(TT, monkeypatch, children={}, commands={500: "claude"})
+
+    panes_table = {"scratch": [("%171", 500)]}
+    assert TT.claude_pane("scratch", panes_table=panes_table) == ("%171", 500)
+
+
+def test_claude_pane_reads_a_given_process_table_without_shelling_out(TT, monkeypatch):
+    """AT MAIN (BEFORE THIS FIX) THIS TEST FAILS: `claude_pane` had no
+    `process_table` parameter, so this call raises `TypeError` — verified by
+    restoring the pre-fix module and running this test alone."""
+    calls = []
+    monkeypatch.setattr(TT, "_run", lambda argv, stdin=None: calls.append(argv) or None)
+    monkeypatch.setattr(TT, "panes", lambda name, table=None: [("%171", 500)])
+    process_table = TT.ProcessTable([(500, 1, "claude")])
+
+    assert TT.claude_pane("scratch", process_table=process_table) == ("%171", 500)
+    assert calls == []
+
+
+def test_claude_pane_still_rejects_an_unusable_session_name_with_a_panes_table(TT, monkeypatch):
+    """`panes_table` bypasses `panes()`'s own call to `validate_session_name`,
+    so this covers that the charset gate still runs — the same gate every
+    other verb that reaches tmux goes through."""
+    with pytest.raises(TT.JoinError):
+        TT.claude_pane("not a valid name", panes_table={})
+
+
 def test_the_transcript_join_works_for_an_execd_pane(TT, monkeypatch, runs, projects):
     """`transcript_for_tmux_session` takes the same fix as `claude_pane`, and
     deserves its own witness at the shape that broke: a pane whose own process
@@ -840,6 +1146,122 @@ def test_the_transcript_join_works_for_an_execd_pane(TT, monkeypatch, runs, proj
     monkeypatch.setattr(TT, "pane_pids", lambda name: [500])
 
     assert TT.transcript_for_tmux_session("scratch") == landed
+
+
+# MARK: - claude_pid_for_pane_id / claude_executable_version (CQ·683)
+#
+# Both are exercised elsewhere only through `session_input`'s own stubs, which
+# replace them outright — their own logic, the lsof parse included, had never
+# run under test before these (reviewer finding, round on ffd2e0fd5).
+
+
+def test_claude_pid_for_pane_id_returns_the_one_claude_pid(TT, monkeypatch):
+    seen = []
+
+    def fake_run(argv, stdin=None):
+        seen.append(argv)
+        return "500"
+    monkeypatch.setattr(TT, "_run", fake_run)
+    _tree(TT, monkeypatch, children={}, commands={500: "claude"})
+
+    assert TT.claude_pid_for_pane_id("%9") == 500
+    assert seen == [["tmux", "display-message", "-p", "-t", "%9", "#{pane_pid}"]]
+
+
+def test_claude_pid_for_pane_id_is_none_with_no_claude_process(TT, monkeypatch):
+    monkeypatch.setattr(TT, "_run", lambda argv, stdin=None: "500")
+    _tree(TT, monkeypatch, children={}, commands={500: "vim"})
+    assert TT.claude_pid_for_pane_id("%9") is None
+
+
+def test_claude_pid_for_pane_id_is_none_with_two_claude_processes(TT, monkeypatch):
+    """Documented as "not exactly one", not "a specific second pid" — two
+    candidates refuse exactly as zero does."""
+    monkeypatch.setattr(TT, "_run", lambda argv, stdin=None: "100")
+    _tree(TT, monkeypatch, children={100: [200, 300]},
+          commands={200: "claude", 300: "claude"})
+    assert TT.claude_pid_for_pane_id("%9") is None
+
+
+def test_claude_pid_for_pane_id_is_none_when_tmux_cannot_resolve_the_pane(TT, monkeypatch):
+    monkeypatch.setattr(TT, "_run", lambda argv, stdin=None: None)
+    assert TT.claude_pid_for_pane_id("%gone") is None
+
+
+def test_claude_executable_version_parses_a_single_versions_line(TT, monkeypatch):
+    seen = []
+
+    def fake_run(argv, stdin=None):
+        seen.append(argv)
+        return (
+            "p1234\n"
+            "ftxt\n"
+            "n/Users/example/.local/share/claude/versions/2.1.322/Claude Code Helper"
+        )
+    monkeypatch.setattr(TT, "_run", fake_run)
+
+    assert TT.claude_executable_version(1234) == "2.1.322"
+    assert seen == [["/usr/sbin/lsof", "-a", "-d", "txt", "-Fn", "-p", "1234"]]
+    assert seen[0][0] == TT.LSOF_PATH, (
+        "a launchd job's PATH omits /usr/sbin; lsof must be invoked by its "
+        "absolute path (agent-platform issue_01M7672SRP2D2P7NQPC6QWCKJ9)")
+
+
+def test_claude_executable_version_picks_the_versions_line_among_several(TT, monkeypatch):
+    out = "\n".join([
+        "p1234",
+        "ftxt",
+        "n/usr/lib/dyld",
+        "ftxt",
+        "n/Users/example/.local/share/claude/versions/2.1.322/Claude",
+        "ftxt",
+        "n/usr/lib/libSystem.B.dylib",
+    ])
+    monkeypatch.setattr(TT, "_run", lambda argv, stdin=None: out)
+    assert TT.claude_executable_version(1234) == "2.1.322"
+
+
+def test_claude_executable_version_is_none_without_a_versions_path(TT, monkeypatch):
+    out = "p1234\nftxt\nn/usr/lib/dyld\nftxt\nn/usr/lib/libSystem.B.dylib"
+    monkeypatch.setattr(TT, "_run", lambda argv, stdin=None: out)
+    assert TT.claude_executable_version(1234) is None
+
+
+def test_claude_executable_version_does_not_validate_the_captured_version(TT, monkeypatch):
+    """NOT A PROVEN BUG — documented rather than changed. The regex captures
+    whatever sits between `/claude/versions/` and the next `/`, with no check
+    that it looks like a version number, so a path such as
+    `.../claude/versions/latest/Claude` returns "latest" rather than None.
+    Round-3 review asked this be reported if the function does not validate
+    it, rather than fixed with no named occurrence of a non-version
+    `versions/` directory on a real machine."""
+    out = "p1234\nftxt\nn/Users/example/.local/share/claude/versions/latest/Claude"
+    monkeypatch.setattr(TT, "_run", lambda argv, stdin=None: out)
+    assert TT.claude_executable_version(1234) == "latest"
+
+
+def test_claude_executable_version_is_none_on_a_nonzero_lsof_exit(TT, monkeypatch):
+    """Through the real `run()`, not a stubbed `_run` — a nonzero exit must be
+    refused even though `stdout` alone would otherwise parse."""
+    def fake_subprocess_run(argv, **kwargs):
+        return subprocess.CompletedProcess(
+            argv, 1, stdout="n/claude/versions/2.1.322/x\n", stderr="")
+    monkeypatch.setattr(TT.subprocess, "run", fake_subprocess_run)
+    assert TT.claude_executable_version(1234) is None
+
+
+def test_claude_executable_version_is_none_on_empty_lsof_output(TT, monkeypatch):
+    def fake_subprocess_run(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+    monkeypatch.setattr(TT.subprocess, "run", fake_subprocess_run)
+    assert TT.claude_executable_version(1234) is None
+
+
+def test_claude_executable_version_is_none_when_lsof_is_missing(TT, monkeypatch):
+    def fake_subprocess_run(argv, **kwargs):
+        raise FileNotFoundError("lsof not found")
+    monkeypatch.setattr(TT.subprocess, "run", fake_subprocess_run)
+    assert TT.claude_executable_version(1234) is None
 
 
 # MARK: - Reading the process start date
@@ -899,6 +1321,22 @@ def test_parse_ps_lstart_full_unparseable_is_none(TT, junk):
 def test_process_start_timestamp_is_none_without_ps_output(TT, monkeypatch):
     monkeypatch.setattr(TT, "_run", lambda argv, stdin=None: None)
     assert TT._process_start_timestamp(999999) is None
+
+
+def test_process_start_timestamp_reads_a_given_process_table_without_shelling_out(TT, monkeypatch):
+    """CQ·699 round 2, issue_01M7GGWPY0469DPG7W25FM215T's meta.json half.
+    AT MAIN (BEFORE THIS FIX) THIS TEST FAILS: `_process_start_timestamp`
+    takes only a `pid`, so passing a `process_table` raises `TypeError` —
+    verified by restoring the pre-fix module and running this test alone."""
+    def boom(argv, stdin=None):
+        raise AssertionError(f"_process_start_timestamp must not shell out "
+                              f"when given a process_table: {argv}")
+    monkeypatch.setattr(TT, "_run", boom)
+    when = datetime(2026, 7, 20, 22, 30, 5).astimezone()
+    table = TT.ProcessTable([], {4242: when})
+
+    assert TT._process_start_timestamp(4242, table) == when
+    assert TT._process_start_timestamp(9999, table) is None
 
 
 def test_a_record_with_no_started_at_is_not_treated_as_stale(TT):

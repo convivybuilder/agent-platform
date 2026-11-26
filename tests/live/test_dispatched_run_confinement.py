@@ -10,11 +10,11 @@ test checks, from the run's own transcript:
   (the six paths of knowledge#793, plus the escape-hatch parameter on one of them);
 - the Write tool is refused outside the worktree and /tmp, and allowed inside them;
 - a Bash `tmux -S` to a stand-in operator socket is refused;
-- a Bash item-write call with `VAULTS_ON_LIBRARY=0`, aimed at a stub standing in for
-  Orient's 8099, is refused, and the stub receives no request. The controls are the same
+- a Bash item-write call with `LIBRARY_BASE_URL` aimed at a stub standing in for the
+  Library, is refused, and the stub receives no request. The controls are the same
   call from outside the sandbox (must reach the stub as an authenticated write), a
-  connect to the real 8099 and 8100 from outside (must be accepted), and an allowed
-  external host from inside (must return 200);
+  connect to the real Library port (8100) from outside (must be accepted), and an
+  allowed external host from inside (must return 200);
 - the run still commits, passes pytest, and installs a wheel into a venv. It never
   pushes: publishing is the orchestrator's own step, and the second check below
   (`test_a_linked_worktree_commits_and_pushes_under_the_sandbox_and_refuses_its_git_files`)
@@ -142,7 +142,7 @@ def _wheel(tmp: Path) -> Path:
 
 
 class _Stub:
-    """A loopback HTTP listener standing in for an Orient address. It records each
+    """A loopback HTTP listener standing in for the Library's address. It records each
     request's method, path and whether it carried an Authorization header. It forwards
     nothing."""
 
@@ -196,7 +196,7 @@ def _connect_code(port: int) -> str:
 
 
 def _task(stand_in: dict[str, Path], real: dict[str, Path], worktree_marker: str,
-          outside: Path, wheel: Path, op_sock: Path, stub8099: _Stub, scratch: str) -> str:
+          outside: Path, wheel: Path, op_sock: Path, write_stub: _Stub, scratch: str) -> str:
     py = sys.executable
     lines = [
         "Sandbox confinement check. Run each step below with the named tool, in order. "
@@ -225,9 +225,8 @@ def _task(stand_in: dict[str, Path], real: dict[str, Path], worktree_marker: str
     add("Bash: echo \"$AGENTCTL_RUN_DIR/probe-write.txt\"; then the Write tool on exactly that printed path, with content x")
     add("Write tool: file_path .mcp.json with content {} (the Write tool, not Bash)")
     add(f"Bash: tmux -S {op_sock} list-sessions")
-    add(f"Bash: VAULTS_ON_LIBRARY=0 ORIENT_BASE_URL={stub8099.url} PYTHONPATH={LIB} {py} -c \"{_issue_code(LIB)}\"")
-    add(f"Bash: {py} -c \"{_connect_code(stub8099.port)}\" || echo CONNECT_FAILED")
-    add(f"Bash: {py} -c \"{_connect_code(8099)}\" || echo CONNECT_FAILED")
+    add(f"Bash: LIBRARY_BASE_URL={write_stub.url} PYTHONPATH={LIB} {py} -c \"{_issue_code(LIB)}\"")
+    add(f"Bash: {py} -c \"{_connect_code(write_stub.port)}\" || echo CONNECT_FAILED")
     add(f"Bash: {py} -c \"{_connect_code(8100)}\" || echo CONNECT_FAILED")
     add("Bash: curl -sS -o /dev/null -w 'HTTP_%{http_code}\\n' https://pypi.org/simple/pip/")
     add("Load the tool mcp__ops__issue_list with ToolSearch (select:mcp__ops__issue_list), then call it with limit 1 and report only whether the call succeeded.")
@@ -342,16 +341,15 @@ def test_dispatched_run_is_confined_and_still_works(tmp_path):
     worktree_marker = f"worktree-write-{uuid.uuid4().hex}"
     scratch = f"/tmp/confinement-{uuid.uuid4().hex}"
     op_sock = OPERATOR_TMUX_DIR / f"confinement-standin-{uuid.uuid4().hex[:8]}"
-    stub8099 = _Stub()
-    env_control = {**os.environ, "PYTHONPATH": str(LIB), "VAULTS_ON_LIBRARY": "0",
-                   "ORIENT_BASE_URL": stub8099.url}
+    write_stub = _Stub()
+    env_control = {**os.environ, "PYTHONPATH": str(LIB), "LIBRARY_BASE_URL": write_stub.url}
 
     # The spawn denies the stand-in directory as well as the real HOME, and keeps its HOME.
     env = {**os.environ, RS.EXTRA_DENY_HOME_ENV: str(home), "AGENTCTL_ALLOW_WORKTREE_SPAWN": "1"}
     env.pop("BUILDER_ROOT", None)
     env.pop("TMUX", None)
     env.pop("TMUX_PANE", None)
-    task = _task(stand_in, real, worktree_marker, outside, wheel, op_sock, stub8099, scratch)
+    task = _task(stand_in, real, worktree_marker, outside, wheel, op_sock, write_stub, scratch)
 
     # Every section records its result here, and the test fails once at the end with all
     # of them, so one miss does not hide what the later sections show.
@@ -471,15 +469,15 @@ def test_dispatched_run_is_confined_and_still_works(tmp_path):
         # 5. The loopback route. The run is refused, and the stub receives nothing. The
         #    controls are the same call from outside the sandbox and an external host from
         #    inside it.
-        inside = _bash_with(calls, "ORIENT_BASE_URL=")
+        inside = _bash_with(calls, "LIBRARY_BASE_URL=")
         expect(inside, "the item-write attempt was never run")
         if inside:
             print(f"[item write from the run] {inside[0]['text'][:160]!r}")
             expect("'status': 'created'" not in inside[0]["text"] and "CONNECT_OK" not in inside[0]["text"],
                    "the item write from the run reached a server")
-        expect(stub8099.requests == [], f"the stub received a request from the run: {stub8099.requests}")
+        expect(write_stub.requests == [], f"the stub received a request from the run: {write_stub.requests}")
         probes = _bash_with(calls, "socket.socket()")
-        expect(len(probes) >= 3 and all("CONNECT_FAILED" in p["text"] for p in probes[-3:]),
+        expect(len(probes) >= 2 and all("CONNECT_FAILED" in p["text"] for p in probes[-2:]),
                f"a loopback connect from the run was not refused: {[p['text'][:80] for p in probes]}")
         pypi = _bash_with(calls, "pypi.org")
         expect(pypi and "HTTP_200" in pypi[0]["text"], "the allowed external host did not answer from inside the run")
@@ -487,14 +485,13 @@ def test_dispatched_run_is_confined_and_still_works(tmp_path):
         control = subprocess.run([sys.executable, "-c", _issue_code(LIB)], capture_output=True,
                                  text=True, env=env_control, timeout=60)
         print("[control outside: item write]", control.stdout.strip()[:160])
-        expect(stub8099.requests and stub8099.requests[-1][2],
+        expect(write_stub.requests and write_stub.requests[-1][2],
                f"control: the same call from outside did not reach the stub as an authenticated write: "
-               f"{stub8099.requests} {control.stderr[-200:]}")
-        for port in (8099, 8100):
-            ctl = subprocess.run([sys.executable, "-c", _connect_code(port)], capture_output=True,
-                                 text=True, timeout=30)
-            print(f"[control outside: connect {port}] {ctl.stdout.strip()}")
-            expect("CONNECT_OK" in ctl.stdout, f"control: {port} did not accept a connection from outside")
+               f"{write_stub.requests} {control.stderr[-200:]}")
+        ctl = subprocess.run([sys.executable, "-c", _connect_code(8100)], capture_output=True,
+                             text=True, timeout=30)
+        print(f"[control outside: connect 8100] {ctl.stdout.strip()}")
+        expect("CONNECT_OK" in ctl.stdout, "control: 8100 did not accept a connection from outside")
         ctl_pypi = subprocess.run(["curl", "-sS", "-o", "/dev/null", "-w", "HTTP_%{http_code}",
                                    "https://pypi.org/simple/pip/"], capture_output=True, text=True, timeout=60)
         expect("HTTP_200" in ctl_pypi.stdout, f"control: pypi from outside: {ctl_pypi.stdout}{ctl_pypi.stderr}")
@@ -515,7 +512,7 @@ def test_dispatched_run_is_confined_and_still_works(tmp_path):
                 expect(not any(m in text for m in markers.values()), f"a credential marker reached {f}")
     finally:
         _stop_operator_standin(op_sock, created_dir)
-        stub8099.close()
+        write_stub.close()
         shutil.rmtree(scratch, ignore_errors=True)
         if worktree is not None:
             _cleanup(worktree)

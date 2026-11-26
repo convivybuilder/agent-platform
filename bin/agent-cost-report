@@ -1,4 +1,4 @@
-#!/usr/bin/env python3.11
+#!/usr/bin/env python3
 """agent-cost-report — per-model spend breakdown for the cost dashboards (ARCH-136).
 
 Built after Fable 5 silently burned ~$318 in API-rate spend in one day
@@ -54,14 +54,18 @@ import os
 import subprocess
 import sys
 from collections import defaultdict
-from datetime import date as date_t, datetime, timedelta
+from datetime import date as date_t, datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib" / "agent-platform"))
+
+import python_floor  # noqa: E402
+python_floor.ensure_floor("agent-cost-report", __file__)
+
 import signal_client  # noqa: E402
 import projects  # noqa: E402
 
-import builder_root as BR
+import builder_root as BR  # noqa: E402
 RUNS_ROOT = BR.runs_root()
 GATEWAY_SPEND = RUNS_ROOT / "gateway-spend"
 COST_DIR = RUNS_ROOT / "cost-report"
@@ -455,9 +459,34 @@ def upsert_history(snapshot: dict) -> None:
 def write_snapshot(snapshot: dict) -> None:
     """Persist the latest breakdown for the /dashboard cost panel (ARCH-136),
     and upsert today's row into the history series. upsert_history creates the
-    dir, so write it first, then latest.json."""
+    dir, so write it first, then latest.json. Also records latest.json in the
+    Archives (E39, issue_01M6F1PFY4T46FN594E2J915A2) so Orient can read it
+    through the Library once its own builder switches — the disk write stays
+    the source of truth for the dashboard panel; the Archives record is a
+    second, independent copy of the same bytes.
+
+    Records the whole of history.jsonl as a second memory, kind cost-history
+    (CQ·666, issue_01M71XY3HRJVRBD0Q512Y1R5CW), so Orient's windowed by-model
+    spend panel has an Archives source once its server can no longer read the
+    disk file directly. Read back only after upsert_history above has written
+    this run's row, so the posted blob equals the file's current bytes; the
+    disk file stays the source of truth until Orient switches readers."""
     upsert_history(snapshot)
-    _atomic_write(COST_DIR / "latest.json", json.dumps(snapshot, indent=1))
+    text = json.dumps(snapshot, indent=1)
+    _atomic_write(COST_DIR / "latest.json", text)
+    # `generated_at` is naive local time (datetime.now().isoformat(), no zone) and
+    # that is what latest.json must keep carrying — Orient's freshness check reads
+    # the field, and the blob posted below must equal the file's bytes. The
+    # Library's store.parse_timestamp reads a zoneless value as naive UTC, so
+    # posting it as-is reads produced_at hours off on a non-UTC machine. Convert
+    # only the copy handed to the Library: read it as local time, carry its zone.
+    produced_at = (datetime.fromisoformat(snapshot["generated_at"])
+                  .astimezone(timezone.utc).isoformat())
+    signal_client.post_report_snapshot("cost-report", "agent-cost-report", text,
+                                       produced_at)
+    history_text = (COST_DIR / "history.jsonl").read_text()
+    signal_client.post_report_snapshot("cost-history", "agent-cost-report",
+                                       history_text, produced_at)
 
 
 def backfill_history(days: int, now_iso: str) -> int:

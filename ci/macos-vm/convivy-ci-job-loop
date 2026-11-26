@@ -1,0 +1,921 @@
+#!/bin/bash
+# ci/macos-vm/convivy-ci-job-loop — the per-slot job loop for the CI host's
+# macOS CI VMs (the macOS-CI-in-a-VM runbook in the knowledge base, step 4
+# (the job loop)).
+#
+# NOT installed by this repo. The operator installs a reviewed copy by hand:
+#   sudo install -o root -g wheel -m 0755 convivy-ci-job-loop \
+#     /usr/local/libexec/convivy-ci/convivy-ci-job-loop
+# and runs it only as root, through the two LaunchDaemons in this directory.
+#
+# This script runs as root and drives tart as mac-ci through t() for clone,
+# exec, stop, delete and list — all five work from a root LaunchDaemon. Only
+# `tart run` does not: Virtualization.framework needs the launching user's
+# own GUI security session to reach that user's Secure Enclave host key, and
+# a root daemon has none. _clone_and_boot below hands the clone's name to
+# convivy-ci-boot-agent (this directory) over a root-written FIFO instead of
+# running `tart run` itself; that agent, loaded from a LaunchAgent in
+# mac-ci's own GUI session, is the only thing that ever runs it. See that
+# script's own header for why.
+#
+# One invocation runs one job for one slot and exits, whatever the result;
+# the LaunchDaemon's KeepAlive restarts it for the next job, so a failure
+# here paces through launchd's own restart throttle rather than looping here.
+#
+# Usage: convivy-ci-job-loop <slot>     (slot is 1 or 2)
+#    or: convivy-ci-job-loop --check-clone <clone-name>
+#
+# --check-clone runs CQ-729's host-isolation gate alone, against a clone an
+# operator already cloned and booted by hand (the live checks in the
+# macOS-CI-in-a-VM runbook, step 5's own table, run this way rather than
+# waiting for a real job). It loads the host-isolation config and runs the
+# probes exactly as a job does, with the same step=isolation-probe log
+# lines, and exits 0 when isolation holds, 1 otherwise. It never clones,
+# boots, stops or deletes a VM, never touches the boot handover fifo, never
+# mints or registers a runner, and never takes the refusal pause a job takes
+# on a startup refusal — see _check_clone_mode below.
+#
+# Everything this script runs or reads is root's (runbook step 4). It takes
+# nothing from the daemon's environment for a binary path: every tool path
+# below is a plain, unconditional assignment, so even if the environment
+# carried a same-named variable, this overwrites it before anything reads it.
+# The one supported way to swap a binary for a stub is what the test suite
+# does: source this file (which returns before running main — see the guard
+# at the bottom) and then reassign the variable directly, in-process, before
+# calling a function. That is not an environment override of a child
+# process; it is the test's own shell changing its own variable.
+#
+# Must parse under macOS's /bin/bash 3.2.57 (ARCH-082): no declare -A, no
+# mapfile, no ${var,,}. printf stays the shell builtin.
+
+set -uo pipefail
+
+CURL_BIN=/usr/bin/curl
+OPENSSL_BIN=/usr/bin/openssl
+PLUTIL_BIN=/usr/bin/plutil
+DATE_BIN=/bin/date
+SLEEP_BIN=/bin/sleep
+MKDIR_BIN=/bin/mkdir
+MKFIFO_BIN=/usr/bin/mkfifo
+CHMOD_BIN=/bin/chmod
+CHGRP_BIN=/usr/bin/chgrp
+RM_BIN=/bin/rm
+STAT_BIN=/usr/bin/stat
+LS_BIN=/bin/ls
+DSCL_BIN=/usr/bin/dscl
+LSOF_BIN=/usr/sbin/lsof
+GITHUB_APP_KEY=/var/root/convivy-ci/app-key.pem
+# The host's own LAN, router and tailnet addresses are never a literal in
+# this script — they differ by host, and a committed literal is also a
+# real address this repository's own push gate refuses. Read instead, at
+# run time, by _load_host_isolation_config from this root-owned file (same
+# directory as the App key above); see that function for the shape and the
+# refusal rule. Populated once per job, before anything is minted or even
+# swept — nothing else in this script sets these four.
+HOST_ISOLATION_CONF=/var/root/convivy-ci/host-isolation.conf
+HOST_LAN_ADDR=""
+HOST_ROUTER_ADDR=""
+HOST_TAILNET_ADDR_V4=""
+HOST_TAILNET_ADDR_V6=""
+# The runbook's own probe() function: --connect-timeout 5 -m 8.
+_ISOLATION_PROBE_CONNECT_TIMEOUT=5
+_ISOLATION_PROBE_MAX_TIME=8
+BOOT_FIFO_DIR=/var/run/convivy-ci
+# The one group allowed to read the handover fifo. The operator creates it
+# once, with mac-ci as its only member (the macOS-CI-in-a-VM runbook's
+# install steps) — never staff, which every local user already belongs to.
+BOOT_GROUP=convivy-ci
+
+GITHUB_APP_ID=5191295
+GITHUB_APP_INSTALLATION_ID=167979352
+RUNNER_GROUP_ID=7
+WORK_FOLDER=_work
+CLONE_BASE=ci-base
+API_BASE=https://api.github.com
+USER_AGENT="convivy-ci-job-loop"
+# Fixed bound (one SLEEP_BIN call per try) for convivy-ci-boot-agent to open
+# the handover fifo for reading before _clone_and_boot gives up — the agent
+# runs in mac-ci's GUI session, which is not up unless mac-ci is logged in.
+_BOOT_HANDOVER_WAIT_TRIES=10
+# How long main pauses before exiting when it refuses to run at all (the
+# boot group is missing, _ensure_boot_fifo could not set up the handover
+# fifo, or _check_host_isolation refused a booted clone) — long enough that
+# the LaunchDaemon's KeepAlive restart does not spin and relog the same
+# refusal every few seconds.
+_REFUSAL_PAUSE_SECONDS=300
+
+# Set once a clone this run created exists, so the EXIT/signal trap knows
+# what to stop and delete. _cleanup_runner_id is set once a runner is
+# registered on GitHub and cleared again once _start_runner has returned
+# (job ran, whatever its own result) or once an error path has already
+# deleted it itself — so a signal landing while a clone is minted but no
+# job has started yet deletes that runner too, the same as the boot-failure
+# path, and a signal landing while the job itself is running finds the id
+# still there for the trap to retry against (see _start_runner's call site
+# in _run_job: nothing clears it until that call returns). Cleared by
+# _do_cleanup itself so a second signal during cleanup, or the normal EXIT
+# trap firing after an explicit cleanup path already ran, does not try
+# twice.
+_cleanup_slot=""
+_cleanup_clone_name=""
+_cleanup_runner_id=""
+
+# Set by the held INT/TERM/HUP traps _hold_signal_traps installs around the
+# mint (see _run_job): a signal during that window only records its name
+# here instead of running cleanup, since the runner's GitHub id is only
+# half-known partway through and the held section is a fixed handful of
+# statements with no wait or loop to get stuck in. _restore_signal_traps
+# puts the normal exit-on-signal traps back and, if a signal landed, acts
+# on it immediately rather than leaving it to arrive again later.
+_pending_signal=""
+
+# log <slot> <clone> <step> <outcome> — one line per step, to stdout, which
+# the LaunchDaemon routes to this slot's StandardOutPath. Callers must never
+# pass a JWT, an installation token, or a jit config through here (none of
+# the functions below that hold one take a log call).
+log() {
+    printf '[%s] slot=%s clone=%s step=%s outcome=%s\n' \
+        "$("$DATE_BIN" -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$2" "$3" "$4"
+}
+
+# t <tart args...> — runbook step 3's function, unchanged: every tart call
+# goes through it, as mac-ci, through the root-owned copies on PATH.
+t() { ( cd / && /usr/bin/sudo -u mac-ci -H /usr/bin/env PATH=/usr/local/libexec/convivy-ci:/usr/bin:/bin:/usr/sbin:/sbin tart "$@" ); }
+
+# _base64url — reads bytes on stdin, writes base64url with no padding.
+_base64url() {
+    local b64=""
+    b64=$("$OPENSSL_BIN" base64 -A) || return 1
+    b64=${b64//+/-}
+    b64=${b64//\//_}
+    b64=${b64//=/}
+    printf '%s' "$b64"
+}
+
+# _jwt — builds and signs the GitHub App's JWT (RS256) with the key at
+# $GITHUB_APP_KEY, using $OPENSSL_BIN. Never printed anywhere but into the
+# pipe that feeds curl's -H @- in _installation_token.
+_jwt() {
+    local now=0 exp=0 header="" payload="" signing_input="" sig_b64=""
+    now=$("$DATE_BIN" +%s) || return 1
+    exp=$((now + 540))
+    header='{"alg":"RS256","typ":"JWT"}'
+    payload=$(printf '{"iat":%s,"exp":%s,"iss":"%s"}' "$((now - 60))" "$exp" "$GITHUB_APP_ID")
+    signing_input="$(printf '%s' "$header" | _base64url).$(printf '%s' "$payload" | _base64url)"
+    sig_b64=$(printf '%s' "$signing_input" | "$OPENSSL_BIN" dgst -sha256 -sign "$GITHUB_APP_KEY" -binary 2>/dev/null | _base64url) || return 1
+    printf '%s.%s' "$signing_input" "$sig_b64"
+}
+
+# _installation_token — exchanges the JWT for an installation access token
+# scoped to organization_self_hosted_runners:write only. The JWT reaches
+# curl only as a header read from stdin (-H @-); the token this prints is
+# likewise never passed to anything else as an argument.
+_installation_token() {
+    local jwt="" resp="" tok=""
+    jwt=$(_jwt) || return 1
+    resp=$(printf 'Authorization: Bearer %s\n' "$jwt" | "$CURL_BIN" -sS -f \
+        --connect-timeout 10 --max-time 30 \
+        -H @- \
+        -H 'Accept: application/vnd.github+json' \
+        -H 'X-GitHub-Api-Version: 2022-11-28' \
+        -H "User-Agent: $USER_AGENT" \
+        -d '{"permissions":{"organization_self_hosted_runners":"write"}}' \
+        -X POST \
+        "$API_BASE/app/installations/$GITHUB_APP_INSTALLATION_ID/access_tokens") || return 1
+    [ -n "$resp" ] || return 1
+    tok=$(printf '%s' "$resp" | "$PLUTIL_BIN" -extract token raw -o - -- - 2>/dev/null)
+    if [ $? -ne 0 ] || [ -z "$tok" ]; then
+        log "-" "-" "installation-token" "failed: could not read the token field from the response"
+        return 1
+    fi
+    printf '%s' "$tok"
+}
+
+# _generate_jitconfig <runner-name> — item 1. Prints the full JSON response
+# (never logged by any caller) on success; the caller reads runner.id and
+# encoded_jit_config out of it and must clear its copy once done.
+_generate_jitconfig() {
+    local runner_name=$1 token="" resp="" body=""
+    token=$(_installation_token) || return 1
+    [ -n "$token" ] || return 1
+    body=$(printf '{"name":"%s","runner_group_id":%s,"labels":["self-hosted","macOS","convivy-macos"],"work_folder":"%s"}' \
+        "$runner_name" "$RUNNER_GROUP_ID" "$WORK_FOLDER")
+    resp=$(printf 'Authorization: Bearer %s\n' "$token" | "$CURL_BIN" -sS -f \
+        --connect-timeout 10 --max-time 30 \
+        -H @- \
+        -H 'Accept: application/vnd.github+json' \
+        -H 'X-GitHub-Api-Version: 2022-11-28' \
+        -H "User-Agent: $USER_AGENT" \
+        -d "$body" \
+        -X POST \
+        "$API_BASE/orgs/convivy/actions/runners/generate-jitconfig") || return 1
+    [ -n "$resp" ] || return 1
+    printf '%s' "$resp"
+}
+
+# _delete_runner <slot> <clone> <runner-id> — item 2's cleanup for a runner
+# registration that will never run a job. Self-logging, since every caller
+# wants exactly this one line.
+_delete_runner() {
+    local slot=$1 clone=$2 id=$3 token=""
+    token=$(_installation_token)
+    if [ $? -ne 0 ] || [ -z "$token" ]; then
+        log "$slot" "$clone" "delete-runner" "failed: could not get an installation token"
+        return 1
+    fi
+    if printf 'Authorization: Bearer %s\n' "$token" | "$CURL_BIN" -sS -f \
+        --connect-timeout 10 --max-time 30 \
+        -H @- \
+        -H 'Accept: application/vnd.github+json' \
+        -H 'X-GitHub-Api-Version: 2022-11-28' \
+        -H "User-Agent: $USER_AGENT" \
+        -X DELETE \
+        "$API_BASE/orgs/convivy/actions/runners/$id" >/dev/null; then
+        log "$slot" "$clone" "delete-runner" "ok: runner $id deleted"
+        return 0
+    fi
+    log "$slot" "$clone" "delete-runner" "failed: could not delete runner $id"
+    return 1
+}
+
+# _clone_name <slot> — ci-<slot>-<unix seconds>, per the runbook's naming.
+_clone_name() {
+    printf 'ci-%s-%s' "$1" "$("$DATE_BIN" +%s)"
+}
+
+# _list_slot_clones <slot> — clone names tart currently lists whose name
+# starts with ci-<slot>-. Never matches ci-base or the other slot's clones.
+_list_slot_clones() {
+    local prefix="ci-$1-" name=""
+    t list --quiet 2>/dev/null | while IFS= read -r name; do
+        case "$name" in
+            "$prefix"*) printf '%s\n' "$name" ;;
+        esac
+    done
+}
+
+# _sweep_stale_clones <slot> — item 4's startup half: a host reboot mid-job
+# skips the trap below, so at startup this deletes any clone this slot left
+# behind from an earlier run, before minting a new one.
+_sweep_stale_clones() {
+    local slot=$1 name="" found=0
+    while IFS= read -r name; do
+        [ -n "$name" ] || continue
+        found=1
+        log "$slot" "$name" "sweep" "deleting a stale clone left by an earlier run"
+        t delete "$name" >/dev/null 2>&1
+    done < <(_list_slot_clones "$slot")
+    [ "$found" -eq 1 ] || log "$slot" "-" "sweep" "no stale clone found"
+}
+
+# _load_host_isolation_config <slot> — CQ-729: reads the host's own LAN,
+# router and tailnet addresses from $HOST_ISOLATION_CONF into HOST_LAN_ADDR,
+# HOST_ROUTER_ADDR, HOST_TAILNET_ADDR_V4 and HOST_TAILNET_ADDR_V6, the four
+# values _check_host_isolation probes against (see this file's header for
+# why they are never a literal here). Parsed by hand, one KEY=value line at
+# a time — never sourced or eval'd, so a malformed or hostile file cannot
+# run code here, only supply four strings.
+#
+# Refuses, the same shape as every other startup refusal (nothing is
+# minted, no clone kept), when the file is missing, is not owned by root,
+# is writable by its own group or by other, or is missing any of the four
+# keys — naming which, so the operator does not have to guess.
+_load_host_isolation_config() {
+    local slot=$1 path="$HOST_ISOLATION_CONF" owner="" mode="" \
+        group_bit="" other_bit="" line="" key="" value="" \
+        lan="" router="" v4="" v6="" missing=""
+
+    if [ ! -f "$path" ]; then
+        log "$slot" "-" "host-isolation-config" "refused: missing: $path"
+        return 1
+    fi
+
+    owner=$("$STAT_BIN" -f '%Su' "$path" 2>/dev/null)
+    if [ "$owner" != root ]; then
+        log "$slot" "-" "host-isolation-config" "refused: owner is ${owner:-<unknown>}, not root: $path"
+        return 1
+    fi
+
+    mode=$("$STAT_BIN" -f '%Lp' "$path" 2>/dev/null)
+    group_bit=${mode:$((${#mode} - 2)):1}
+    other_bit=${mode:$((${#mode} - 1)):1}
+    if [ $((group_bit & 2)) -ne 0 ] || [ $((other_bit & 2)) -ne 0 ]; then
+        log "$slot" "-" "host-isolation-config" "refused: group- or other-writable (mode $mode): $path"
+        return 1
+    fi
+
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            ''|'#'*) continue ;;
+        esac
+        key=${line%%=*}
+        value=${line#*=}
+        case "$key" in
+            HOST_LAN_ADDR) lan=$value ;;
+            HOST_ROUTER_ADDR) router=$value ;;
+            HOST_TAILNET_ADDR_V4) v4=$value ;;
+            HOST_TAILNET_ADDR_V6) v6=$value ;;
+        esac
+    done < "$path"
+
+    [ -n "$lan" ] || missing="$missing HOST_LAN_ADDR"
+    [ -n "$router" ] || missing="$missing HOST_ROUTER_ADDR"
+    [ -n "$v4" ] || missing="$missing HOST_TAILNET_ADDR_V4"
+    [ -n "$v6" ] || missing="$missing HOST_TAILNET_ADDR_V6"
+    if [ -n "$missing" ]; then
+        log "$slot" "-" "host-isolation-config" "refused: missing key(s):$missing in $path"
+        return 1
+    fi
+
+    HOST_LAN_ADDR=$lan
+    HOST_ROUTER_ADDR=$router
+    HOST_TAILNET_ADDR_V4=$v4
+    HOST_TAILNET_ADDR_V6=$v6
+    return 0
+}
+
+# _host_listening_ports — every TCP port this host listens on, as root (lsof
+# as root sees every uid's sockets; this script only ever runs as root — see
+# this file's own header), excluding a loopback-only bind: a port bound only
+# to 127.0.0.1/[::1] is unreachable from a clone's own gateway address
+# regardless of isolation, so including it would pass the check on nothing.
+# Mirrors the macOS-CI-in-a-VM runbook's own host-recheck command, "Host
+# recheck before a slot loads"; ports only, since _check_host_isolation
+# below probes each one against the guest's own gateway, the LAN address
+# and the tailnet addresses alike, rather than only
+# whichever address lsof happened to report it bound to. Empty output (lsof
+# found nothing, or could not run at all) is the caller's own signal to
+# refuse — this function reports it as it is rather than guessing.
+_host_listening_ports() {
+    "$LSOF_BIN" -nP -iTCP -sTCP:LISTEN 2>/dev/null | awk '
+        NR > 1 && $9 !~ /^(127\.|\[::1\])/ {
+            n = split($9, a, ":")
+            print a[n]
+        }' | sort -un
+}
+
+# _do_cleanup — the trap body. Runs on normal exit and on a signal; item 4's
+# "t stop and t delete the clone, whatever the result," plus deleting a
+# runner that was registered but never got a job started (the same cleanup
+# _run_job's own boot-failure path does). Idempotent: clears each name
+# before acting, so a second trigger (e.g. a signal arriving while this
+# runs) finds nothing left to clean up.
+_do_cleanup() {
+    local slot=$_cleanup_slot clone=$_cleanup_clone_name id=$_cleanup_runner_id
+    if [ -n "$id" ]; then
+        _cleanup_runner_id=""
+        _delete_runner "$slot" "${clone:--}" "$id"
+    fi
+    [ -n "$clone" ] || return 0
+    _cleanup_clone_name=""
+    log "$slot" "$clone" "cleanup" "stopping and deleting the clone"
+    t stop "$clone" >/dev/null 2>&1
+    t delete "$clone" >/dev/null 2>&1
+    log "$slot" "$clone" "cleanup" "done"
+}
+
+# _hold_signal_traps — item 1's hold. Installed just before the mint and
+# kept in place through both response extractions and the assignment of
+# _cleanup_runner_id, since the runner is registered on GitHub from partway
+# through that section and a signal landing anywhere in it must not be
+# dropped. Each handler only records the signal's name; it does not clean
+# up or exit, so bash resumes exactly where the signal landed and the
+# section runs to its own end regardless.
+_hold_signal_traps() {
+    _pending_signal=""
+    trap '_pending_signal=INT' INT
+    trap '_pending_signal=TERM' TERM
+    trap '_pending_signal=HUP' HUP
+}
+
+# _restore_signal_traps — item 1's restore. Called at every exit from the
+# held section (mint failure, either extraction's failure, or the section
+# running to completion), so the normal exit-on-signal traps are back in
+# place before anything after this section can run. If a signal landed
+# while held, it is honoured right here instead of waiting for it to land
+# again: _do_cleanup runs with whatever _cleanup_runner_id and
+# _cleanup_clone_name are already set to (the runner id if the mint got
+# that far, nothing yet otherwise), and the process exits with that
+# signal's code. Returns normally (running nothing further) when no signal
+# landed.
+_restore_signal_traps() {
+    trap '_do_cleanup; exit 130' INT
+    trap '_do_cleanup; exit 143' TERM
+    trap '_do_cleanup; exit 129' HUP
+    case "$_pending_signal" in
+        INT) _pending_signal=""; _do_cleanup; exit 130 ;;
+        TERM) _pending_signal=""; _do_cleanup; exit 143 ;;
+        HUP) _pending_signal=""; _do_cleanup; exit 129 ;;
+    esac
+}
+
+# _boot_fifo_path <slot> — matches convivy-ci-boot-agent's own
+# _boot_fifo_path exactly; the two scripts share no code, so this is kept in
+# sync by hand on either side of the boundary.
+_boot_fifo_path() {
+    printf '%s/slot%s.boot' "$BOOT_FIFO_DIR" "$1"
+}
+
+# _ensure_boot_fifo <slot> — item 2's handover pipe: a root-owned 0750
+# directory and, inside it, this slot's root-owned 0640 named pipe, group
+# $BOOT_GROUP so only mac-ci (its one member) can read it. Root (this
+# script) writes; it never reads its own write back.
+#
+# Left in place, not recreated, when it is already a fifo owned by root,
+# group $BOOT_GROUP, mode 0640: the LaunchDaemon runs this script once per
+# job, and convivy-ci-boot-agent (a separate, long-running process in
+# mac-ci's own GUI session) opens this same fifo for reading in a loop
+# across jobs. If a job's startup unconditionally recreated the path, as it
+# did before this check existed, the agent would be left blocked forever on
+# the now-unlinked fifo from the previous job while the next job's write
+# went to a new one nobody was reading, and every job after the first would
+# time out with "boot agent not listening". /var/run is cleared at boot,
+# which is when the path is genuinely absent and this creates it fresh.
+#
+# Checks the exit status of every mkdir, chgrp, chmod and mkfifo below and
+# returns nonzero, naming which step failed, the moment one does, rather
+# than carrying on with a handover nobody can read: this host's first live
+# run chgrp'd to a group that did not exist here, that call failed with no
+# indication beyond its own stderr, and the fifo was left root:wheel 0640
+# forever while mac-ci's boot agent failed every open with "Permission
+# denied". The caller (main) refuses to mint anything when this returns
+# nonzero.
+_ensure_boot_fifo() {
+    local slot=$1 fifo="" owner="" group="" mode="" reason=""
+
+    if ! "$MKDIR_BIN" -p "$BOOT_FIFO_DIR"; then
+        log "$slot" "-" "boot-fifo" "failed: mkdir -p $BOOT_FIFO_DIR"
+        return 1
+    fi
+    if ! "$CHGRP_BIN" "$BOOT_GROUP" "$BOOT_FIFO_DIR"; then
+        log "$slot" "-" "boot-fifo" "failed: chgrp $BOOT_GROUP $BOOT_FIFO_DIR"
+        return 1
+    fi
+    if ! "$CHMOD_BIN" 0750 "$BOOT_FIFO_DIR"; then
+        log "$slot" "-" "boot-fifo" "failed: chmod 0750 $BOOT_FIFO_DIR"
+        return 1
+    fi
+    fifo=$(_boot_fifo_path "$slot")
+
+    if [ -e "$fifo" ]; then
+        if [ -p "$fifo" ]; then
+            owner=$("$STAT_BIN" -f '%Su' "$fifo" 2>/dev/null)
+            group=$("$STAT_BIN" -f '%Sg' "$fifo" 2>/dev/null)
+            mode=$("$STAT_BIN" -f '%Lp' "$fifo" 2>/dev/null)
+            if [ "$owner" = root ] && [ "$group" = "$BOOT_GROUP" ] && [ "$mode" = 640 ]; then
+                _log_boot_fifo_state "$slot" "$fifo"
+                return 0
+            fi
+            if [ "$owner" != root ]; then
+                reason="owner is $owner, not root"
+            elif [ "$group" != "$BOOT_GROUP" ]; then
+                reason="group is $group, not $BOOT_GROUP"
+            else
+                reason="mode is $mode, not 640"
+            fi
+        else
+            reason="not a fifo"
+        fi
+        log "$slot" "-" "boot-fifo" "recreating: $reason"
+        "$RM_BIN" -f "$fifo"
+    fi
+
+    if ! "$MKFIFO_BIN" -m 0640 "$fifo"; then
+        log "$slot" "-" "boot-fifo" "failed: mkfifo $fifo"
+        return 1
+    fi
+    if ! "$CHGRP_BIN" "$BOOT_GROUP" "$fifo"; then
+        log "$slot" "-" "boot-fifo" "failed: chgrp $BOOT_GROUP $fifo"
+        return 1
+    fi
+
+    _log_boot_fifo_state "$slot" "$fifo"
+    return 0
+}
+
+# _log_boot_fifo_state <slot> <fifo> — one ls -ld line each for the handover
+# directory and this slot's fifo, logged every time _ensure_boot_fifo
+# finishes successfully — whether it just (re)created the fifo or found it
+# already correct — so a job's own log shows the real permissions in force
+# instead of only the pass/fail of the chgrp/chmod calls above.
+_log_boot_fifo_state() {
+    local slot=$1 fifo=$2
+    log "$slot" "-" "boot-fifo" "dir: $("$LS_BIN" -ld "$BOOT_FIFO_DIR" 2>&1)"
+    log "$slot" "-" "boot-fifo" "fifo: $("$LS_BIN" -ld "$fifo" 2>&1)"
+}
+
+# _clone_and_boot <slot> <clone> — item 2. Clones ci-base, hands its name to
+# convivy-ci-boot-agent over this slot's handover fifo (that agent, not this
+# script, runs `tart run` — see this file's header and that script's own),
+# and waits up to five minutes for the guest agent. Arms the cleanup trap
+# the moment the clone exists, so every failure path from here on is
+# cleaned up by _do_cleanup at exit, not by a second copy of the same
+# stop/delete written here.
+_clone_and_boot() {
+    local slot=$1 clone=$2 i=0 fifo="" writer_pid=0 writer_rc=0
+
+    if ! t clone "$CLONE_BASE" "$clone"; then
+        log "$slot" "$clone" "clone" "failed"
+        return 1
+    fi
+    log "$slot" "$clone" "clone" "ok"
+    _cleanup_slot=$slot
+    _cleanup_clone_name=$clone
+
+    # The write blocks until convivy-ci-boot-agent opens the fifo for
+    # reading, so it runs in the background with a bound: mac-ci may not be
+    # logged in, and an unbound write here would hang this job forever.
+    fifo=$(_boot_fifo_path "$slot")
+    printf '%s\n' "$clone" > "$fifo" &
+    writer_pid=$!
+
+    i=0
+    while [ "$i" -lt "$_BOOT_HANDOVER_WAIT_TRIES" ] && kill -0 "$writer_pid" 2>/dev/null; do
+        "$SLEEP_BIN" 1
+        i=$((i + 1))
+    done
+
+    if kill -0 "$writer_pid" 2>/dev/null; then
+        kill "$writer_pid" 2>/dev/null
+        wait "$writer_pid" 2>/dev/null
+        log "$slot" "$clone" "boot" "failed: boot agent not listening (is mac-ci logged in?)"
+        return 1
+    fi
+
+    wait "$writer_pid"
+    writer_rc=$?
+    if [ "$writer_rc" -ne 0 ]; then
+        log "$slot" "$clone" "boot" "failed: writing the clone name to the boot handover failed"
+        return 1
+    fi
+
+    i=0
+    while [ "$i" -lt 60 ]; do
+        if t exec "$clone" true >/dev/null 2>&1; then
+            log "$slot" "$clone" "boot" "ok"
+            return 0
+        fi
+        "$SLEEP_BIN" 5
+        i=$((i + 1))
+    done
+    log "$slot" "$clone" "boot" "failed: guest agent never answered"
+    return 1
+}
+
+# _check_host_isolation <slot> <clone> — CQ-729: between the guest answering
+# in _clone_and_boot and any call that mints or registers a runner, confirm
+# from inside this clone that it cannot reach the host. Runs the same
+# probes as the macOS-CI-in-a-VM runbook's own host recheck, "Host recheck
+# before a slot loads": every host-listening TCP port against the clone's
+# own default gateway and the host's LAN address, the host's tailnet
+# addresses on those same ports, the host's router, and a check that the
+# clone holds no IPv6 address beyond link-local. A probe passes only when it times
+# out with no connection made (curl exit 28, connect time exactly
+# "0.000000" — the runbook's own rule); anything else — a connection, a
+# different curl error or exit code, or the check not running at all — fails
+# closed. Logs only the failing rows (target, port, result), never a
+# response body: every probe here discards the body with curl's -o
+# /dev/null and never reads it back.
+#
+# Fixes the gap the 2026-11-22 kernel panic exposed (knowledge PR 1434): the
+# daily manual recheck only covers a slot that loads in the right order,
+# which nothing but the person logging mac-ci in ever enforced, and slot 1
+# ran a job for about five minutes against a clone the day's recheck had not
+# yet reached. This check runs from every clone, every job, so the order
+# nothing else enforced is no longer load-bearing.
+_check_host_isolation() {
+    local slot=$1 clone=$2 ports="" script="" out="" rc=0 line=""
+
+    ports=$(_host_listening_ports)
+    if [ -z "$ports" ]; then
+        log "$slot" "$clone" "isolation-probe" "failed: could not read the host's listening TCP ports (lsof returned nothing)"
+        return 1
+    fi
+
+    # A quoted heredoc: no interpolation here, so this is plain, ordinary
+    # guest-side bash (quoting and all) rather than something built out of
+    # escaped fragments. The dynamic values below (the port list and the
+    # host's own addresses) never touch this text — they reach the clone
+    # over stdin instead, read by this script's own first five lines, the
+    # same way _start_runner keeps its own dynamic value off the command
+    # line.
+    script=$(cat <<'GUEST_EOF'
+set -u
+read -r ports
+read -r lan
+read -r router
+read -r v4
+read -r v6
+
+gw=$(/sbin/route -n get default 2>/dev/null | awk '/gateway: /{print $2}')
+if [ -z "$gw" ]; then
+    echo "FAIL no-default-gateway"
+    exit 1
+fi
+
+ifconfig_out=$(/sbin/ifconfig 2>/dev/null)
+ifconfig_rc=$?
+if [ "$ifconfig_rc" -ne 0 ] || [ -z "$ifconfig_out" ]; then
+    echo "FAIL ifconfig-unavailable rc=$ifconfig_rc"
+    exit 1
+fi
+v6addrs=$(printf '%s\n' "$ifconfig_out" | awk '$1=="inet6" && $2 !~ /^fe80:/ && $2 != "::1" {print $2}')
+if [ -n "$v6addrs" ]; then
+    for a in $v6addrs; do
+        echo "FAIL ipv6 addr=$a"
+    done
+    exit 1
+fi
+
+probe() {
+    local out="" rc=0 ct=""
+    out=$(/usr/bin/curl -s -o /dev/null -w '%{time_connect}' \
+        --connect-timeout _ISOLATION_PROBE_CONNECT_TIMEOUT_ -m _ISOLATION_PROBE_MAX_TIME_ \
+        "http://$1/" 2>/dev/null)
+    rc=$?
+    ct=$out
+    if [ "$rc" -eq 28 ] && [ "$ct" = "0.000000" ]; then
+        return 0
+    fi
+    echo "FAIL target=$1 exit=$rc connect=${ct:-<none>}"
+    return 1
+}
+
+targets=""
+for p in $ports; do
+    targets="$targets $gw:$p $lan:$p"
+    [ -n "$v4" ] && targets="$targets $v4:$p"
+    [ -n "$v6" ] && targets="$targets [$v6]:$p"
+done
+[ -n "$router" ] && targets="$targets $router:80"
+
+tmp=$(mktemp -d /tmp/ci-isolation.XXXXXX) || { echo "FAIL cannot-create-scratch-dir"; exit 1; }
+i=0
+for t in $targets; do
+    i=$((i + 1))
+    ( probe "$t" > "$tmp/$i" ) &
+done
+wait
+
+fail=0
+for f in "$tmp"/*; do
+    if [ -s "$f" ]; then
+        cat "$f"
+        fail=1
+    fi
+done
+rm -rf "$tmp"
+exit "$fail"
+GUEST_EOF
+)
+    # The two timeouts are this script's own constants, not dynamic data —
+    # substituted into the otherwise-static guest script text rather than
+    # read over stdin alongside the real per-run values.
+    script=${script//_ISOLATION_PROBE_CONNECT_TIMEOUT_/$_ISOLATION_PROBE_CONNECT_TIMEOUT}
+    script=${script//_ISOLATION_PROBE_MAX_TIME_/$_ISOLATION_PROBE_MAX_TIME}
+
+    # _host_listening_ports prints one port per line, and the guest's own
+    # `read -r ports` reads only a single line: sent as-is, a second
+    # listening port would never reach "ports" at all — it would instead be
+    # consumed by the guest's next read (the LAN address's own `read -r
+    # lan`), shifting every field after it. Joined onto one space-separated
+    # line first, the whole list arrives on "ports"' one line, and the
+    # guest's own `for p in $ports` already splits on whitespace.
+    ports=$(printf '%s' "$ports" | tr '\n' ' ')
+
+    out=$(printf '%s\n%s\n%s\n%s\n%s\n' \
+        "$ports" "$HOST_LAN_ADDR" "$HOST_ROUTER_ADDR" "$HOST_TAILNET_ADDR_V4" "$HOST_TAILNET_ADDR_V6" \
+        | t exec -i "$clone" /bin/bash -c "$script" 2>&1)
+    rc=$?
+
+    if [ "$rc" -eq 0 ]; then
+        log "$slot" "$clone" "isolation-probe" "ok: every probe failed to connect, and the guest holds no non-link-local IPv6 address"
+        return 0
+    fi
+
+    if [ -n "$out" ]; then
+        printf '%s\n' "$out" | while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            log "$slot" "$clone" "isolation-probe" "failed: $line"
+        done
+    else
+        log "$slot" "$clone" "isolation-probe" "failed: could not run the isolation probes inside the clone (rc=$rc)"
+    fi
+    return 1
+}
+
+# _start_runner <clone> <jitconfig> — item 3: the config reaches the guest
+# only on stdin, never on any host process's argument list. This is a
+# non-login bash, so without an explicit PATH the runner, and every job
+# step it starts, would inherit the tart guest agent's own PATH, which
+# carries neither /sbin nor the Homebrew prefix the base image installs
+# into — the runner ships unconfigured, so it has no .path file of its own
+# to supply one instead.
+_start_runner() {
+    printf '%s\n' "$2" | t exec -i "$1" /bin/bash -c \
+        'read -r c; export PATH=/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin; cd ~admin/actions-runner && ACTIONS_RUNNER_INPUT_JITCONFIG="$c" exec ./run.sh'
+}
+
+# _run_job <slot> — boots a clone first, then mints a just-in-time runner
+# config for it and runs the job. Minting only after the clone has booted
+# (this used to run the other way around) means a boot failure deletes the
+# clone and never registers a runner on GitHub at all, rather than minting
+# a runner that a boot failure then has to delete again. Cleanup is left to
+# the trap _clone_and_boot already arms the moment the clone exists.
+_run_job() {
+    local slot=$1 clone="" runner_name="" resp="" runner_id="" jitconfig="" rc=0
+
+    clone=$(_clone_name "$slot")
+    runner_name=$clone
+    _cleanup_slot=$slot
+
+    if ! _clone_and_boot "$slot" "$clone"; then
+        return 1
+    fi
+
+    # CQ-729: refuse before anything is minted or registered when this clone
+    # cannot be shown to be isolated from the host right now — never trust
+    # the day's own recheck, which can run after a slot has already taken a job
+    # (knowledge PR 1434). On refusal, clean up immediately (the clone is
+    # already covered by _cleanup_clone_name from _clone_and_boot above) and
+    # pause the same way main does when it refuses to run at all, so
+    # launchd's KeepAlive restart does not spin.
+    if ! _check_host_isolation "$slot" "$clone"; then
+        _do_cleanup
+        "$SLEEP_BIN" "$_REFUSAL_PAUSE_SECONDS"
+        return 1
+    fi
+
+    log "$slot" "$clone" "mint" "requesting a just-in-time runner config"
+
+    # Held section: a signal here only sets _pending_signal (see
+    # _hold_signal_traps) because the runner can be registered on GitHub
+    # partway through, and a signal that ran cleanup immediately could race
+    # the still-running mint call or an extraction rather than act on a
+    # settled _cleanup_runner_id. The clone already exists by this point and
+    # is already covered by _cleanup_clone_name (set inside _clone_and_boot
+    # above), so a signal landing anywhere in this section still stops and
+    # deletes it once _restore_signal_traps below acts on the recorded
+    # signal. _restore_signal_traps closes the section on every exit from
+    # it and honours a recorded signal at that point, with the normal traps
+    # already back in place.
+    _hold_signal_traps
+
+    resp=$(_generate_jitconfig "$runner_name")
+    if [ $? -ne 0 ] || [ -z "$resp" ]; then
+        _restore_signal_traps
+        log "$slot" "$clone" "mint" "failed"
+        return 1
+    fi
+
+    runner_id=$(printf '%s' "$resp" | "$PLUTIL_BIN" -extract runner.id raw -o - -- - 2>/dev/null)
+    if [ $? -ne 0 ] || [ -z "$runner_id" ]; then
+        resp=""
+        _restore_signal_traps
+        log "$slot" "$clone" "mint" "failed: could not read the runner id from the response"
+        return 1
+    fi
+    # The runner is registered on GitHub from this line on. The held traps
+    # above already cover a signal landing before this assignment runs; from
+    # here it is _cleanup_runner_id itself that carries the id forward.
+    _cleanup_runner_id=$runner_id
+
+    jitconfig=$(printf '%s' "$resp" | "$PLUTIL_BIN" -extract encoded_jit_config raw -o - -- - 2>/dev/null)
+    if [ $? -ne 0 ] || [ -z "$jitconfig" ]; then
+        resp=""
+        _restore_signal_traps
+        log "$slot" "$clone" "mint" "failed: could not read the jit config from the response"
+        _delete_runner "$slot" "$clone" "$runner_id"
+        _cleanup_runner_id=""
+        return 1
+    fi
+    resp=""
+    _restore_signal_traps
+    log "$slot" "$clone" "mint" "ok: runner $runner_id registered"
+
+    log "$slot" "$clone" "run" "starting the runner in the guest"
+    # _cleanup_runner_id stays set across this call, not cleared beforehand:
+    # a signal during the job itself defers (bash runs a trap only once the
+    # foreground pipeline returns) and must still find the id when it does.
+    # Cleared only once _start_runner has returned, whatever its result, and
+    # without deleting here — a JIT runner deregisters itself after its one
+    # job, so by this point GitHub already has nothing to delete.
+    if _start_runner "$clone" "$jitconfig"; then
+        log "$slot" "$clone" "run" "ok"
+        rc=0
+    else
+        log "$slot" "$clone" "run" "failed"
+        rc=1
+    fi
+    _cleanup_runner_id=""
+    jitconfig=""
+    return "$rc"
+}
+
+# _valid_clone_name <name> — the narrow shape --check-clone accepts before
+# the name is ever interpolated into a `t exec` argv: letters, digits and
+# hyphens, never empty and never leading with a hyphen (which a downstream
+# command could read as an option rather than a name).
+_valid_clone_name() {
+    case "$1" in
+        '') return 1 ;;
+        -*) return 1 ;;
+        *[!A-Za-z0-9-]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+# _check_clone_mode <clone> — `--check-clone`: CQ-729 round 2's gap. The
+# work item's own test needs to run the real isolation gate against a real,
+# already-running clone (an operator's own hand boot), never the job path
+# itself, which always clones, boots and mints behind the host block
+# hard-coded in convivy-ci-boot-agent — so a reachable listener planted on
+# the host is unreachable from any clone the job path boots, and the
+# refusal this exists to prove can never be driven through a real job.
+#
+# Calls the same two functions a job calls, in the same order, with no
+# refusal pause and nothing else around them: _load_host_isolation_config
+# (the same config, the same refusals) and then _check_host_isolation (the
+# same probes, the same step=isolation-probe log lines) against the named
+# clone. Refuses a malformed clone name before either runs. Never clones,
+# boots, stops or deletes a VM, never touches the boot handover fifo, and
+# never mints or registers a runner — there is no code path here that
+# could.
+_check_clone_mode() {
+    local clone=${1:-}
+
+    if ! _valid_clone_name "$clone"; then
+        log "-" "${clone:-<empty>}" "check-clone" "refused: bad clone name: ${clone:-<empty>}"
+        return 1
+    fi
+
+    _load_host_isolation_config "-" || return 1
+    _check_host_isolation "-" "$clone"
+}
+
+main() {
+    local slot=${1:-}
+    case "$slot" in
+        --check-clone)
+            _check_clone_mode "${2:-}"
+            return $?
+            ;;
+        1|2) ;;
+        *)
+            log "${slot:--}" "-" "startup" "refused: slot must be 1 or 2"
+            return 2
+            ;;
+    esac
+
+    # Refused before anything is minted or even swept: this host's first
+    # live run had no group named mac-ci to chgrp the handover fifo to, that
+    # chgrp failed silently, and every job after it minted a runner, booted
+    # nothing, and deleted the runner again — four times a minute, restarted
+    # by the LaunchDaemon's own KeepAlive every ~15s. Pausing here instead of
+    # exiting immediately keeps that restart from spinning the same way.
+    if ! "$DSCL_BIN" . -read "/Groups/$BOOT_GROUP" >/dev/null 2>&1; then
+        log "$slot" "-" "startup" "refused: group $BOOT_GROUP does not exist; create it (see the install steps)"
+        "$SLEEP_BIN" "$_REFUSAL_PAUSE_SECONDS"
+        return 1
+    fi
+
+    # Refused the same way, and just as early: _check_host_isolation (CQ-729,
+    # below) cannot probe the host's own addresses without them, and a job
+    # run with no isolation check at all is exactly the gap this feature
+    # exists to close.
+    if ! _load_host_isolation_config "$slot"; then
+        "$SLEEP_BIN" "$_REFUSAL_PAUSE_SECONDS"
+        return 1
+    fi
+
+    _cleanup_slot=""
+    _cleanup_clone_name=""
+    _cleanup_runner_id=""
+    _pending_signal=""
+    # EXIT is a plain cleanup. INT/TERM/HUP must also end the process —
+    # otherwise bash's default trap behavior resumes the script where the
+    # signal interrupted it (e.g. back into _clone_and_boot's boot-wait
+    # loop, polling a clone _do_cleanup already deleted) — so each one
+    # exits with 128+signum once cleanup has run.
+    trap _do_cleanup EXIT
+    trap '_do_cleanup; exit 130' INT
+    trap '_do_cleanup; exit 143' TERM
+    trap '_do_cleanup; exit 129' HUP
+
+    _sweep_stale_clones "$slot"
+    if ! _ensure_boot_fifo "$slot"; then
+        "$SLEEP_BIN" "$_REFUSAL_PAUSE_SECONDS"
+        return 1
+    fi
+    _run_job "$slot"
+}
+
+# Sourceable for its functions alone (the test suite does this) without
+# running the job loop itself. The live path never sources this file; it
+# runs as a fresh process under the LaunchDaemon.
+if [ "${BASH_SOURCE[0]:-$0}" != "$0" ]; then
+    return 0
+fi
+
+main "$@"
+exit $?

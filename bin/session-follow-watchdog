@@ -1,4 +1,4 @@
-#!/usr/bin/env python3.11
+#!/usr/bin/env python3
 """session-follow-watchdog — notices leaked `session-agent state --follow` processes.
 
 WHAT HAPPENED, measured 2026-08-12. `session-agent state <name> --follow` never
@@ -61,6 +61,10 @@ from datetime import date
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib" / "agent-platform"))
+
+import python_floor  # noqa: E402
+python_floor.ensure_floor("session-follow-watchdog", __file__)
+
 import signal_client  # noqa: E402
 
 PS_CMD = ["ps", "-ax", "-o", "pid=,ppid=,command="]

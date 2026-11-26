@@ -1,0 +1,8 @@
+{
+  "ok": false,
+  "error": {
+    "kind": "no_such_method",
+    "message": "the endpoint does not serve this verb",
+    "detail": {}
+  }
+}

@@ -14,6 +14,8 @@ from contextlib import contextmanager
 
 import pytest
 
+from mint_token_lifecycle import RevocationLedger
+
 BIN = pathlib.Path(__file__).resolve().parent.parent / "bin" / "dependabot-review"
 
 
@@ -465,26 +467,31 @@ def test_main_threads_the_minted_tokens_env_into_every_gh_call(monkeypatch):
     """Drives `main`'s real `GA.read_token_env` (only `GA.installed_app` and
     `GA.mint_token` are stubbed — `GA.gh_env` runs for real), so this pins
     the actual environment a `gh` subprocess receives: the minted token under
-    `GH_TOKEN`, and an empty, throwaway `GH_CONFIG_DIR`."""
+    `GH_TOKEN`, and an empty, throwaway `GH_CONFIG_DIR`.
+
+    The stubbed `mint_token` revokes its token the instant the `with` block
+    that yielded it exits; `fake_run` asserts the token it was handed is
+    still live, catching a `gh` call that ran after that block had already
+    closed (PR #1254's `publish_scan` shape)."""
     monkeypatch.setattr(dr, "is_dispatch_target", lambda r: True)
     monkeypatch.setattr(
         dr.GA, "installed_app",
         lambda: dr.GA.InstalledApp(app_id="1", key_path=pathlib.Path("/dev/null"), slug=None))
 
-    @contextmanager
-    def fake_mint_token(repo_slug, verb, *, key_path, app_id,
-                        label="the install's GitHub App", opener=None):
+    ledger = RevocationLedger()
+
+    def _check(repo_slug, verb):
         assert repo_slug == "convivy/widget"
         assert verb == "read"
-        yield "ghs_minted_token"
-
-    monkeypatch.setattr(dr.GA, "mint_token", fake_mint_token)
+    monkeypatch.setattr(dr.GA, "mint_token",
+                        ledger.mint_token_stub(token="ghs_minted_token", check=_check))
 
     captured = []
 
     def fake_run(argv, **kwargs):
         env = kwargs.get("env")
         assert env["GH_TOKEN"] == "ghs_minted_token"
+        ledger.assert_live(env["GH_TOKEN"])
         config_dir = pathlib.Path(env["GH_CONFIG_DIR"])
         assert config_dir.is_dir()
         assert list(config_dir.iterdir()) == []

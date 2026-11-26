@@ -82,7 +82,20 @@ class RegistryUnavailable(RuntimeError):
     not fail open. A failed read is "unknown", never "no private crews", so
     every caller here raises rather than falling back to an empty or partial
     document — `_load_raw()` and `_load_raw_live()` both raise this, and
-    nothing in this module catches it."""
+    nothing in this module catches it.
+
+    `status`/`body` carry the Library's own HTTP status and parsed body when
+    the failure was an `HTTPError` — `None`/`None` for every other cause (no
+    token, a network error, a non-dict 200 body) — so a caller that needs to
+    tell a version-negotiation refusal apart from an ordinary one (`bin/
+    agentctl`'s `cmd_crew_scope_seed_defaults`, against `crew_scope.
+    is_unversioned_library`) can read them off the exception rather than
+    `_fetch_registry_from_library` losing that shape on every raise."""
+
+    def __init__(self, message: str, *, status: int | None = None, body: Any = None):
+        super().__init__(message)
+        self.status = status
+        self.body = body
 
 
 # THE REGISTRY SOURCE (CQ·563, Epic E37, the operator's approval 2026-10-25).
@@ -136,6 +149,18 @@ _REGISTRY_ROUTE = "/registry"
 # hold it forever.
 _REGISTRY_TIMEOUT_S = 5
 
+# The narrow seam `review_launch.main` uses (CQ·665 follow-up): that launcher
+# runs as root with `HOME=/var/root` (`bin/review-launch`'s `_ROOT_ENV`), so
+# neither the env var below nor a `Path.home()`-relative file names a
+# credential any install ever writes for it — see `_registry_token()`.
+# `None` (the default, and every other caller's own state for the whole of
+# a process's life) leaves `_registry_token()`'s environment-then-home order
+# exactly as it was; only `review_launch.main` ever sets this, once, before
+# its own single `projects.raw_document()` call. Never an environment
+# variable — a root process must not let `agents`, which controls the
+# environment `sudo` forwards it, choose where root reads a credential from.
+REGISTRY_TOKEN_PATH_OVERRIDE: Path | None = None
+
 
 def _registry_token_file() -> Path:
     """Where the registry-reader credential lives, resolved from `Path.home()`
@@ -149,10 +174,20 @@ def _registry_token_file() -> Path:
 
 
 def _registry_token() -> str | None:
-    """The registry-reader credential from `AGENT_PLATFORM_REGISTRY_TOKEN` or
-    `_registry_token_file()`, or `None` when neither holds one. Never falls
-    back to `signal_client.token()`'s general credential: that one lacks
-    `registry.read` and the Library refuses it with 403."""
+    """The registry-reader credential from `REGISTRY_TOKEN_PATH_OVERRIDE`
+    when set, else `AGENT_PLATFORM_REGISTRY_TOKEN` or `_registry_token_file()`,
+    or `None` when none of those holds one. The override, when set, is the
+    ONLY source consulted — it exists for exactly one caller
+    (`review_launch.main`) whose own home is not where this credential lives;
+    every other caller leaves it `None` and keeps the plain
+    environment-then-home order. Never falls back to `signal_client.token()`'s
+    general credential: that one lacks `registry.read` and the Library
+    refuses it with 403."""
+    if REGISTRY_TOKEN_PATH_OVERRIDE is not None:
+        try:
+            return REGISTRY_TOKEN_PATH_OVERRIDE.read_text().strip() or None
+        except OSError:
+            return None
     tok = os.environ.get(REGISTRY_TOKEN_ENV, "").strip()
     if tok:
         return tok
@@ -162,26 +197,45 @@ def _registry_token() -> str | None:
         return None
 
 
-def _fetch_registry_from_library() -> dict[str, Any]:
+def _fetch_registry_from_library(*, protocol_version: str | None = None) -> dict[str, Any]:
     """The whole registry document, read fresh from the Library's
     `GET /registry` — raises `RegistryUnavailable` on every way that can fail:
     no token, a network error or timeout, any status other than 200, or a
     200 body that is not a JSON object (the Library's own contract: "never an
     empty document", and "treat any answer other than 200 as no registry").
-    Never caught here; every caller fails closed on the raise."""
+    Never caught here; every caller fails closed on the raise.
+
+    `protocol_version`, when given, overrides the `Library-Protocol` header
+    this one call sends in place of `vault_plane.library_headers`'s own
+    `vault_plane.PROTOCOL_VERSION` ("1") — for `bin/agentctl`'s
+    `cmd_crew_scope_seed_defaults`, the one caller that must declare `1.2` to
+    see each crew's `reference_scope` on the document (the Library's
+    contract, §6.8: that field is served only from `1.2`). Every other
+    caller (`_load_raw`, `_load_raw_live`) leaves this unset and keeps
+    sending `1`, unchanged."""
     token = _registry_token()
     if not token:
+        if REGISTRY_TOKEN_PATH_OVERRIDE is not None:
+            raise RegistryUnavailable(
+                f"no registry token: {REGISTRY_TOKEN_PATH_OVERRIDE} could not be read")
         raise RegistryUnavailable(
             f"no registry token: {REGISTRY_TOKEN_ENV} is unset and "
             f"{_registry_token_file()} could not be read")
-    req = urllib.request.Request(
-        vault_plane.library_url(_REGISTRY_ROUTE),
-        headers=vault_plane.library_headers(token=token))
+    headers = vault_plane.library_headers(token=token)
+    if protocol_version is not None:
+        headers[vault_plane.PROTOCOL_HEADER] = protocol_version
+    req = urllib.request.Request(vault_plane.library_url(_REGISTRY_ROUTE), headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=_REGISTRY_TIMEOUT_S) as resp:
             body = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
-        raise RegistryUnavailable(f"GET {_REGISTRY_ROUTE} returned {e.code}") from e
+        raw = e.read()
+        try:
+            error_body = json.loads(raw.decode("utf-8")) if raw else {}
+        except ValueError:
+            error_body = {}
+        raise RegistryUnavailable(
+            f"GET {_REGISTRY_ROUTE} returned {e.code}", status=e.code, body=error_body) from e
     except Exception as e:
         raise RegistryUnavailable(
             f"GET {_REGISTRY_ROUTE} failed: {e.__class__.__name__}") from e
@@ -286,11 +340,28 @@ def valid_person_id(value: Any) -> bool:
     return isinstance(value, str) and bool(PERSON_ID_RE.fullmatch(value))
 
 
+def _central_or_split_kb_project(key: str, unit: dict[str, Any]) -> str | None:
+    """The KB project a central/split unit declares as its own: `key` (its own
+    registry slug) when `unit` has no `kb_project` field, else that field's
+    value — `crew_registration.build_row`'s own default, read back here so
+    `_declared_kb_targets` and `_kb_project_by_unit_repo` cannot drift on it
+    (reviewer, PR #1190).
+
+    Returns None when `unit`'s `kb` is not `central`/`split` — a `kb: local`
+    unit may carry a stray `kb_project` with no KB posture behind it
+    (agent-platform#988 round 3, security-reviewer) — or when the resulting
+    value is not a non-empty string."""
+    if unit.get("kb") not in ("central", "split"):
+        return None
+    kb_project = unit.get("kb_project", key)
+    return kb_project if isinstance(kb_project, str) and kb_project else None
+
+
 def _declared_kb_targets(raw: dict[str, Any], *, via_kb_scope_exceptions: bool = True) -> set[str]:
     """Every KB project slug `_validate_kb_project_targets` treats as real for a
     `kb_project_by_repo` target: a central/split unit's own `kb_project`
-    (`kb_slugs()`'s own rule, inlined against `raw` directly — `kb_slugs()`
-    reads through `load()`/`_load_raw()`, which calls
+    (`_central_or_split_kb_project`, inlined against `raw` directly —
+    `kb_slugs()` reads through `load()`/`_load_raw()`, which calls
     `_validate_kb_project_targets`, so calling it here would recurse), some
     `kb_scope_exceptions` entry's `kb_project` (a recorded, reviewed
     narrowing), or a `_kb_legacy` slug.
@@ -305,22 +376,16 @@ def _declared_kb_targets(raw: dict[str, Any], *, via_kb_scope_exceptions: bool =
     `kb_project_by_repo` target has no such problem, since no route folds a
     `kb_project_by_repo` value into this set.
 
-    A unit whose `kb` is not `central`/`split` contributes nothing from its own
-    `kb_project` field — a `kb: local` unit may carry a stray `kb_project` with
-    no KB posture behind it (agent-platform#988 round 3, security-reviewer),
-    and the central/split filter is what keeps that from counting as a
-    declaration. Every `kb_scope_exceptions` value must itself be a non-empty
-    string to count — an empty one bypassed this set until round 3 (reviewer,
-    round 2) because `isinstance("", str)` is true even though `""` names
-    nothing."""
+    Every `kb_scope_exceptions` value must itself be a non-empty string to
+    count — an empty one bypassed this set until round 3 (reviewer, round 2)
+    because `isinstance("", str)` is true even though `""` names nothing."""
     out: set[str] = set()
     for key, unit in raw.items():
         if key.startswith("_") or not isinstance(unit, dict):
             continue
-        if unit.get("kb") in ("central", "split"):
-            kb_project = unit.get("kb_project", key)
-            if isinstance(kb_project, str) and kb_project:
-                out.add(kb_project)
+        kb_project = _central_or_split_kb_project(key, unit)
+        if kb_project is not None:
+            out.add(kb_project)
         if via_kb_scope_exceptions:
             for exc in unit.get("kb_scope_exceptions", {}).values():
                 if isinstance(exc, dict) and isinstance(exc.get("kb_project"), str) \
@@ -572,6 +637,30 @@ def crew_for_repo(repo: str | None, knowledge_root: Path | str | None = None) ->
     return project if project == repo else None
 
 
+def entity_for_repo(repo: str | None, knowledge_root: Path | str | None = None) -> str | None:
+    """The entity (platform/decisions/0099 item 7, E44) of the crew that owns
+    REPO — read off the exact same unit `crew_for_repo` would match, never a
+    second lookup keyed on the crew name it returns, since a unit's own
+    `crew` field need not equal its registry slug. `None` when no unit names
+    the repo, or when the matching unit carries no entity."""
+    if not repo:
+        return None
+    for u in load().values():
+        if repo in list(u.get("repos", [])) + list(u.get("aliases", [])):
+            entity = u.get("entity")
+            return entity if isinstance(entity, str) and entity else None
+    if default_profile_refused(repo):
+        return None
+    project = resolve_project(repo, knowledge_root)
+    if project != repo:
+        return None
+    unit = get(project)
+    if not unit:
+        return None
+    entity = unit.get("entity")
+    return entity if isinstance(entity, str) and entity else None
+
+
 def repo_github_slug(repo: str, unit: dict[str, Any] | None = None) -> str:
     """`owner/repo` for *repo*, the expansion `--on` has always carried: a name
     already containing `/` is returned unchanged. Otherwise the owner is the
@@ -784,13 +873,15 @@ def kb_scope_exceptions() -> dict[str, dict[str, str]]:
 # (above `_load_raw`) refuses to load a registry whose `kb_project` names no
 # declared KB project or whose `reason` is missing or empty (security review,
 # agent-platform#988 round 2).
-def _explicit_project_by_name() -> dict[str, str]:
-    """Every name `resolve_project` resolves explicitly, built fresh from each
-    unit's own `kb_project_by_repo` and `kb_scope_exceptions` fields rather than
-    read from a hand-maintained table — see the comment above this function.
+def _load_units_or_degrade() -> dict[str, dict[str, Any]]:
+    """`load()`, degrading to `{}` rather than raising when the registry cannot
+    be read — the one loader `_explicit_project_by_name` and `resolve_project`'s
+    own unit-repo lookup both read through, so a `PROJECTS_JSON` read failure
+    degrades the same way for either route rather than two paths disagreeing on
+    how to fail.
 
-    `{}` rather than a raised exception when the registry cannot be read: the
-    hand-maintained table this replaces never touched the registry at all, so
+    `{}` rather than a raised exception: the hand-maintained table
+    `_explicit_project_by_name` replaces never touched the registry at all, so
     every existing caller of `resolve_project`/`EXPLICIT_PROJECT_BY_NAME`
     (`knowledge-ctx`'s `detect_project`, `agentctl`'s `default_profile`) still
     expects an unreadable registry to read as "no explicit mapping", the same
@@ -806,18 +897,58 @@ def _explicit_project_by_name() -> dict[str, str]:
     KB project must refuse loudly rather than read as "no mapping" and fall
     through to a directory check that was never the point."""
     try:
-        raw_units = load()
+        return load()
     except (OSError, json.JSONDecodeError, RegistryUnavailable) as e:
-        print(f"projects: _explicit_project_by_name() could not read the "
-              f"registry ({e}); treating it as no explicit mapping this run.",
-              file=sys.stderr)
+        print(f"projects: the registry could not be read ({e}); treating it as "
+              f"no explicit mapping this run.", file=sys.stderr)
         return {}
+
+
+def _explicit_project_by_name(
+        raw_units: dict[str, dict[str, Any]] | None = None) -> dict[str, str]:
+    """Every name `resolve_project` resolves explicitly, built fresh from each
+    unit's own `kb_project_by_repo` and `kb_scope_exceptions` fields rather than
+    read from a hand-maintained table — see the comment above this function.
+
+    `raw_units` lets `resolve_project` pass the one registry read it already did
+    for this call rather than this function reading the registry again;
+    callers with no read of their own (`__getattr__`'s `EXPLICIT_PROJECT_BY_NAME`)
+    leave it unset and this function reads through `_load_units_or_degrade`
+    itself."""
+    if raw_units is None:
+        raw_units = _load_units_or_degrade()
     out: dict[str, str] = {}
     for unit in raw_units.values():
         for name, entry in unit.get("kb_project_by_repo", {}).items():
             out[name] = entry["kb_project"]
         for repo, exc in unit.get("kb_scope_exceptions", {}).items():
             out[repo] = exc["kb_project"]
+    return out
+
+
+def _kb_project_by_unit_repo(raw_units: dict[str, dict[str, Any]]) -> dict[str, str]:
+    """The `kb_project` a repo resolves to through the unit that lists it in its
+    own `repos`, for a repo no explicit row names (CQ·680). Resolves only when:
+    exactly one unit's `repos` lists the name (a repo two units both claim
+    resolves through neither); and `_central_or_split_kb_project` names one for
+    that unit — the same helper `_declared_kb_targets` reads, so a unit whose
+    row omits `kb_project` resolves to its own slug here exactly as it does
+    there, rather than to nothing (reviewer, PR #1190)."""
+    listed_by: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+    for key, unit in raw_units.items():
+        if not isinstance(unit, dict):
+            continue
+        for repo in unit.get("repos", []):
+            if isinstance(repo, str):
+                listed_by.setdefault(repo, []).append((key, unit))
+    out: dict[str, str] = {}
+    for repo, listing_units in listed_by.items():
+        if len(listing_units) != 1:
+            continue
+        key, unit = listing_units[0]
+        kb_project = _central_or_split_kb_project(key, unit)
+        if kb_project is not None:
+            out[repo] = kb_project
     return out
 
 
@@ -852,11 +983,11 @@ def valid_crew(value: Any) -> bool:
     applies to both, extracted so a reader outside this module
     (`bin/render-co-style`) can reuse it rather than copy the check out of
     sync. `deck_key_for` in `co_style_render.py` uses a unit's `tmux_session`
-    field when set, else its `crew` field, as a dict key for both Deck's
-    `sessions` and `railNames` maps; a list or dict there raises
-    `TypeError: unhashable type` building the key, and an int alongside
-    other units' string keys raises later, sorting the keys to write
-    (PR #1066 round 4; `tmux_session` checked the same way, CQ-603)."""
+    field when set, else its `crew` field, as a dict key for Deck's
+    `railNames` map; a list or dict there raises `TypeError: unhashable
+    type` building the key, and an int alongside other units' string keys
+    raises later, sorting the keys to write (PR #1066 round 4;
+    `tmux_session` checked the same way, CQ-603)."""
     return value is None or isinstance(value, str)
 
 
@@ -880,16 +1011,22 @@ def valid_name(value: Any) -> bool:
 def resolve_project(name: str | None, knowledge_root: Path | str | None = None) -> str | None:
     """The KB project a directory or repo NAME maps to, or None.
 
-    The registry's explicit rows (`_explicit_project_by_name`) win. Otherwise
-    `<name>` maps to project `<name>` when `<knowledge_root>/projects/<name>/`
-    exists, which is what lets an adopter's crews resolve without a row in the
-    registry (company decision 0011). A name that is not a plain directory name
+    The registry's explicit rows (`_explicit_project_by_name`) win. Next, the
+    `kb_project` of the single central/split unit that lists `name` in its own
+    `repos` (`_kb_project_by_unit_repo`, CQ·680). Otherwise `<name>` maps to
+    project `<name>` when `<knowledge_root>/projects/<name>/` exists, which is
+    what lets an adopter's crews resolve without a row in the registry
+    (company decision 0011). A name that is not a plain directory name
     resolves to nothing rather than reaching a path outside `projects/`."""
     if not name:
         return None
-    explicit = _explicit_project_by_name().get(name)
+    raw_units = _load_units_or_degrade()
+    explicit = _explicit_project_by_name(raw_units).get(name)
     if explicit:
         return explicit
+    by_unit_repo = _kb_project_by_unit_repo(raw_units).get(name)
+    if by_unit_repo:
+        return by_unit_repo
     if not _NAME_OK.match(name):
         return None
     root = Path(knowledge_root) if knowledge_root else BR.root() / "knowledge"
@@ -1426,10 +1563,9 @@ def validate_registry(raw: dict[str, Any]) -> None:
                 errors.append(
                     f"{slug} {color_field} {u.get(color_field)!r} must be a "
                     f"'#rrggbb'-shaped string")
-        # co_badge (an iTerm profile's badge text) and co_deck_theme (a named Deck
-        # palette theme, e.g. "indigo" — never a hex color) render alongside the
-        # colour fields above (co_style_render.py, CQ-590) but are plain labels.
-        for text_field in ("co_badge", "co_deck_theme"):
+        # co_badge (an iTerm profile's badge text) renders alongside the colour
+        # fields above (co_style_render.py, CQ-590) but is a plain label.
+        for text_field in ("co_badge",):
             if text_field in u and not (isinstance(u[text_field], str) and u[text_field]):
                 errors.append(f"{slug} {text_field} must be a non-empty string when present")
         if "profiled_dirs" in u and not (

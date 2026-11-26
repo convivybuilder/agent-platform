@@ -1,4 +1,4 @@
-#!/usr/bin/env python3.11
+#!/usr/bin/env python3
 """velocity-report — Builder engineering velocity, total + by product/bucket.
 
 A read-only harvester that rolls up throughput / volume / stability / decisions
@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -39,16 +40,20 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib" / "agent-platform"))
+import python_floor  # noqa: E402
+python_floor.ensure_floor("velocity-report", __file__)
+
 class FetchError(Exception):
     """A GitHub fetch failed after retries — distinct from 'the repo has no GitHub
     remote.' The caller carries forward the last-known-good value instead of writing
     a false zero, so a transient gh blip never pollutes the metrics or the history."""
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib" / "agent-platform"))
 import builder_root as BR  # noqa: E402
 import operator_config  # noqa: E402
 import projects  # noqa: E402
 import github_app as GA  # noqa: E402
+import signal_client  # noqa: E402
 # The repos root, where every bucket's checkout lives (builder_root.root(),
 # company/decisions/0008); run records come from data_root() below.
 CONVIVY = BR.root()
@@ -223,13 +228,37 @@ def gh_full(repo: str) -> str:
     return f"{GH_OWNER.get(repo, 'convivy')}/{repo}"
 
 
-def _git(repo: str, args: list[str]) -> str | None:
+# A GitHub remote URL in the HTTPS, `ssh://git@` or `git@host:` form,
+# capturing its `owner/repo` — the same shape `worktrees._GITHUB_REMOTE_RE`
+# and `main_suite._GITHUB_REMOTE_RE` recognize, copied rather than imported
+# (this is a script, not an importable module).
+_GITHUB_REMOTE_RE = re.compile(
+    r"^(?:https://|ssh://git@|git@)github\.com[:/](?P<slug>[^/]+/[^/]+?)(?:\.git)?/?$",
+    re.IGNORECASE)
+
+
+def _origin_github_slug(repo: str) -> str | None:
+    """`owner/repo` for `repo`'s own cloned `origin` remote, parsed straight off
+    that URL — never through the registry's `gh_full`/`GH_OWNER`, which a fetch
+    has no business needing just to name the repo its own clone is already
+    pointed at (E10 S10a revise round 2). `None` when there is no local clone,
+    no `origin` remote, or a remote `_GITHUB_REMOTE_RE` does not match — the
+    caller falls back to `gh_full` in that case, the one case this cannot cover:
+    a repo with no local clone at all has no checkout URL to parse."""
+    url = (_git(repo, ["remote", "get-url", "origin"]) or "").strip()
+    if not url:
+        return None
+    m = _GITHUB_REMOTE_RE.match(url)
+    return m.group("slug") if m else None
+
+
+def _git(repo: str, args: list[str], *, env: dict | None = None) -> str | None:
     p = repo_path(repo)
     if not (p / ".git").exists():
         return None
     try:
         r = subprocess.run(["git", "-C", str(p), *args],
-                           capture_output=True, text=True, timeout=60)
+                           capture_output=True, text=True, timeout=60, env=env)
     except (OSError, subprocess.SubprocessError):
         return None
     return r.stdout if r.returncode == 0 else None
@@ -237,8 +266,38 @@ def _git(repo: str, args: list[str]) -> str | None:
 
 def git_fetch(repo: str) -> None:
     """Refresh origin/* so commit/LOC counts reflect the pushed branch, not a
-    possibly-stale local clone (best-effort; offline/no-remote repos just skip)."""
-    _git(repo, ["fetch", "--quiet", "origin"])
+    possibly-stale local clone (best-effort; offline/no-remote repos just skip).
+
+    Authenticates with a minted convivy-bosun read token when the repo is on
+    GitHub (E10 S10a, platform/specs/github-credential-seam) — the same
+    `GA.run_git_config_pairs` pairs `cmd_git` (`bin/agentctl`) and
+    `dispatch_env`'s own seventh gap already build, never this process's own
+    ambient ssh key or `gh` login. A failed mint fetches nothing — as best-
+    effort as any other fetch failure here, but named on stderr rather than
+    silently skipped.
+
+    The slug is `_origin_github_slug`'s own parse of this clone's `origin`
+    remote, falling back to `gh_full`/`GH_OWNER` (the registry) only for a
+    repo with no local clone at all — there is no checkout URL to parse in
+    that case, and `_git` below is a no-op for it regardless (round 2)."""
+    if not _is_on_github(repo):
+        _git(repo, ["fetch", "--quiet", "origin"])
+        return
+    slug = _origin_github_slug(repo) or gh_full(repo)
+    try:
+        app = GA.installed_app()
+        with GA.mint_token(slug, "read", key_path=app.key_path, app_id=app.app_id) as token:
+            env = GA.strip_git_trace_env(dict(os.environ))
+            pairs = GA.run_git_config_pairs(token, slug)
+            start = int(env.get("GIT_CONFIG_COUNT") or 0)
+            for offset, (key, value) in enumerate(pairs):
+                env[f"GIT_CONFIG_KEY_{start + offset}"] = key
+                env[f"GIT_CONFIG_VALUE_{start + offset}"] = value
+            env["GIT_CONFIG_COUNT"] = str(start + len(pairs))
+            _git(repo, ["fetch", "--quiet", "origin"], env=env)
+    except GA.Unreadable as e:
+        print(f"velocity-report: cannot mint a read-only GitHub token for {slug} "
+              f"({e}); skipping fetch", file=sys.stderr)
 
 
 def main_ref(repo: str) -> str:
@@ -827,6 +886,49 @@ def backfill_history(weeks: int, now: datetime, baseline: dict, path: Path) -> i
     return added  # newly reconstructed points, not the file's total
 
 
+# --- Archives record (E39, CQ·643) -------------------------------------------
+
+def post_history_records(records: list[dict], current_week: str) -> None:
+    """Post each completed weekly history record as its own memory in the
+    Archives — kind `velocity-history-record`, one per week. `current_week`
+    (an `_iso_week_start` value) is skipped: `upsert_history` keeps rewriting
+    that week's record on every daily run until the week rolls over, and a
+    dedup key built from its content would turn each day's draft into a new
+    memory, leaving up to seven records for one week with no way to tell which
+    is final. The current week's value still reaches the Archives every day
+    inside the `velocity-report` snapshot.
+
+    A completed week is frozen once written, so the dedup key is derived from
+    the week alone — `velocity-history-record:<week>` — making each finished
+    week one memory that a resend changes nothing: a repost (even of a
+    backfilled record whose content differs from an earlier post, GH data
+    having settled since) carries the same key and is a no-op.
+
+    Best-effort per record, like every other poster in this module: a failed
+    post logs one line naming the kind and the reason and moves on to the next
+    record, never raising into the caller — the disk write already happened and
+    must not be undone by an Archives outage."""
+    for record in records:
+        week = record.get("week", "")
+        if week == current_week:
+            continue
+        canonical = json.dumps(record, sort_keys=True, separators=(",", ":"))
+        payload = {
+            "source": "platform",
+            "kind": "velocity-history-record",
+            "product": "platform",
+            "actor": "platform",
+            "stream": "velocity-report",
+            "body": f"velocity history record for week {week}",
+            "content": canonical,
+            "dedup_key": f"velocity-history-record:{week}",
+        }
+        result = signal_client.post_signal(payload, timeout=signal_client._DELIVERY_TIMEOUT)
+        if result.startswith("error"):
+            print(f"velocity-history-record post failed for week "
+                  f"{week or '?'}: {result}", file=sys.stderr)
+
+
 # --- driver -----------------------------------------------------------------
 
 def build_window(days: int, now: datetime, prev: dict | None = None,
@@ -1001,26 +1103,50 @@ def main(argv=None) -> int:
     # checkout went unnoticed from 2026-08-23 to 2026-09-06.
     deg = data["degraded"]
     if deg["shallow_repos"]:
+        remedies = ", ".join(
+            f"cd {repo_path(r)} && agentctl git -R {_origin_github_slug(r) or gh_full(r)} "
+            f"fetch --unshallow" if _is_on_github(r)
+            else f"git -C {repo_path(r)} fetch --unshallow"
+            for r in deg["shallow_repos"])
         print(f"WARNING: shallow clone(s) {', '.join(deg['shallow_repos'])} — history is "
               f"truncated at the graft, so commit counts under-report and net LOC "
               f"over-reports inside any window holding the graft date. Affected bucket(s): "
-              f"{', '.join(deg['shallow_buckets'])}. Repair with `git fetch --unshallow`.",
+              f"{', '.join(deg['shallow_buckets'])}. Repair with: {remedies}.",
               file=sys.stderr)
 
     if not args.no_write:
         out.parent.mkdir(parents=True, exist_ok=True)
         tmp = out.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(data, indent=2))
+        out_text = json.dumps(data, indent=2)
+        tmp.write_text(out_text)
         tmp.replace(out)  # atomic swap so a reader (or a crash) never sees a partial file
         print(f"wrote {out}", file=sys.stderr)
+        # Archives record (E39, CQ·643): the disk write above stays the source of
+        # truth; this is the second, independent copy of the same bytes Orient
+        # reads through the Library once its own builder switches.
+        # `generated_at` is naive local time (`now.astimezone().strftime(...)`,
+        # no offset) — the same shape agent-cost-report's snapshot carries, and
+        # for the same reason this reads it back as local time before handing it
+        # on, so the posted produced_at is an unambiguous UTC instant rather than
+        # a local wall-clock string the Library would read as UTC outright.
+        produced_at = (datetime.fromisoformat(data["generated_at"])
+                      .astimezone(timezone.utc).isoformat())
+        signal_client.post_report_snapshot("velocity-report", "velocity-report", out_text,
+                                           produced_at)
         # Record this week's trend point (upsert — a daily run refines the current week
         # until it rolls over and freezes).
         w30 = data["windows"][str(INDEX_WINDOW)]
-        upsert_history(_history_point(w30, _iso_week_start(now.date()),
+        current_week = _iso_week_start(now.date())
+        upsert_history(_history_point(w30, current_week,
                                       now.date().isoformat()), history_path)
         if args.backfill:
             n = backfill_history(args.backfill, now, baseline, history_path)
             print(f"backfilled velocity history → {n} new weekly point(s)", file=sys.stderr)
+        # Archives record (E39, CQ·643) for the history file: every completed
+        # week, each under its week-derived dedup key, so a resubmission of a
+        # week already recorded is a no-op. The current week is still being
+        # refined (see upsert_history) and is skipped here.
+        post_history_records(_load_jsonl(history_path), current_week)
     if args.print or args.no_write:
         w = data["windows"]["30"]
         print("\nVelocity — last 30 days (commits / merged / netLOC / reverts):")

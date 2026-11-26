@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import re
 import types
 
 import pytest
@@ -64,7 +65,22 @@ class _FakeGrantLibrary:
     the same shape a 409 "already claimed" carries. `unreachable` fails every
     call the way a refused connection does. Every checkout/release call is
     kept in `checkout_log`/`release_log`, so a test can assert whether the
-    lease taken to read the grant was released."""
+    lease taken to read the grant was released.
+
+    `checkout_tokens`/`release_tokens` (E15·2 PR 1) keep the bearer token
+    text presented on every checkout/release request, in the same order as
+    `checkout_log`/`release_log` — the actual request content, rather than
+    something a test reasons about indirectly, the same pattern
+    `test_agentctl.py`'s `_FakeLeaseLibrary` uses for `_release_run_leases`.
+
+    `ledgers_by_scope` (E1, issue_01M7VJGHDMSGZ3CR21VGB1PJXB) serves `GET
+    /ledgers?scope_id=<project>` for `_read_project_ledger_cap`: a project
+    naming no key answers with an empty `ledgers` list, the same shape a
+    project with no ledger gets from the real route. `ledger_raw`, when set,
+    overrides the served body outright (a malformed-answer test). Every
+    `scope_id` asked for is kept in `ledger_requests`, in order, so a test
+    can assert this route was asked for a given project, or never asked at
+    all."""
 
     def __init__(self):
         self.checkout_responses: dict[str, tuple[int, dict]] = {}
@@ -72,6 +88,21 @@ class _FakeGrantLibrary:
         self.unreachable = False
         self.checkout_log: list[dict] = []
         self.release_log: list[dict] = []
+        self.checkout_tokens: list[str] = []
+        self.release_tokens: list[str] = []
+        # Only read by `GET /leases`, for the one test driving
+        # `_release_run_leases` through this same fake (unchanged by this
+        # PR) to prove a finalize-path release still presents what that
+        # function chose, independent of the checkout/release above.
+        self.leases: list[dict] = []
+        self.ledgers_by_scope: dict[str, dict] = {}
+        self.ledger_raw: bytes | None = None
+        self.ledger_requests: list[str | None] = []
+
+    @staticmethod
+    def _bearer_token(req) -> str:
+        auth = req.get_header("Authorization") or ""
+        return auth[len("Bearer "):] if auth.startswith("Bearer ") else auth
 
     def open(self, req, timeout=None):
         import urllib.error
@@ -84,6 +115,7 @@ class _FakeGrantLibrary:
             issue_id = urllib.parse.unquote(parts.path[len("/items/"):-len("/checkout")])
             payload = json.loads(req.data.decode("utf-8")) if req.data else {}
             self.checkout_log.append({"issue_id": issue_id, **payload})
+            self.checkout_tokens.append(self._bearer_token(req))
             status, body = self.checkout_responses.get(
                 issue_id, (404, {"error": "no such item"}))
             if status != 200:
@@ -95,7 +127,18 @@ class _FakeGrantLibrary:
             issue_id = urllib.parse.unquote(parts.path[len("/items/"):-len("/release")])
             payload = json.loads(req.data.decode("utf-8")) if req.data else {}
             self.release_log.append({"issue_id": issue_id, **payload})
+            self.release_tokens.append(self._bearer_token(req))
             return _Served(b"{}")
+        if method == "GET" and parts.path.startswith("/leases"):
+            return _Served(json.dumps({"leases": self.leases}).encode("utf-8"))
+        if method == "GET" and parts.path.startswith("/ledgers"):
+            qs = urllib.parse.parse_qs(parts.query)
+            scope_id = (qs.get("scope_id") or [None])[0]
+            self.ledger_requests.append(scope_id)
+            if self.ledger_raw is not None:
+                return _Served(self.ledger_raw)
+            ledgers = [self.ledgers_by_scope[scope_id]] if scope_id in self.ledgers_by_scope else []
+            return _Served(json.dumps({"ledgers": ledgers}).encode("utf-8"))
         if method == "GET" and parts.path.startswith("/reference/documents/"):
             doc_id = urllib.parse.unquote(parts.path[len("/reference/documents/"):])
             if doc_id not in self.docs:
@@ -104,19 +147,53 @@ class _FakeGrantLibrary:
         raise AssertionError(f"unexpected request: {method} {parts.path}")
 
 
+def _grant_fields_from_checkout_body(body: dict) -> dict:
+    """The subset of a `/checkout` response `platform/contracts/
+    library-protocol` §7 says redemption serves back unchanged under
+    `grant`: everything but the checkout-only `item`/`lease`/`policy`/
+    `adjacency`/`claimed`/`unmet_count`/`hint`. Used by `grant_library`'s own
+    default redeemer stub below to mirror the checkout's grant fields back on
+    redemption — the ordinary case, where the slip stores no placeholder."""
+    return {k: v for k, v in body.items()
+            if k not in ("item", "lease", "policy", "adjacency", "claimed",
+                        "unmet_count", "hint")}
+
+
 @pytest.fixture
 def grant_library(agentctl, tmp_path, monkeypatch):
     """The Library's fixed-address opener. HOME is repointed at an empty temp
     dir with no knowledge checkout and no knowledge index, and touching the
     knowledge index raises — this materialization path never reads either,
     and a test that did would fail loudly rather than quietly passing against
-    the real machine's index."""
+    the real machine's index.
+
+    Every test in this file that doesn't say otherwise dispatches with
+    `repo="agent-platform"`, which the registry (`tests/fixtures/
+    rich_registry.json`) resolves to crew `bosun` — so this also plants that
+    crew's own ops credential under the repointed HOME
+    (`~/.orient-control/ops-bosun-token`, `_crew_ops_token_file`), the file
+    `resolve_agent_from_grant`'s checkout and release present (E15·2 PR 1).
+    A test exercising the crew-credential behaviour itself overrides or
+    removes this file directly.
+
+    Also stubs the daemon's register-socket redemption (E15·2 PR 4):
+    `agentctl.IC.redeem_card` succeeds by default, serving back — under
+    `grant` — the same fields the matching `checkout_responses` entry
+    already carries (`_grant_fields_from_checkout_body`), so every test in
+    this file that only sets up a checkout response keeps working unchanged.
+    `agentctl.IC.end_run_cards` always succeeds. A test exercising
+    redemption's own refusal, or the `reference.read` narrowing, overrides
+    `agentctl.IC.redeem_card` directly."""
     import issue_client
+    import individuator_client
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("CONVIVY_SESSION_DIR", raising=False)
     token = tmp_path / "agent-platform-token"
     token.write_text("test-token\n")
     monkeypatch.setattr(agentctl.SC, "TOKEN_FILE", token)
+    crew_dir = tmp_path / ".orient-control"
+    crew_dir.mkdir(parents=True, exist_ok=True)
+    (crew_dir / "ops-bosun-token").write_text("test-bosun-crew-token\n")
     fake = _FakeGrantLibrary()
     monkeypatch.setattr(issue_client, "pinned_opener", lambda: fake)
     monkeypatch.setattr(agentctl, "KB_INDEX", tmp_path / "no-index" / "index.db")
@@ -125,6 +202,19 @@ def grant_library(agentctl, tmp_path, monkeypatch):
         agentctl.sqlite3, "connect",
         lambda *a, **kw: (_ for _ in ()).throw(
             AssertionError("grant materialization touched the knowledge index")))
+
+    def _default_redeem_card(slip_id, run_id):
+        for status, body in fake.checkout_responses.values():
+            if status == 200 and body.get("slip_id") == slip_id:
+                return individuator_client.RedeemCardResult(
+                    ok=True, handle="test-card-handle", card_id="card_test",
+                    protocol_version=1, grant=_grant_fields_from_checkout_body(body))
+        return individuator_client.RedeemCardResult(ok=False, reason="no_such_slip")
+    monkeypatch.setattr(agentctl.IC, "redeem_card", _default_redeem_card)
+    monkeypatch.setattr(
+        agentctl.IC, "end_run_cards",
+        lambda run_id, reason: individuator_client.EndRunCardsResult(
+            ok=True, card_ids=("card_test",)))
     return fake
 
 
@@ -262,12 +352,16 @@ def test_spawn_dispatch_sends_an_explicit_profile_to_the_checkout(
 
 
 def test_spawn_dispatch_sends_the_default_profile_to_the_checkout_when_none_given(
-        agentctl, grant_library, monkeypatch):
+        agentctl, grant_library, tmp_path, monkeypatch):
     """No `--profile`: the checkout is told the same `default_profile` value
     the run itself computes just afterward (`widget-crew/daytime`, the
-    self-mapped synthetic default registry entry — CQ-546)."""
+    self-mapped synthetic default registry entry — CQ-546). Dispatches
+    `--on widget-crew`, a different crew than `grant_library`'s own
+    `ops-bosun-token`, so its ops token file is planted here."""
     from conftest import stub_profile_listing
     stub_profile_listing(agentctl, monkeypatch)
+    (tmp_path / ".orient-control" / "ops-widget-crew-token").write_text(
+        "test-widget-crew-token\n")
     grant_library.checkout_responses["issue_test"] = (200, _grant())
     reached = _stub_through_the_budget_gate(agentctl, monkeypatch)
 
@@ -964,3 +1058,716 @@ def test_a_placeholder_persona_with_the_same_grant_and_a_resolvable_role_dispatc
 
     assert agent["body"] == "You are platform-coder.\n"
     assert agent["persona_source"] == "roster"
+
+
+# --- the checkout and its release present the dispatch's CREW credential ----
+# (E15·2 PR 1, issue_01M35KR8VAC656WMQTY9D8SJ1H): before this fix,
+# `_checkout_item_grant` and the release in `resolve_agent_from_grant`'s
+# `finally` both called `_library_post` with no `credential`, so both
+# presented `SC.TOKEN_FILE`'s own token — which carries no crew — rather
+# than the dispatch's crew's own `ops-<crew>-token`
+# (`platform/contracts/library-protocol` §2.5). `grant_library` plants that
+# file for crew `bosun` (`repo="agent-platform"`'s crew) with the token text
+# "test-bosun-crew-token", distinct from `SC.TOKEN_FILE`'s "test-token" — so
+# a request presenting the wrong one is caught by content, not merely by
+# which file happened to exist.
+
+
+def test_the_checkout_and_its_release_present_the_crews_credential(
+        agentctl, grant_library):
+    """Fails against the unfixed code on both assertions: there, the
+    checkout and the release each present `SC.TOKEN_FILE`'s "test-token",
+    never the crew file's "test-bosun-crew-token"."""
+    grant_library.checkout_responses["issue_test"] = (200, _grant())
+
+    agentctl.resolve_agent_from_grant("issue_test", repo="agent-platform")
+
+    assert grant_library.checkout_tokens == ["test-bosun-crew-token"]
+    assert grant_library.release_tokens == ["test-bosun-crew-token"]
+
+
+def test_a_repo_resolving_to_no_crew_refuses_the_checkout_by_name_and_sends_no_request(
+        agentctl, grant_library, monkeypatch):
+    """`projects.crew_for_repo` answers `None` for this repo — a repo no crew
+    claims. Fails against the unfixed code: there, `resolve_agent_from_grant`
+    never resolves a crew at all, so it proceeds straight to the checkout
+    and succeeds (presenting the wrong credential) instead of refusing;
+    `pytest.raises` reports "DID NOT RAISE", and the checkout_log assertion
+    below would otherwise find one entry, not none."""
+    monkeypatch.setattr(agentctl.projects, "crew_for_repo",
+                        lambda repo, root=None: None)
+    grant_library.checkout_responses["issue_test"] = (200, _grant())
+
+    with pytest.raises(SystemExit, match="zzz-no-crew-repo"):
+        agentctl.resolve_agent_from_grant("issue_test", repo="zzz-no-crew-repo")
+
+    assert grant_library.checkout_log == []
+
+
+def test_a_missing_crew_file_refuses_the_checkout_by_name_and_sends_no_request(
+        agentctl, grant_library, tmp_path):
+    """The crew resolves (`bosun`, via `grant_library`'s own
+    `repo="agent-platform"`), but its ops token file is removed first, so
+    there is nothing to present. Fails against the unfixed code: there,
+    `_library_post` always reads `SC.TOKEN_FILE` (which this fixture leaves
+    in place and this test never touches), so the unfixed checkout succeeds
+    with the default credential instead of refusing by name on the missing
+    crew file; `pytest.raises` reports "DID NOT RAISE", and the
+    checkout_log assertion below would otherwise find one entry, not none."""
+    missing = tmp_path / ".orient-control" / "ops-bosun-token"
+    missing.unlink()
+    grant_library.checkout_responses["issue_test"] = (200, _grant())
+
+    with pytest.raises(SystemExit, match=re.escape(str(missing))):
+        agentctl.resolve_agent_from_grant("issue_test", repo="agent-platform")
+
+    assert grant_library.checkout_log == []
+
+
+def test_a_finalize_path_release_still_presents_what_release_run_leases_chose(
+        agentctl, grant_library):
+    """`_release_run_leases` (CQ·659, issue_01M6SWD1CV6H72NZSW9971EWT2) is a
+    DIFFERENT release path — a run's finalize-time sweep of its own live
+    leases — left untouched by this PR. Driven directly (rather than through
+    `_finalize_run`, which this file's fixture does not stub for) to prove
+    it still resolves and presents the crew file `_crew_ops_token_file`
+    names, exactly as before this PR's changes to `_checkout_item_grant`
+    and `resolve_agent_from_grant`'s own release. Passes unchanged before
+    and after this PR's diff, since this PR does not move it — it exists to
+    catch a future change that accidentally did."""
+    grant_library.leases = [
+        {"id": "lease_x", "taken_for": "issue_other", "holder": "bosun-coder",
+         "run_id": "run-fin", "crew": "bosun"}]
+
+    agentctl._release_run_leases("run-fin", "agent-platform")
+
+    assert grant_library.release_log == [{"issue_id": "issue_other", "owner": "bosun-coder"}]
+    assert grant_library.release_tokens == ["test-bosun-crew-token"]
+
+
+# --- the checkout's slip is redeemed through the local Individuator daemon, --
+# and the agent is rendered from the REDEMPTION, not the checkout response
+# (E15·2 PR 4, platform/specs/library-card-client-plan) --------------------
+
+
+def test_a_dispatch_redeems_the_checkout_slip_through_the_daemon(
+        agentctl, grant_library, monkeypatch):
+    """Fails against the unfixed code: there, `agentctl.IC.redeem_card` is
+    never called at all."""
+    grant_library.checkout_responses["issue_test"] = (200, _grant(slip_id="slip_xyz"))
+    calls = []
+    real_redeem_card = agentctl.IC.redeem_card
+
+    def _logging_redeem_card(slip_id, run_id):
+        calls.append((slip_id, run_id))
+        return real_redeem_card(slip_id, run_id)
+    monkeypatch.setattr(agentctl.IC, "redeem_card", _logging_redeem_card)
+
+    agentctl.resolve_agent_from_grant("issue_test", repo="agent-platform")
+
+    assert len(calls) == 1
+    assert calls[0][0] == "slip_xyz"
+
+
+def test_a_failed_redemption_refuses_releases_the_lease_and_ends_the_card(
+        agentctl, grant_library, monkeypatch):
+    """Fails against the unfixed code: there, a redemption failure has no
+    way to refuse the dispatch at all (nothing calls `redeem_card`), so this
+    would succeed instead of raising."""
+    grant_library.checkout_responses["issue_test"] = (200, _grant(slip_id="slip_xyz"))
+    import individuator_client
+    ended = []
+    monkeypatch.setattr(
+        agentctl.IC, "redeem_card",
+        lambda slip_id, run_id: individuator_client.RedeemCardResult(
+            ok=False, reason="slip_expired"))
+    monkeypatch.setattr(
+        agentctl.IC, "end_run_cards",
+        lambda run_id, reason: ended.append((run_id, reason)) or
+            individuator_client.EndRunCardsResult(ok=True, card_ids=()))
+
+    with pytest.raises(SystemExit, match="redeem_failed"):
+        agentctl.resolve_agent_from_grant("issue_test", repo="agent-platform")
+
+    assert grant_library.release_log == [{"issue_id": "issue_test"}]
+    assert [reason for _run_id, reason in ended] == ["redeem_failed"]
+
+
+def test_the_card_is_ended_with_materialized_before_the_release_goes_out(
+        agentctl, grant_library, monkeypatch):
+    """The card `redeem_card` minted is ended with reason "materialized"
+    before the `finally` releases the checkout's lease — not after.
+
+    Fails against the unfixed code: there, `agentctl.IC.end_run_cards` is
+    never called at all, so `order` would read `["release"]`."""
+    grant_library.checkout_responses["issue_test"] = (200, _grant())
+    order: list[str] = []
+
+    real_end_run_cards = agentctl.IC.end_run_cards
+
+    def _logging_end_run_cards(run_id, reason):
+        order.append(f"end_run_cards:{reason}")
+        return real_end_run_cards(run_id, reason)
+    monkeypatch.setattr(agentctl.IC, "end_run_cards", _logging_end_run_cards)
+
+    real_release = agentctl._release_item_grant
+
+    def _logging_release(issue_id, **kw):
+        order.append("release")
+        return real_release(issue_id, **kw)
+    monkeypatch.setattr(agentctl, "_release_item_grant", _logging_release)
+
+    agentctl.resolve_agent_from_grant("issue_test", repo="agent-platform")
+
+    assert order == ["end_run_cards:materialized", "release"]
+
+
+# --- round-2 (reviewer + security-reviewer, PR #1205): `_agent_from_grant` ----
+# raises on a malformed REDEMPTION grant, or (via `_verify_grant_document`) on a
+# document the Library changed between the checkout grant and its body — its
+# own docstring names that race as real, not hypothetical. Both raises land
+# after `redeem_card` has already minted a card, so the card must still be
+# ended (named `materialize_failed`, before the lease release) rather than
+# left live in the daemon under a throwaway id nothing else will ever end.
+
+
+def test_a_malformed_redemption_grant_still_ends_the_card_as_materialize_failed(
+        agentctl, grant_library, monkeypatch):
+    """The checkout succeeds, so does the redemption (the fixture's default
+    `redeem_card` mirrors the checkout body), but the mirrored grant is
+    missing `persona_md` — `_agent_from_grant` raises naming it, after the
+    card already exists.
+
+    Fails against the unfixed code: `order` reads only `["release"]`, since
+    `end_run_cards` is never reached on this raise path, and the card the
+    redemption just minted is never ended."""
+    grant_library.checkout_responses["issue_test"] = (200, _missing("persona_md")(_grant()))
+    order: list[str] = []
+
+    real_end_run_cards = agentctl.IC.end_run_cards
+
+    def _logging_end_run_cards(run_id, reason):
+        order.append(f"end_run_cards:{reason}")
+        return real_end_run_cards(run_id, reason)
+    monkeypatch.setattr(agentctl.IC, "end_run_cards", _logging_end_run_cards)
+
+    real_release = agentctl._release_item_grant
+
+    def _logging_release(issue_id, **kw):
+        order.append("release")
+        return real_release(issue_id, **kw)
+    monkeypatch.setattr(agentctl, "_release_item_grant", _logging_release)
+
+    with pytest.raises(SystemExit, match="persona_md"):
+        agentctl.resolve_agent_from_grant("issue_test", repo="agent-platform")
+
+    assert order == ["end_run_cards:materialize_failed", "release"]
+
+
+def test_a_document_changed_after_redemption_still_ends_the_card_as_materialize_failed(
+        agentctl, grant_library, monkeypatch):
+    """The redemption succeeds and mints a card, then `_verify_grant_document`
+    refuses because the Library's document no longer matches the hash the
+    checkout grant listed for it — the race its own docstring names as real.
+    That raise, too, lands after the card exists.
+
+    Fails against the unfixed code the same way: `order` reads only
+    `["release"]`."""
+    sha, served = _doc("platform/reference/one", body="original.")
+    grant_library.docs["platform/reference/one"] = served
+    grant_library.checkout_responses["issue_test"] = (
+        200, _grant(docs=[{"id": "platform/reference/one", "body_sha256": "f" * 64}]))
+    order: list[str] = []
+
+    real_end_run_cards = agentctl.IC.end_run_cards
+
+    def _logging_end_run_cards(run_id, reason):
+        order.append(f"end_run_cards:{reason}")
+        return real_end_run_cards(run_id, reason)
+    monkeypatch.setattr(agentctl.IC, "end_run_cards", _logging_end_run_cards)
+
+    real_release = agentctl._release_item_grant
+
+    def _logging_release(issue_id, **kw):
+        order.append("release")
+        return real_release(issue_id, **kw)
+    monkeypatch.setattr(agentctl, "_release_item_grant", _logging_release)
+
+    with pytest.raises(SystemExit, match="changed .*between the checkout grant"):
+        agentctl.resolve_agent_from_grant("issue_test", repo="agent-platform")
+
+    assert order == ["end_run_cards:materialize_failed", "release"]
+
+
+# --- a dispatch with no `--materialize-from-grant` never redeems a slip -------
+
+
+def test_a_dispatch_without_materialize_from_grant_makes_no_redemption_call(
+        agentctl, monkeypatch):
+    """E15·2 PR 4's redemption lives entirely inside `resolve_agent_from_grant`,
+    reached only when `--materialize-from-grant` is set — pinned here
+    directly at the daemon's own wire boundary, distinct from
+    `test_spawn_without_materialize_from_grant_still_uses_the_roster_render`
+    above, which only pins that `resolve_agent_from_grant` itself is never
+    called."""
+    monkeypatch.setattr(agentctl, "_warn_deployed_tree", lambda: None)
+    monkeypatch.setattr(agentctl, "_spawn_lib_gate", lambda: None)
+
+    def _unreached(*a, **kw):
+        raise AssertionError("a non-grant dispatch must never redeem a slip")
+    monkeypatch.setattr(agentctl.IC, "redeem_card", _unreached)
+
+    class _ReachedRosterPath(Exception):
+        pass
+
+    def _roster_path(name, repo=None, agents_dir=None):
+        raise _ReachedRosterPath()
+    monkeypatch.setattr(agentctl, "resolve_agent", _roster_path)
+
+    args = _spawn_args(materialize_from_grant=False, issue="issue_test")
+    with pytest.raises(_ReachedRosterPath):
+        agentctl.cmd_spawn(args)
+
+
+# --- E1 (the ledger epic, issue_01KZBWEYGQ5JXE96V1D0DYX5RA), closing
+# issue_01M7VJGHDMSGZ3CR21VGB1PJXB: `agentctl spawn` with no `--issue` never calls
+# `_checkout_item_grant` — the one place the soft/hard-cap refusal above, and the
+# `per_run_cap_usd` it serves, used to reach a dispatch at all — so it reads the
+# dispatched repo's project ledger directly (`_read_project_ledger_cap`, `GET
+# /ledgers`) instead. The occurrence this closes: run-4c250fbc (kit-coder on
+# convivy-app-kit, project svc, 2026-11-20 04:07Z), dispatched with no `--issue`
+# while test caps were set on svc's ledger, was never refused and ran with
+# `cost_cap: none`.
+
+
+def _stub_roster_spawn_preflight(agentctl, monkeypatch, *, project: str | None,
+                                 repo: str = "agent-platform"):
+    """The minimal stub set for a plain roster-path (no `--materialize-from-grant`)
+    dispatch to reach this gate, and past it, with no real Library, registry or
+    filesystem touch beyond what `grant_library` already installs onto
+    `SC.TOKEN_FILE` — the roster-path equivalent of `test_agentctl.py`'s own
+    `_stub_spawn_preflight`, which stubs the grant path's instead."""
+    monkeypatch.setattr(agentctl, "_warn_deployed_tree", lambda: None)
+    monkeypatch.setattr(agentctl, "_spawn_lib_gate", lambda: None)
+    monkeypatch.setattr(agentctl, "resolve_agent",
+                        lambda name, repo=None, agents_dir=None: {"model_alias": "sonnet"})
+    monkeypatch.setattr(agentctl, "default_profile", lambda repo, name: f"{repo}/daytime")
+    monkeypatch.setattr(agentctl.projects, "project_for_repo",
+                        lambda r: project if r == repo else None)
+
+
+class _ReachedBudgetGate(Exception):
+    pass
+
+
+def _stop_at_budget_gate(agentctl, monkeypatch, captured: list):
+    """Stubs `_budget_gate` to capture the `agent` dict it was called with and
+    stop the dispatch there — the same point `test_a_project_with_no_ledger_
+    cap_is_never_refused_on_money` above stops at, chosen because it is the
+    first call downstream that receives `agent` itself, letting a test inspect
+    whatever this gate wrote onto it without reaching the real worktree
+    allocation, subprocess spawn or any other filesystem/network side effect."""
+    def _capture_and_stop(args, agent, repo, profile):
+        captured.append(agent)
+        raise _ReachedBudgetGate()
+    monkeypatch.setattr(agentctl, "_budget_gate", _capture_and_stop)
+
+
+def test_a_no_issue_dispatch_is_refused_on_a_soft_capped_project_ledger(
+        agentctl, grant_library, runs_root, monkeypatch):
+    """Fails against the unfixed code: there, nothing ever reads the project's
+    ledger for a dispatch with no `--issue`, so it proceeds uncapped and
+    unrefused regardless of the ledger's state."""
+    import telemetry as T
+    monkeypatch.setattr(agentctl, "RUNS_ROOT", runs_root)
+    monkeypatch.setattr(T, "RUNS_ROOT", runs_root)
+    _stub_roster_spawn_preflight(agentctl, monkeypatch, project="ledger-test-svc")
+    grant_library.ledgers_by_scope["ledger-test-svc"] = {
+        "scope_id": "ledger-test-svc", "state": "soft_capped", "caps": {}}
+
+    args = _spawn_args(agent="synthcrew-coder", task="new work")
+    rc, run_id = agentctl._spawn_dispatch(args)
+
+    assert rc == 3
+    assert run_id is None
+    assert grant_library.ledger_requests == ["ledger-test-svc"]
+    outcomes = list(runs_root.rglob("outcome.json"))
+    assert len(outcomes) == 1
+    outcome = json.loads(outcomes[0].read_text())
+    assert outcome["exit_status"] == "project_cap_refused"
+    assert "soft_capped" in outcome["error_reason"]
+    assert "ledger-test-svc" in outcome["error_reason"]
+
+
+def test_a_no_issue_dispatch_is_refused_on_a_hard_capped_project_ledger(
+        agentctl, grant_library, runs_root, monkeypatch):
+    """Until revocation exists, a hard-capped ledger refuses a no-`--issue`
+    dispatch the same way a soft-capped one does (E1·8's own checkout-side
+    rule, carried to this second read)."""
+    import telemetry as T
+    monkeypatch.setattr(agentctl, "RUNS_ROOT", runs_root)
+    monkeypatch.setattr(T, "RUNS_ROOT", runs_root)
+    _stub_roster_spawn_preflight(agentctl, monkeypatch, project="ledger-test-svc")
+    grant_library.ledgers_by_scope["ledger-test-svc"] = {
+        "scope_id": "ledger-test-svc", "state": "hard_capped", "caps": {}}
+
+    args = _spawn_args(agent="synthcrew-coder", task="new work")
+    rc, run_id = agentctl._spawn_dispatch(args)
+
+    assert rc == 3
+    assert run_id is None
+    outcomes = list(runs_root.rglob("outcome.json"))
+    assert len(outcomes) == 1
+    outcome = json.loads(outcomes[0].read_text())
+    assert outcome["exit_status"] == "project_cap_refused"
+    assert "hard_capped" in outcome["error_reason"]
+
+
+def test_a_no_issue_dispatch_applies_the_ledgers_per_run_cap_as_the_runs_cost_cap(
+        agentctl, grant_library, monkeypatch):
+    """Fails against the unfixed code: there, `agent` never carries a `grant`
+    for a roster-path dispatch, so `_run_cost_cap_for_agent` falls back to the
+    ordinary default/env cap (or none at all for a subscription model) instead
+    of the project's own `per_run_cap_usd`."""
+    _stub_roster_spawn_preflight(agentctl, monkeypatch, project="ledger-test-svc")
+    grant_library.ledgers_by_scope["ledger-test-svc"] = {
+        "scope_id": "ledger-test-svc", "state": "ok",
+        "caps": {"per_run_cap_usd": 4.25}}
+    captured: list[dict] = []
+    _stop_at_budget_gate(agentctl, monkeypatch, captured)
+
+    args = _spawn_args(agent="synthcrew-coder", task="new work")
+    with pytest.raises(_ReachedBudgetGate):
+        agentctl._spawn_dispatch(args)
+
+    assert grant_library.ledger_requests == ["ledger-test-svc"]
+    agent = captured[0]
+    assert agent["grant"]["budget"]["cap_usd"] == 4.25
+    model = agentctl.model_id(agent.get("model_alias"))
+    assert agentctl._run_cost_cap_for_agent(model, agent) == (4.25, "grant")
+
+
+@pytest.mark.parametrize("ledger_row", [
+    None,  # no ledger at all for this project
+    {"scope_id": "ledger-test-svc", "state": "ok", "caps": None},  # a ledger with no caps
+    {"scope_id": "ledger-test-svc", "state": "ok", "caps": {}},
+])
+def test_a_no_issue_dispatch_proceeds_uncapped_with_no_ledger_or_no_caps(
+        agentctl, grant_library, monkeypatch, ledger_row):
+    """E1·8's own done-clause, carried to this second read: a project with no
+    caps (or no ledger at all) is never refused on money, and gets no `grant`
+    forced onto it either."""
+    _stub_roster_spawn_preflight(agentctl, monkeypatch, project="ledger-test-svc")
+    if ledger_row is not None:
+        grant_library.ledgers_by_scope["ledger-test-svc"] = ledger_row
+    captured: list[dict] = []
+    _stop_at_budget_gate(agentctl, monkeypatch, captured)
+
+    args = _spawn_args(agent="synthcrew-coder", task="new work")
+    with pytest.raises(_ReachedBudgetGate):
+        agentctl._spawn_dispatch(args)
+
+    assert grant_library.ledger_requests == ["ledger-test-svc"]
+    assert "grant" not in captured[0]
+
+
+def test_a_no_issue_dispatch_proceeds_uncapped_when_the_library_is_unreachable(
+        agentctl, grant_library, monkeypatch):
+    _stub_roster_spawn_preflight(agentctl, monkeypatch, project="ledger-test-svc")
+    grant_library.unreachable = True
+    captured: list[dict] = []
+    _stop_at_budget_gate(agentctl, monkeypatch, captured)
+
+    args = _spawn_args(agent="synthcrew-coder", task="new work")
+    with pytest.raises(_ReachedBudgetGate):
+        agentctl._spawn_dispatch(args)
+
+    assert "grant" not in captured[0]
+
+
+def test_a_no_issue_dispatch_proceeds_uncapped_on_a_malformed_ledger_body(
+        agentctl, grant_library, monkeypatch):
+    _stub_roster_spawn_preflight(agentctl, monkeypatch, project="ledger-test-svc")
+    grant_library.ledger_raw = b"not json"
+    captured: list[dict] = []
+    _stop_at_budget_gate(agentctl, monkeypatch, captured)
+
+    args = _spawn_args(agent="synthcrew-coder", task="new work")
+    with pytest.raises(_ReachedBudgetGate):
+        agentctl._spawn_dispatch(args)
+
+    assert grant_library.ledger_requests == ["ledger-test-svc"]
+    assert "grant" not in captured[0]
+
+
+def test_an_issue_dispatch_never_reads_the_project_ledger(
+        agentctl, grant_library, monkeypatch):
+    """An `--issue` dispatch is unaffected: it is refused or capped only
+    through `_checkout_item_grant`'s own ledger check, never through this
+    second read, which this pins by making that read itself an assertion
+    failure rather than merely checking the outcome."""
+    _stub_roster_spawn_preflight(agentctl, monkeypatch, project="ledger-test-svc")
+    monkeypatch.setattr(agentctl, "_fetch_work_item", lambda issue_id: ({}, None))
+
+    def _unreached(project):
+        raise AssertionError("an --issue dispatch must never call "
+                             "_read_project_ledger_cap")
+    monkeypatch.setattr(agentctl, "_read_project_ledger_cap", _unreached)
+    captured: list[dict] = []
+    _stop_at_budget_gate(agentctl, monkeypatch, captured)
+
+    args = _spawn_args(agent="synthcrew-coder", task="new work", issue="issue_test")
+    with pytest.raises(_ReachedBudgetGate):
+        agentctl._spawn_dispatch(args)
+
+    assert grant_library.ledger_requests == []
+    assert "grant" not in captured[0]
+
+
+def test_a_repo_with_no_project_never_reads_a_ledger(
+        agentctl, grant_library, monkeypatch):
+    """`projects.project_for_repo` naming no project (a repo this registry
+    does not map to any project) skips the ledger read entirely, the same
+    fail-open outcome a capless ledger gives, reached a different way."""
+    _stub_roster_spawn_preflight(agentctl, monkeypatch, project=None)
+    captured: list[dict] = []
+    _stop_at_budget_gate(agentctl, monkeypatch, captured)
+
+    args = _spawn_args(agent="synthcrew-coder", task="new work")
+    with pytest.raises(_ReachedBudgetGate):
+        agentctl._spawn_dispatch(args)
+
+    assert grant_library.ledger_requests == []
+    assert "grant" not in captured[0]
+
+
+def test_a_private_dispatch_with_no_issue_skips_the_ledger_gate_even_when_soft_capped(
+        agentctl, grant_library, monkeypatch):
+    """The gate's own `not is_private` half (issue_01M7VJGHDMSGZ3CR21VGB1PJXB
+    round 1): a black-box crew's work never enters the Library (ADR-0043), so
+    a private, no-`--issue` dispatch must never be refused on its project's
+    ledger, nor read it at all — the same NEVER-REACHED invariant
+    `_ledger_cap_refuse_and_record`'s other call site keeps for a private
+    `--on` (PR #1100 round 1), carried to this second read. Fails against the
+    unfixed code (the `not is_private` condition dropped): a private
+    dispatch on a soft-capped project ledger would be refused and the ledger
+    would be read, neither of which must happen."""
+    _stub_roster_spawn_preflight(agentctl, monkeypatch, project="ledger-test-svc")
+    monkeypatch.setattr(agentctl, "_is_private_dispatch", lambda repo, agent: True)
+    grant_library.ledgers_by_scope["ledger-test-svc"] = {
+        "scope_id": "ledger-test-svc", "state": "soft_capped", "caps": {}}
+    captured: list[dict] = []
+    _stop_at_budget_gate(agentctl, monkeypatch, captured)
+
+    args = _spawn_args(agent="synthcrew-coder", task="new work")
+    with pytest.raises(_ReachedBudgetGate):
+        agentctl._spawn_dispatch(args)
+
+    assert grant_library.ledger_requests == []
+    assert "grant" not in captured[0]
+
+
+# --- `_read_project_ledger_cap` itself, directly, for the fail-open cases ------
+
+
+def test_read_project_ledger_cap_returns_none_for_no_ledger(agentctl, grant_library):
+    assert agentctl._read_project_ledger_cap("ledger-test-svc") is None
+
+
+def test_read_project_ledger_cap_reads_state_and_per_run_cap(agentctl, grant_library):
+    grant_library.ledgers_by_scope["ledger-test-svc"] = {
+        "scope_id": "ledger-test-svc", "state": "warning",
+        "caps": {"per_run_cap_usd": 7.5}}
+    assert agentctl._read_project_ledger_cap("ledger-test-svc") == ("warning", 7.5, None)
+
+
+def test_read_project_ledger_cap_returns_none_when_the_library_is_unreachable(
+        agentctl, grant_library):
+    grant_library.unreachable = True
+    assert agentctl._read_project_ledger_cap("ledger-test-svc") is None
+
+
+def test_read_project_ledger_cap_returns_none_for_a_malformed_body(
+        agentctl, grant_library):
+    grant_library.ledger_raw = b"not json"
+    assert agentctl._read_project_ledger_cap("ledger-test-svc") is None
+
+
+def test_read_project_ledger_cap_never_reads_total_usd(agentctl, grant_library):
+    """`total_usd` is served on the real route but must never be the value
+    this reads back — a sentinel the real field would never hold if it were
+    read by mistake."""
+    grant_library.ledgers_by_scope["ledger-test-svc"] = {
+        "scope_id": "ledger-test-svc", "state": "soft_capped",
+        "total_usd": "MUST-NOT-BE-READ", "caps": {"per_run_cap_usd": 1.0}}
+    state, per_run_cap_usd, cap_amount_usd = agentctl._read_project_ledger_cap("ledger-test-svc")
+    assert state == "soft_capped"
+    assert per_run_cap_usd == 1.0
+    assert cap_amount_usd is None  # no soft_cap_usd in `caps` above
+
+
+# --- round 1 (issue_01M7VJGHDMSGZ3CR21VGB1PJXB, comment 7850): the refusal ----
+# names the cap's dollar amount, not only its kind — `_read_project_ledger_
+# cap`'s third element, `cap_amount_usd`, read from `caps.soft_cap_usd`/
+# `caps.hard_cap_usd` depending on `state`.
+
+
+def test_read_project_ledger_cap_reads_the_soft_cap_amount(agentctl, grant_library):
+    grant_library.ledgers_by_scope["ledger-test-svc"] = {
+        "scope_id": "ledger-test-svc", "state": "soft_capped",
+        "caps": {"soft_cap_usd": 25.0, "hard_cap_usd": 50.0}}
+    assert agentctl._read_project_ledger_cap("ledger-test-svc") == ("soft_capped", None, 25.0)
+
+
+def test_read_project_ledger_cap_reads_the_hard_cap_amount(agentctl, grant_library):
+    grant_library.ledgers_by_scope["ledger-test-svc"] = {
+        "scope_id": "ledger-test-svc", "state": "hard_capped",
+        "caps": {"soft_cap_usd": 25.0, "hard_cap_usd": 50.0}}
+    assert agentctl._read_project_ledger_cap("ledger-test-svc") == ("hard_capped", None, 50.0)
+
+
+def test_read_project_ledger_cap_amount_is_none_for_an_uncapped_state(agentctl, grant_library):
+    """`cap_amount_usd` only ever answers for `soft_capped`/`hard_capped` — a
+    `caps` dict that happens to carry `soft_cap_usd` while `state` reads
+    something else (e.g. "ok") must not surface it."""
+    grant_library.ledgers_by_scope["ledger-test-svc"] = {
+        "scope_id": "ledger-test-svc", "state": "ok",
+        "caps": {"soft_cap_usd": 25.0, "per_run_cap_usd": 4.0}}
+    assert agentctl._read_project_ledger_cap("ledger-test-svc") == ("ok", 4.0, None)
+
+
+def test_read_project_ledger_cap_amount_degrades_to_none_on_a_non_numeric_value(
+        agentctl, grant_library):
+    """A malformed `soft_cap_usd` must not void the whole read (unlike a
+    malformed `per_run_cap_usd`, which does) — the refusal still fires on
+    `state` alone; only the dollar figure in its message is lost."""
+    grant_library.ledgers_by_scope["ledger-test-svc"] = {
+        "scope_id": "ledger-test-svc", "state": "soft_capped",
+        "caps": {"soft_cap_usd": "not-a-number"}}
+    assert agentctl._read_project_ledger_cap("ledger-test-svc") == ("soft_capped", None, None)
+
+
+def test_a_no_issue_dispatch_refusal_names_the_caps_dollar_amount(
+        agentctl, grant_library, runs_root, monkeypatch):
+    """A live probe of round 0's code on 2026-11-20 printed a refusal naming
+    the kind of cap ("cap=soft_cap") but never its dollar amount — this
+    pins that the message now carries the figure too.
+
+    Fails against the round-0 code: there, the refusal's `ledger` dict
+    carries no `cap_usd` key at all, so `error_reason` never names the
+    amount regardless of what the ledger serves."""
+    import telemetry as T
+    monkeypatch.setattr(agentctl, "RUNS_ROOT", runs_root)
+    monkeypatch.setattr(T, "RUNS_ROOT", runs_root)
+    _stub_roster_spawn_preflight(agentctl, monkeypatch, project="ledger-test-svc")
+    grant_library.ledgers_by_scope["ledger-test-svc"] = {
+        "scope_id": "ledger-test-svc", "state": "soft_capped",
+        "caps": {"soft_cap_usd": 25.0}}
+
+    args = _spawn_args(agent="synthcrew-coder", task="new work")
+    rc, run_id = agentctl._spawn_dispatch(args)
+
+    assert rc == 3
+    assert run_id is None
+    outcomes = list(runs_root.rglob("outcome.json"))
+    assert len(outcomes) == 1
+    outcome = json.loads(outcomes[0].read_text())
+    assert outcome["exit_status"] == "project_cap_refused"
+    assert "cap_usd=25.0" in outcome["error_reason"]
+
+
+# --- round 1 (issue_01M7VJGHDMSGZ3CR21VGB1PJXB, comment 7850): a carded ------
+# `--issue` dispatch's own card-step checkout — `_checkout_and_redeem_card`,
+# distinct from the `--materialize-from-grant` redemption above — carries the
+# Library's per-run cap under `budget.cap_usd` too (`platform/contracts/
+# library-protocol` §6.4). The occurrence this closes: run-7e276a89
+# (kit-coder on convivy-app-kit, project svc, `--issue issue_01M7VJ6XA06A1BZ
+# NQ0T714NBF9`, gateway model) read `cost_cap: default` — the $10 gateway
+# default — while svc's ledger carried a per-run cap, because this card
+# checkout kept only `slip_id` from its response and dropped the rest.
+#
+# `tests/conftest.py`'s own `_default_card_step_succeeds_with_no_network_call`
+# (autouse) replaces `agentctl._checkout_and_redeem_card` outright for every
+# test in this suite — the three tests below undo it, the same pattern
+# `test_library_card_client.py`'s own `_use_the_real_card_functions` uses, so
+# they drive the real function against this file's stub Library instead.
+
+
+def _use_the_real_checkout_and_redeem_card(agentctl, monkeypatch):
+    monkeypatch.setattr(agentctl, "_checkout_and_redeem_card",
+                        agentctl._real_checkout_and_redeem_card)
+
+
+def test_a_carded_issue_dispatch_applies_the_checkouts_cap_usd_as_the_runs_cost_cap(
+        agentctl, grant_library, monkeypatch):
+    """Fails against the unfixed code: there, `_checkout_and_redeem_card`
+    keeps only `slip_id` from the checkout response, so `agent` never
+    carries a `grant` and `_run_cost_cap_for_agent` falls back to the
+    ordinary default/env cap instead of the Library's own per-run figure."""
+    _use_the_real_checkout_and_redeem_card(agentctl, monkeypatch)
+    grant_library.checkout_responses["issue_test"] = (
+        200, _grant(slip_id="slip_cap", cap_usd=9.5))
+    agent = {"body": "sys", "model_alias": "sonnet"}
+
+    agentctl._checkout_and_redeem_card(
+        "issue_test", "run-x", repo="agent-platform", agent_name="coder",
+        profile="p", agent=agent)
+
+    assert agent["grant"]["budget"]["cap_usd"] == 9.5
+    model = agentctl.model_id(agent.get("model_alias"))
+    assert agentctl._run_cost_cap_for_agent(model, agent) == (9.5, "grant")
+
+
+@pytest.mark.parametrize("budget", [{"cap_usd": None}, "absent"])
+def test_a_carded_issue_dispatch_with_no_per_run_cap_keeps_todays_cap(
+        agentctl, grant_library, monkeypatch, budget):
+    """`budget.cap_usd` null, or `budget` missing outright, means the
+    Library set no per-run cap for this checkout — `agent` must stay
+    without a `grant`, so `_run_cost_cap_for_agent` keeps whatever an
+    ordinary dispatch already gets.
+
+    Fails against a naive fix that forces a `grant` onto `agent`
+    regardless of what `budget.cap_usd` actually carries: there, `"grant"
+    in agent` would be `True` for both parametrizations here."""
+    _use_the_real_checkout_and_redeem_card(agentctl, monkeypatch)
+    body = _grant(slip_id="slip_nocap")
+    if budget == "absent":
+        del body["budget"]
+    else:
+        body["budget"] = budget
+    grant_library.checkout_responses["issue_test"] = (200, body)
+    agent = {"body": "sys", "model_alias": "sonnet"}
+
+    agentctl._checkout_and_redeem_card(
+        "issue_test", "run-x", repo="agent-platform", agent_name="coder",
+        profile="p", agent=agent)
+
+    assert "grant" not in agent
+    model = agentctl.model_id(agent.get("model_alias"))
+    assert agentctl._run_cost_cap_for_agent(model, agent) == agentctl._run_cost_cap_for_agent(
+        model, {})
+
+
+def test_a_materialize_from_grant_dispatch_keeps_its_own_redemption_cap(
+        agentctl, grant_library, monkeypatch):
+    """A `--materialize-from-grant` dispatch reaches the card step with
+    `agent["grant"]` already set from ITS OWN redemption
+    (`_agent_from_grant`) — the card step's own, separate checkout for the
+    card alone must never overwrite that with ITS `budget.cap_usd`.
+
+    Fails against a fix that sets `agent["grant"]` unconditionally: there,
+    this card checkout's own cap_usd (99.0) would clobber the materialize
+    path's real cap (3.0)."""
+    _use_the_real_checkout_and_redeem_card(agentctl, monkeypatch)
+    grant_library.checkout_responses["issue_test"] = (
+        200, _grant(slip_id="slip_card", cap_usd=99.0))
+    agent = {"body": "sys", "model_alias": "sonnet",
+             "grant": {"budget": {"cap_usd": 3.0}, "slip_id": "slip_from_materialize"}}
+
+    agentctl._checkout_and_redeem_card(
+        "issue_test", "run-x", repo="agent-platform", agent_name="coder",
+        profile="p", agent=agent)
+
+    assert agent["grant"]["budget"]["cap_usd"] == 3.0
+    model = agentctl.model_id(agent.get("model_alias"))
+    assert agentctl._run_cost_cap_for_agent(model, agent) == (3.0, "grant")

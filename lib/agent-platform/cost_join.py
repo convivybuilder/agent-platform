@@ -36,6 +36,7 @@ import sys
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Callable
 
 sys.path.insert(0, str(Path.home() / ".local" / "lib" / "agent-platform"))
 import projects  # noqa: E402
@@ -455,8 +456,17 @@ def _date_dirs(start: datetime, end: datetime) -> list[Path]:
     return out
 
 
-def index_nodes(start: datetime, end: datetime) -> dict[str, dict]:
-    """Build {run_id: node} across the padded date window."""
+def index_nodes(start: datetime, end: datetime, *,
+                node_filter: Callable[[dict], bool] | None = None) -> dict[str, dict]:
+    """Build {run_id: node} across the padded date window.
+
+    `node_filter`, when given, is checked against each node right after
+    `load_node` builds it and before it enters the returned dict — a node it
+    refuses is invisible to every caller downstream, never filtered out of an
+    already-summed total. `build_item_costs` and `build_outcome_table` thread
+    their own `node_filter` through to here rather than filtering their own
+    output, which is how a caller (`bin/keel-goals efficiency`, E3·2) scopes
+    every count and sum in both to one entity's own runs."""
     nodes: dict[str, dict] = {}
     for day in _date_dirs(start, end):
         for p in day.iterdir():
@@ -467,8 +477,11 @@ def index_nodes(start: datetime, end: datetime) -> dict[str, dict]:
             if p.name in nodes:
                 continue
             node = load_node(p)
-            if node is not None:
-                nodes[node["run_id"]] = node
+            if node is None:
+                continue
+            if node_filter is not None and not node_filter(node):
+                continue
+            nodes[node["run_id"]] = node
     return nodes
 
 
@@ -1073,11 +1086,14 @@ def _lanes(nodes: list[dict]) -> dict[str, dict]:
     }
 
 
-def build_item_costs(start: datetime, end: datetime, items: list[dict]) -> dict:
+def build_item_costs(start: datetime, end: datetime, items: list[dict], *,
+                     node_filter: Callable[[dict], bool] | None = None) -> dict:
     """Run cost by the work item each run served, for runs that started in [start, end).
 
     `items` is the Library's work-item list in any state. It is an argument, so this
-    makes no network call. Returns:
+    makes no network call. `node_filter`, passed straight to `index_nodes`, is checked
+    before a run enters `runs` below — a run it refuses never joins an item, counts
+    toward `run_count`, or appears in `unattributed`. Returns:
       items           one row per input item, in input order: run_count, run_ids,
                       attribution (runs per how they joined), by_billing_source
       unattributed    count, run_ids, by_reason and by_billing_source for every run
@@ -1106,7 +1122,8 @@ def build_item_costs(start: datetime, end: datetime, items: list[dict]) -> dict:
     loose: list[tuple[dict, str]] = []
     disagreements = 0
 
-    runs = [n for n in index_nodes(start, end).values() if _in_window(n, start, end)]
+    runs = [n for n in index_nodes(start, end, node_filter=node_filter).values()
+           if _in_window(n, start, end)]
     for node in runs:
         if parse_iso(node["started_at"]) is None:
             loose.append((node, "no-start"))
@@ -1453,12 +1470,14 @@ def reconcile_epic_cost(run_costs: dict[str, dict], ledger_entries: list[dict],
     itself `meta.json`'s `"issue"` in the run's own directory) against
     `run_epic_map`'s attribution (`load_node`'s own read of that same
     `"issue"` field). It catches the two sides mapping one recorded item to
-    two different epics. It does NOT catch a run that rewrote its own
-    `meta.json` `"issue"` after dispatch — both sides would then read the
+    two different epics. It does NOT catch a `meta.json` `"issue"` rewritten
+    after dispatch by any process running as the operator's user outside the
+    run's own sandbox (a sandboxed dispatch's own Bash is denied that write
+    under the runs root) — both sides would then read the
     rewritten value and agree. `telemetry.py`'s trust-boundary note on
-    `cost.json` (a run's own directory is writable by the run it measures)
-    accepts the same posture here, for the same reason: no run has been
-    observed forging this field.
+    `cost.json` (a run's own directory is writable by that same outside
+    writer) accepts the same posture here, for the same reason: no such
+    forgery of this field has been observed.
 
     Voided entries (`voided_at` set) are dropped before anything else. A run
     outside cost_join's `--days` window that the ledger still holds (ledger
@@ -1578,7 +1597,8 @@ ABANDONED_STATES = frozenset(_FINISHED_STATES - {"fixed"})
 
 
 def build_outcome_table(start: datetime, end: datetime, items: list[dict],
-                        queue_ids: set[str] | None) -> dict:
+                        queue_ids: set[str] | None, *,
+                        node_filter: Callable[[dict], bool] | None = None) -> dict:
     """Cost per outcome: agent x model x work-item class — the comparison
     E16's spec calls for: "a persona's cost is comparable across models on
     the same class of work," with class now the item's PLACE (planned work
@@ -1602,6 +1622,11 @@ def build_outcome_table(start: datetime, end: datetime, items: list[dict],
     misclassify it, so such an item is left out of `rows` entirely (its runs
     count as unexplained in `coverage`, since `rows` cannot explain them
     either) rather than guessed into a class.
+
+    `node_filter`, passed straight through to `build_item_costs` and to this
+    function's own `index_nodes` call, is checked before a run enters either
+    `rows` or `coverage` — the same "never filter an already-summed total"
+    rule `index_nodes` itself states.
 
     Grouped at (agent, model, class). Lanes are never summed within a group:
     each carries `runs`, `usd`, `unpriced_models`, `cost_missing_runs`,
@@ -1639,8 +1664,8 @@ def build_outcome_table(start: datetime, end: datetime, items: list[dict],
     "by_model": {...}}, "cannot_be_measured", "reason"}. A row exists only for
     a combination some run actually produced — there is no zero-filled cross
     product."""
-    item_costs = build_item_costs(start, end, items)
-    nodes = index_nodes(start, end)
+    item_costs = build_item_costs(start, end, items, node_filter=node_filter)
+    nodes = index_nodes(start, end, node_filter=node_filter)
     item_lane_totals = {row["id"]: row["by_billing_source"] for row in item_costs["items"]}
     by_item_id = {it["id"]: it for it in items}
     resolved_queue_ids = queue_ids if queue_ids is not None else set()
@@ -1745,3 +1770,75 @@ def build_outcome_table(start: datetime, end: datetime, items: list[dict],
         "cannot_be_measured": cannot_be_measured,
         "reason": reason,
     }
+
+
+def _label_prefix(label: str | None) -> str | None:
+    """The part of a run's `label` field before its first ':', or None when the
+    run carries no label at all. `label` is `agentctl spawn --label`'s value
+    (meta.json), e.g. `changelog:convivy/widget#1050` groups as `changelog`."""
+    return label.partition(":")[0] if label else None
+
+
+def build_no_work_item_table(start: datetime, end: datetime, items: list[dict], *,
+                             node_filter: Callable[[dict], bool] | None = None) -> dict:
+    """Cost per outcome for runs that `build_item_costs`' own attribution rule
+    (meta.issue first, then the run's PR) left unattributed — the gap
+    `build_outcome_table` cannot see, since it only measures runs that rule
+    joined to an item. `explainer` (the changelog-drain dispatch) and
+    `web-researcher` carry no work item at all today, so every one of their
+    runs lands here instead of in `build_outcome_table`'s rows.
+
+    Reuses `build_item_costs`' own attribution rule and helpers rather than
+    rebuilding them: a run enters this table exactly when it entered
+    `build_item_costs`' own `unattributed`.
+
+    Grouped at (agent, model, label prefix) (`_label_prefix`). Each row's
+    `usd`/`unpriced_models`/`cost_missing_runs` are the same shape `_lanes`
+    keeps (`usd` is None once any run's cost is missing or prices an unpriced
+    model — never summed as $0), so the CLI's own `_money()` renders a row
+    unchanged. `completed_runs` counts exit_status `completed` or
+    `committed_not_pushed`; `errored_runs` counts `errored`.
+    `median_completed_usd` is the median `usd` over completed runs that
+    priced; a completed run with no cost figure counts in `runs` and in
+    `completed_runs` but not here, the same floor `_median`'s callers already
+    keep elsewhere in this module.
+
+    Returns {"window", "rows": [{"agent", "model", "label", "runs", "usd",
+    "unpriced_models", "cost_missing_runs", "completed_runs", "errored_runs",
+    "median_completed_usd"}]}."""
+    item_costs = build_item_costs(start, end, items, node_filter=node_filter)
+    nodes = index_nodes(start, end, node_filter=node_filter)
+
+    buckets: dict[tuple[str, str, str | None], dict] = {}
+    for rid in item_costs["unattributed"]["run_ids"]:
+        node = nodes.get(rid)
+        if node is None:
+            continue
+        key = (node["agent"], node["model"], _label_prefix(node["label"]))
+        b = buckets.setdefault(key, {
+            "runs": 0, "usd": 0.0, "unpriced_models": set(), "cost_missing_runs": 0,
+            "completed_runs": 0, "errored_runs": 0, "_completed_usd": []})
+        b["runs"] += 1
+        b["usd"] = _plus(b["usd"], node["usd"])
+        b["unpriced_models"].update(node["unpriced_models"])
+        b["cost_missing_runs"] += int(node["cost_missing"])
+        if node["exit_status"] in ("completed", "committed_not_pushed"):
+            b["completed_runs"] += 1
+            if node["usd"] is not None:
+                b["_completed_usd"].append(node["usd"])
+        elif node["exit_status"] == "errored":
+            b["errored_runs"] += 1
+
+    rows = []
+    for (agent, model, label), b in sorted(
+            buckets.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2] or "")):
+        rows.append({
+            "agent": agent, "model": model, "label": label,
+            "runs": b["runs"], "usd": b["usd"],
+            "unpriced_models": sorted(b["unpriced_models"]),
+            "cost_missing_runs": b["cost_missing_runs"],
+            "completed_runs": b["completed_runs"],
+            "errored_runs": b["errored_runs"],
+            "median_completed_usd": _median(b["_completed_usd"]),
+        })
+    return {"window": item_costs["window"], "rows": rows}

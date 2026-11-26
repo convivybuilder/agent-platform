@@ -282,4 +282,40 @@ assert_rc 1 "$rc" "co exits 1 when builder-root cannot resolve the root"
 assert_eq "" "$(cat "$call_log")" "and no claude session starts"
 rm -rf "$H" "$cobin" "$call_log"
 
+# CQ·669 (E34): the gateway model lane (-m deepseek|kimi|gpt5) refuses before
+# touching the gateway at all when this install has not enabled the model's
+# provider — model_providers.refusal() fails closed on an absent record
+# (lib/agent-platform/model_providers.py). co_link_real_lib redirects
+# `_RECORD_PATH` to a path under this fixture's own fake home, where no record
+# exists, so deepseek reads as disabled regardless of the real
+# /opt/builder/config/model-providers on the host running this test.
+# `model-gate` (co_link_real_lib wires the real one in) exits nonzero on
+# refusal, and co exits before exec'ing claude at all.
+echo "== co -m deepseek refuses before launching, when the provider is disabled =="
+H=$(setup)
+co_link_real_lib "$H" >/dev/null
+run_co_in "$H" "Convivy/LEDGER" -m deepseek
+assert_rc 1 "$RC" "co -m deepseek: refuses rather than launching claude"
+assert_eq "" "$CLAUDE_ARGS" "co -m deepseek: no claude call — refused before the gateway lane runs"
+rm -rf "$H"
+
+# Positive control for the redirect above: with no record at all, the
+# refusal case above would pass the same way whether co_link_real_lib's
+# rewrite actually redirected `_RECORD_PATH` or quietly kept reading the
+# real path — an absent file reads as "disabled" either way. Writing a
+# record that enables deepseek AT THE REDIRECTED PATH and watching co get
+# past the gate is the only way to show the redirected path is the one
+# `model-gate` actually read.
+echo "== co -m deepseek reaches claude once a record at the redirected path enables it =="
+H=$(setup)
+record_path=$(co_link_real_lib "$H")
+printf 'deepseek\tsynthetic-operator\t2026-01-01T00:00:00Z\n' > "$record_path"
+run_co_in "$H" "Convivy/LEDGER" -m deepseek
+assert_rc 0 "$RC" "co -m deepseek: launches once the redirected record enables deepseek"
+assert_eq "1" "$(has_arg '--model')" \
+    "co -m deepseek: reaches the claude call with --model"
+assert_eq "1" "$(has_arg 'deepseek')" \
+    "co -m deepseek: reaches the claude call with deepseek"
+rm -rf "$H"
+
 finish

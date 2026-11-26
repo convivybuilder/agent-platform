@@ -142,7 +142,29 @@ VALID_EXIT_STATUSES = {"completed", "killed", "errored", "budget_refused", "runn
                        # child on this path, the same "never happened" shape as
                        # `capacity_refused`/`token_refused`; the refusal's own reason
                        # lands in error_reason.
-                       "registration_refused"}
+                       "registration_refused",
+                       # The harness's own card step refused: no crew
+                       # resolves for the dispatch's repo, the item is blocked
+                       # (`claimed: false`), a held item's generic 409, or redemption
+                       # itself failed (platform/specs/library-card-client-plan PR 3).
+                       # Distinct from `project_cap_refused`, the SAME step's ledger-
+                       # cap case — kept apart because only that one is a money
+                       # refusal, matching `_LedgerCapRefused`'s own split from the
+                       # grant-materialize path's generic `SystemExit`. The dispatcher
+                       # never starts the claude child on this path either; the
+                       # refusal's own reason lands in error_reason.
+                       "card_refused",
+                       # S7's own default-on switch (platform/specs/library-card-
+                       # client-plan PR 5): an `--issue` dispatch on a machine with
+                       # the Individuator installed, where `card_status` does not
+                       # report the daemon as currently serving library cards
+                       # (`served=False`, or the daemon could not be asked at
+                       # all). Distinct from `card_refused`: no checkout is ever
+                       # sent here, so there is no crew credential, blocked item
+                       # or redemption outcome to name — only that cards are not
+                       # available at all right now. The dispatcher never starts
+                       # the claude child on this path either.
+                       "card_unavailable"}
 # Subscription rate-limit states, in SEVERITY ORDER — the list is the ordering,
 # so `RATE_LIMIT_SEVERITY.index()` is what compares two of them and there is no
 # second copy to drift. Values observed across every transcript on the box:
@@ -890,15 +912,17 @@ def write_cost_partial(d: Path, *, by_model: dict[str, dict[str, Any]],
     it's created. The file is rewritten in place on the SAME run dir, from
     the SAME process, repeatedly over the run's lifetime.
 
-    Trust boundary: this file, like meta.json, is writable by the run it
-    measures (a dispatched run gets `AGENTCTL_RUN_DIR` pointed at its own run
-    dir and unrestricted Bash under `bypassPermissions`). The in-flight
-    figure assumes a cooperating run; one that wanted to hide its own spend
-    from the pool-wide estimate could already do so by rewriting its own
+    Trust boundary: this file, like meta.json, is writable by any process
+    running as the operator's user outside the run's own sandbox (a
+    dispatched run gets `AGENTCTL_RUN_DIR` pointed at its own run dir, but
+    `run_sandbox.settings()` denies that same write to the run's own Bash
+    under the runs root). The in-flight
+    figure assumes a cooperating writer; one that wanted to hide a run's spend
+    from the pool-wide estimate could already do so by rewriting that run's
     meta.json `started_at`. `budget._partial_usd` clamps a recorded `usd` to
     a finite, non-negative number, which bounds a forged file to hiding, at
     most, its own spend — no further plausibility guard (e.g. an
-    elapsed-time bound) is built here, because no forging run has been
+    elapsed-time bound) is built here, because no forging writer has been
     observed forging the *value*. This bound is only true because
     `read_cost_partial` refuses to open anything but a regular file first
     (round 3, security-reviewer finding on agent-platform#592): a FIFO
@@ -953,7 +977,8 @@ def read_capped_regular_file(path: Path, max_bytes: int) -> bytes | None:
     """The bytes of `path`, or None when it is missing, not a regular file, larger
     than `max_bytes`, or unreadable. Use it for any file in a run's directory.
 
-    That directory is writable by the run it measures (see `write_cost_partial`'s
+    That directory is writable by any process running as the operator's user
+    outside the run's own sandbox (see `write_cost_partial`'s
     trust-boundary docstring), so the file's type is decided before anything can
     block on it. A plain `.read_text()` here would block forever on a FIFO planted
     at the name with no writer. `read_cost_partial` is on the synchronous budget-gate
@@ -1029,10 +1054,9 @@ def read_cost_partial(d: Path) -> dict[str, Any] | None:
         # The isinstance check comes first (round 6, security-reviewer finding
         # on agent-platform#592): `cost_source not in VALID_COST_SOURCES` alone
         # calls `hash()` on the left-hand value as part of the `in` test, and a
-        # run-written `cost_source` of a list or dict is unhashable — raising
+        # forged `cost_source` of a list or dict is unhashable — raising
         # TypeError out of this function instead of returning None like every
-        # other malformed shape this same file is fully controlled by the run
-        # it measures for.
+        # other malformed shape whoever last wrote this file can produce.
         return None
     return parsed
 
@@ -1054,8 +1078,9 @@ def read_cost_guarded(d: Path) -> dict[str, Any] | None:
     `agentctl` run-directory readers, and the guard's shape was reached over six
     security-review rounds on agent-platform#592. A shared-helper edit could regress
     this reader, which is already hardened, so the few duplicated lines are kept
-    against that risk. `cost.json` carries the same trust boundary (writable by the
-    run it measures; see `write_cost_partial`'s docstring).
+    against that risk. `cost.json` carries the same trust boundary (writable by any
+    process running as the operator's user outside the run's own sandbox; see
+    `write_cost_partial`'s docstring).
 
     `os.lstat` decides first, without opening — a FIFO, socket, device,
     symlink, or directory here returns None immediately, so a planted FIFO at
@@ -1112,7 +1137,7 @@ def read_cost_guarded(d: Path) -> dict[str, Any] | None:
         # marked as anything, so it is treated as unreadable rather than
         # returned unmarked. isinstance first, since `not in` alone would
         # call `hash()` on the left-hand value and raise on an unhashable
-        # run-written cost_source (list/dict) instead of degrading.
+        # forged cost_source (list/dict) instead of degrading.
         return None
     return parsed
 

@@ -1,0 +1,8 @@
+{
+  "ok": false,
+  "error": {
+    "kind": "contained",
+    "message": "the path resolved outside the admitted roots",
+    "detail": {}
+  }
+}

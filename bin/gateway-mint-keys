@@ -2,15 +2,23 @@
 """gateway-mint-keys — mint one tagged LiteLLM virtual key per consumer (E17·1).
 
 The consumers come from gateway/consumers.json: each names a consumer tag and the
-keys-file entry its key is written to. For each one this calls POST /key/generate
-with metadata.consumer set to that consumer, and writes the key into its
-{account, key} entry of litellm-keys.json at mode 0600. The file lives in
+keys-file entry its key is written to, and may declare a per-consumer budget cap as
+`max_budget` (US dollars) and `budget_duration` (a LiteLLM duration string, e.g.
+"30d"). For each consumer this calls POST /key/generate with metadata.consumer set
+to that consumer, plus max_budget/budget_duration when declared, and writes the key
+into its {account, key} entry of litellm-keys.json at mode 0600. The file lives in
 LLM_GATEWAY_CONFIG_DIR, which defaults to ~/.config/convivy. The readers are
 lib/agent-platform/gateway-vkey and bin/agentctl, and they read the same directory.
 
 Refuses to store a key whose sha256 equals the master key's or another stored
 key's, comparing the `key` field. Stores nothing unless every key passes. Reports
 each key by consumer and a sha256 prefix; never prints a key.
+
+--apply-budgets applies a declared cap to the already-minted key of each consumer
+instead of minting one: for every declared consumer whose cap is set and whose entry
+already exists in litellm-keys.json, it calls POST /key/update with the stored key
+and the declared max_budget/budget_duration. It writes nothing to the keys file and
+leaves an uncapped consumer, or one with no existing entry, alone.
 """
 from __future__ import annotations
 
@@ -18,6 +26,7 @@ import argparse
 import getpass
 import hashlib
 import json
+import math
 import os
 import sys
 import tempfile
@@ -41,7 +50,9 @@ def _digest(key):
 
 
 def _load_consumers(path):
-    """Return [(consumer tag, keys-file entry)] from the declaration, or refuse."""
+    """Return [(consumer tag, keys-file entry, max_budget, budget_duration)] from
+    the declaration, or refuse. max_budget and budget_duration are None when a
+    consumer declares no cap."""
     try:
         with open(path, encoding="utf-8") as fh:
             declared = json.load(fh)
@@ -57,7 +68,18 @@ def _load_consumers(path):
         entry = item.get("entry") if isinstance(item, dict) else None
         if not (isinstance(name, str) and name and isinstance(entry, str) and entry):
             raise MintError(f"{path}: each item needs a non-empty string consumer and entry")
-        consumers.append((name, entry))
+        max_budget = item.get("max_budget")
+        if max_budget is not None and (
+                isinstance(max_budget, bool)
+                or not isinstance(max_budget, (int, float))
+                or not math.isfinite(max_budget)
+                or max_budget <= 0):
+            raise MintError(f"{path}: {name}: max_budget must be a finite positive number")
+        budget_duration = item.get("budget_duration")
+        if budget_duration is not None and not (
+                isinstance(budget_duration, str) and budget_duration):
+            raise MintError(f"{path}: {name}: budget_duration must be a non-empty string")
+        consumers.append((name, entry, max_budget, budget_duration))
     for index, label in ((0, "consumer"), (1, "entry")):
         values = [pair[index] for pair in consumers]
         repeated = [v for v in values if values.count(v) > 1]
@@ -90,8 +112,13 @@ def _load_entries(path):
     return data
 
 
-def _mint(base_url, master_key, consumer):
-    body = json.dumps({"metadata": {"consumer": consumer}}).encode("utf-8")
+def _mint(base_url, master_key, consumer, max_budget=None, budget_duration=None):
+    payload = {"metadata": {"consumer": consumer}}
+    if max_budget is not None:
+        payload["max_budget"] = max_budget
+    if budget_duration is not None:
+        payload["budget_duration"] = budget_duration
+    body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         base_url.rstrip("/") + "/key/generate",
         data=body,
@@ -114,6 +141,34 @@ def _mint(base_url, master_key, consumer):
     return key
 
 
+def _update_budget(base_url, master_key, consumer, key, max_budget, budget_duration):
+    """Apply a cap to an already-minted key via POST /key/update. Omits a field the
+    consumer never declared, the same way _mint does, so an undeclared field is not
+    sent as an explicit null that could clear a cap applied by an earlier run."""
+    payload = {"key": key}
+    if max_budget is not None:
+        payload["max_budget"] = max_budget
+    if budget_duration is not None:
+        payload["budget_duration"] = budget_duration
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        base_url.rstrip("/") + "/key/update",
+        data=body,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {master_key}",
+            "Content-Type": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            resp.read()
+    except urllib.error.HTTPError as exc:
+        raise MintError(f"{consumer}: /key/update answered HTTP {exc.code}") from None
+    except (urllib.error.URLError, OSError, ValueError):
+        raise MintError(f"{consumer}: no usable /key/update answer from {base_url}") from None
+
+
 def _write_atomic(path, entries):
     directory = os.path.dirname(path)
     os.makedirs(directory, mode=0o700, exist_ok=True)
@@ -134,10 +189,31 @@ def _write_atomic(path, entries):
         raise
 
 
+def _apply_budgets(base_url, consumers, env_file, keys_file):
+    """Apply each declared cap to its already-minted key via /key/update.
+    Returns [(consumer, service, key)] for every consumer updated."""
+    master_key = _read_master_key(env_file)
+    entries = _load_entries(keys_file)
+    updated = []
+    for consumer, service, max_budget, budget_duration in consumers:
+        if max_budget is None and budget_duration is None:
+            continue
+        entry = entries.get(service)
+        key = entry.get("key") if isinstance(entry, dict) else None
+        if not key:
+            raise MintError(f"{consumer}: no entry {service} in {keys_file}; mint before applying a budget")
+        _update_budget(base_url, master_key, consumer, key, max_budget, budget_duration)
+        updated.append((consumer, service, key))
+    return updated
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL,
                         help="gateway base URL (default: %(default)s)")
+    parser.add_argument("--apply-budgets", action="store_true",
+                        help="apply each declared cap to its already-minted key via "
+                             "/key/update, instead of minting")
     args = parser.parse_args(argv)
 
     home = os.path.expanduser("~")
@@ -146,10 +222,24 @@ def main(argv=None):
     keys_file = os.path.join(config_dir, "litellm-keys.json")
     consumers_file = os.environ.get("LLM_GATEWAY_CONSUMERS_FILE") or CONSUMERS_FILE
 
+    if args.apply_budgets:
+        try:
+            consumers = _load_consumers(consumers_file)
+            updated = _apply_budgets(args.base_url, consumers, env_file, keys_file)
+        except MintError as exc:
+            print(f"gateway-mint-keys: {exc}", file=sys.stderr)
+            return 1
+        except OSError as exc:
+            print(f"gateway-mint-keys: {exc.strerror or exc}: {exc.filename}", file=sys.stderr)
+            return 1
+        for consumer, service, key in updated:
+            print(f"applied budget {consumer}: sha256 {_digest(key)[:PREFIX_LEN]} -> {service}")
+        return 0
+
     minted = []
     try:
         consumers = _load_consumers(consumers_file)
-        replaced = {service for _, service in consumers}
+        replaced = {service for _, service, _, _ in consumers}
         master_key = _read_master_key(env_file)
         entries = _load_entries(keys_file)
 
@@ -160,8 +250,8 @@ def main(argv=None):
                 continue
             taken.setdefault(_digest(entry["key"]), f"entry {service}")
 
-        for consumer, service in consumers:
-            key = _mint(args.base_url, master_key, consumer)
+        for consumer, service, max_budget, budget_duration in consumers:
+            key = _mint(args.base_url, master_key, consumer, max_budget, budget_duration)
             digest = _digest(key)
             if digest in taken:
                 raise MintError(

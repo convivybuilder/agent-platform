@@ -390,9 +390,9 @@ AGENTCTL = str(Path.home() / ".local" / "bin" / "agentctl")
 PERSON_REFUSAL = (
     "provenance 'person' is not available through this tool: it means a person "
     "typed the change, which the cage accepts only with a verified Cloudflare "
-    "Access assertion, and a model has none to present. A person's route is the "
-    "Orient editor. Use 'in-session' for a decision the operator states in this "
-    "session, or kb_propose for anything else.")
+    "Access assertion or a signed save proof, and a model has neither to present. "
+    "A person's route is the Orient editor. Use 'in-session' for a decision the "
+    "operator states in this session, or kb_propose for anything else.")
 
 
 def _refuse_person(provenance: str) -> dict[str, Any] | None:
@@ -826,8 +826,9 @@ def kb_update(id: str, base_sha: str, provenance: str,
       proposal       does not write main at all — use kb_propose
 
     `person` is refused here. It records that a person typed the change, which the
-    cage accepts only with a verified Cloudflare Access assertion, and a model has
-    none to present; a person's route is the Orient editor.
+    cage accepts only with a verified Cloudflare Access assertion or a signed
+    save proof, and a model has neither to present; a person's route is the
+    Orient editor.
 
     `verifier-pass`, `generated`, `keel` and `steward` are recognized values
     but no longer write directly: a call naming any of the four is refused

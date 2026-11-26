@@ -80,17 +80,17 @@ installation's full configured reach — least privilege per call, the same
 argument `kb_merge.installation_token` makes for the Library's single-repo
 token.
 
-Reading the knowledge repository's policy and the target repository's
-changed files use two different credentials, on purpose. The policy read
-goes through the SAME path `agentctl kb merge` already uses
-(`bin/agentctl`'s `_kb_library_git`, read-only) — the operator is retiring his
-personal credentials from the machine, and the knowledge repository's reads
-have already moved off them. The target repository's diff is read with
-whatever `git` already has configured for that repository's own primary
-checkout (ambient credentials) — that migration has not reached the
-product/platform repositories yet, and `docs merge` does not get ahead of it
-here; only the merge call itself (the write that actually lands the PR)
-goes through this module's own App credential, never a personal one.
+Reading the knowledge repository's policy, reading the target repository's
+changed files, and merging the target repository's PR each use a different
+credential, on purpose. The policy read goes through the SAME path `agentctl
+kb merge` already uses (`bin/agentctl`'s `_kb_library_git`, read-only). The
+target repository's diff is fetched with a convivy-bosun read token minted
+for `repo` (`fetch_pr_and_main`, E10 S10a, platform/specs/github-credential-
+seam) — never this process's own ambient ssh key or `gh` login. Only the
+merge call itself (the write that actually lands the PR) goes through this
+module's own `docs-merge-app.json` App credential, scoped to the one
+repository being merged — narrower than, and independently revocable from,
+both of the read tokens above.
 """
 from __future__ import annotations
 
@@ -331,11 +331,15 @@ def pr_ref(number: int) -> str:
     return f"refs/docs-merge/pr-{number}"
 
 
-def _git(root: Path, *args: str) -> subprocess.CompletedProcess:
+def _git(root: Path, *args: str, extra_env: dict | None = None) -> subprocess.CompletedProcess:
     """`git -C root args`, bytes out. Same hygiene as `kb_merge._git`: replace
     refs off, every GIT_* variable dropped, so a caller inside a git hook
-    reads `root` and not the repository the hook runs in."""
+    reads `root` and not the repository the hook runs in. `extra_env`, when
+    given, is merged in AFTER that strip — `fetch_pr_and_main`'s own minted-
+    token `GIT_CONFIG_*` pairs, which must survive it."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    if extra_env:
+        env.update(extra_env)
     try:
         return subprocess.run(["git", "--no-replace-objects", "-C", str(root), *args],
                               capture_output=True, timeout=60, env=env)
@@ -343,18 +347,36 @@ def _git(root: Path, *args: str) -> subprocess.CompletedProcess:
         raise Unreadable(f"git {args[0]} did not run: {e}") from None
 
 
-def fetch_pr_and_main(root: Path, number: int) -> str | None:
-    """Fetch `root`'s own `origin` (ambient checkout credentials — see the
-    module docstring for why this differs from the policy read) for
-    `origin/main` and PR `number`'s head. None on success, else why."""
-    done = _git(root, "fetch", "--quiet", "origin",
-               f"+refs/heads/{BASE}:refs/remotes/origin/{BASE}")
-    if done.returncode != 0:
-        return f"could not fetch origin/{BASE} ({done.stderr.decode('utf-8', 'replace').strip()})"
-    done = _git(root, "fetch", "--quiet", "origin",
-               f"+refs/pull/{number}/head:{pr_ref(number)}")
-    if done.returncode != 0:
-        return f"could not fetch the PR head ({done.stderr.decode('utf-8', 'replace').strip()})"
+def fetch_pr_and_main(root: Path, number: int, repo: str) -> str | None:
+    """Fetch `root`'s own `origin` for `origin/main` and PR `number`'s head,
+    authenticated with a convivy-bosun read token minted for `repo`
+    ("owner/name") — the same `GA.run_git_config_pairs` pairs `cmd_git`
+    (`bin/agentctl`) and `dispatch_env`'s own seventh gap already build (E10
+    S10a, platform/specs/github-credential-seam), never this process's own
+    ambient ssh key or `gh` login. None on success, else why — a failed mint
+    is one more reason, named in the same shape as a failed fetch, and
+    fetches nothing."""
+    try:
+        app = GA.installed_app()
+        with GA.mint_token(repo, "read", key_path=app.key_path, app_id=app.app_id) as token:
+            pairs = GA.run_git_config_pairs(token, repo)
+            extra_env = {}
+            for offset, (key, value) in enumerate(pairs):
+                extra_env[f"GIT_CONFIG_KEY_{offset}"] = key
+                extra_env[f"GIT_CONFIG_VALUE_{offset}"] = value
+            extra_env["GIT_CONFIG_COUNT"] = str(len(pairs))
+            done = _git(root, "fetch", "--quiet", "origin",
+                       f"+refs/heads/{BASE}:refs/remotes/origin/{BASE}", extra_env=extra_env)
+            if done.returncode != 0:
+                return (f"could not fetch origin/{BASE} "
+                        f"({done.stderr.decode('utf-8', 'replace').strip()})")
+            done = _git(root, "fetch", "--quiet", "origin",
+                       f"+refs/pull/{number}/head:{pr_ref(number)}", extra_env=extra_env)
+            if done.returncode != 0:
+                return (f"could not fetch the PR head "
+                        f"({done.stderr.decode('utf-8', 'replace').strip()})")
+    except GA.Unreadable as e:
+        return f"cannot mint a read-only GitHub token for {repo} ({e})"
     return None
 
 

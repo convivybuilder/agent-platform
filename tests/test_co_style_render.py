@@ -240,7 +240,11 @@ def test_co_iterm_guid_wins_when_set(render):
 # MARK: - The Deck theme seed
 
 
-def test_deck_theme_seed_follows_the_registry_and_leaves_appearance_untouched(render):
+def test_deck_theme_seed_renders_rail_names_only_and_leaves_appearance_untouched(render):
+    """CQ-695: a crew's Deck colour now comes from its crews.d `theme` field
+    (served by `session-agent crews`), not from this seed — `co_deck_theme`
+    is read by nobody and must produce no `sessions` entry, while the
+    `railNames` entry and the committed keys render exactly as before."""
     registry = {
         "widget": {"co_accent": "#336699", "co_deck_theme": "azure", "co_label": "Widget Co"},
         "globex": {"co_accent": "#996633", "co_style_id": "g", "co_label": "Globex"},
@@ -249,7 +253,7 @@ def test_deck_theme_seed_follows_the_registry_and_leaves_appearance_untouched(re
     committed = {"appearance": "system"}
     seed = render.render_deck_theme(registry, committed)
     assert seed["appearance"] == "system"
-    assert seed["sessions"] == {"widget": "azure"}
+    assert "sessions" not in seed
     # "globex", not "g": with no `crew` field, the Deck key falls back to the
     # unit's own slug, not its (profile-only) `co_style_id`.
     assert seed["railNames"] == {"widget": "Widget Co", "globex": "Globex"}
@@ -258,10 +262,10 @@ def test_deck_theme_seed_follows_the_registry_and_leaves_appearance_untouched(re
 # MARK: - The Deck key is the unit's `crew` field, not its `co_style_id`
 
 
-def test_deck_entries_key_by_crew_while_the_profile_keys_by_style_id(render):
+def test_deck_rail_name_keys_by_crew_while_the_profile_keys_by_style_id(render):
     """A unit whose `crew` (its live tmux session name) differs from its
     `co_style_id` (its iTerm profile name) must render the profile under the
-    style id and both Deck entries under `crew`."""
+    style id and its `railNames` entry under `crew`."""
     registry = {
         "widget-secondary-repo": {
             "co_accent": "#336699",
@@ -275,7 +279,7 @@ def test_deck_entries_key_by_crew_while_the_profile_keys_by_style_id(render):
     assert set(profiles) == {"widget"}
 
     seed = render.render_deck_theme(registry, {"appearance": "system"})
-    assert seed["sessions"] == {"widget-crew": "azure"}
+    assert "sessions" not in seed
     assert seed["railNames"] == {"widget-crew": "Widget Co"}
 
 
@@ -300,9 +304,10 @@ def test_deck_key_for_falls_back_to_crew_without_tmux_session(render):
     assert render.deck_key_for("widget-repo", unit) == "widget"
 
 
-def test_deck_entries_key_by_tmux_session_when_it_differs_from_crew(render):
+def test_deck_rail_names_key_by_tmux_session_when_it_differs_from_crew(render):
     """Two units sharing one `crew` but each naming its own `tmux_session`
-    (CQ-603) must land under two distinct Deck keys, not collide into one."""
+    (CQ-603) must land under two distinct Deck keys in `railNames`, not
+    collide into one."""
     registry = {
         "widget": {"co_accent": "#336699", "co_deck_theme": "azure",
                     "co_label": "Widget Co", "crew": "widget"},
@@ -311,7 +316,7 @@ def test_deck_entries_key_by_tmux_session_when_it_differs_from_crew(render):
                               "tmux_session": "widget-secondary"},
     }
     seed = render.render_deck_theme(registry, {"appearance": "system"})
-    assert seed["sessions"] == {"widget": "azure", "widget-secondary": "indigo"}
+    assert "sessions" not in seed
     assert seed["railNames"] == {"widget": "Widget Co", "widget-secondary": "Widget Co Secondary"}
 
 

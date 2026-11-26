@@ -23,12 +23,16 @@ def _load(name, *, register=False):
     """Load a module from THIS checkout.
 
     `register` puts it in `sys.modules` first, and that is load-bearing rather
-    than tidy. Every module here opens with
-    `sys.path.insert(0, ~/.local/lib/agent-platform)`, whose files symlink to the
-    PRIMARY checkout — so a module loaded from this worktree would import the
-    installed `tmux_transcript`, not the one beside it. A test would then exercise
-    main's code while appearing to test the branch's, which is the worst way to be
-    green. Registering the dependency first makes the import find this copy.
+    than tidy. Every module here resolves its own imports by inserting its own
+    file's resolved directory onto `sys.path`, not the farm at
+    `~/.local/lib/agent-platform` (whose files symlink to the PRIMARY checkout) —
+    but `sys.modules` is cached by bare name across the whole test process, so a
+    sibling test module that already imported, say, `tmux_transcript` under that
+    name first leaves its copy cached there regardless of path. A module loaded
+    from this worktree would then bind to main's cached copy instead of the one
+    beside it. A test would then exercise main's code while appearing to test the
+    branch's, which is the worst way to be green. Registering the dependency
+    first makes the import find this copy instead of a stale cache entry.
     """
     spec = importlib.util.spec_from_file_location(name, LIB / f"{name}.py")
     mod = importlib.util.module_from_spec(spec)

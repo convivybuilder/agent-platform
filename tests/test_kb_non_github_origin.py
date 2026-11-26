@@ -34,6 +34,7 @@ import pytest
 
 import indexer
 import kb_writes as kw
+import reference_sync as REFSYNC
 
 REPO = Path(__file__).resolve().parent.parent
 SCHEMA = REPO / "lib" / "knowledge" / "schema.sql"
@@ -392,6 +393,76 @@ def test_kb_sync_fast_forwards_a_local_origin_with_no_app_key(local_origin_repos
     finally:
         conn.close()
     assert "projects/platform/reference/arrived.md" in rows
+
+
+# --- `kb sync` reference-sync (CQ·653) on a local origin: `_PlainGitLibrary` ----
+#
+# The regression this fixes (reviewer, PR 1206 round 1):
+# `_PlainGitLibrary.fetch_complete` fetched the dedicated complete clone from a
+# remote literally named "origin" in THAT clone's own git config —
+# `ensure_complete_clone` never configures one, it only runs `git init
+# --bare` — so every fetch failed ("'origin' does not appear to be a git
+# repository") on exactly this topology: a knowledge checkout whose own
+# origin is local. It now fetches from `KNOWLEDGE_ROOT`'s own origin fetch
+# URL instead, read fresh on every call.
+
+
+def _bundle_heads(raw: bytes, tmp_path: Path, name: str = "probe.bundle") -> str:
+    path = tmp_path / name
+    path.write_bytes(raw)
+    r = subprocess.run(["git", "bundle", "list-heads", str(path)],
+                       capture_output=True, text=True, check=True)
+    return r.stdout
+
+
+@pytest.fixture
+def local_origin_reference_sync_ready(local_origin_repos, monkeypatch):
+    """Points the reference-sync credential at a real token file and the
+    dedicated complete clone at a fresh path under this test's own
+    `BUILDER_ROOT` — never pre-created and never given a remote of its own,
+    unlike the GitHub-origin `reference_sync_ready` fixture in
+    `test_kb_sync.py`: this is the exact shape `ensure_complete_clone` leaves
+    it in, the shape the fix must fetch from with no remote to name."""
+    monkeypatch.setenv("BUILDER_ROOT", str(local_origin_repos.tmp / "builder-root"))
+    monkeypatch.setenv("LIBRARY_REFERENCE_SYNC_TOKEN_FILE", str(local_origin_repos.tmp / "token"))
+    (local_origin_repos.tmp / "token").write_text("reference-sync-test-token\n")
+    return local_origin_repos
+
+
+def test_kb_sync_on_a_local_origin_sends_a_full_then_an_incremental_bundle(
+        local_origin_reference_sync_ready, agentctl, monkeypatch, tmp_path):
+    repos = local_origin_reference_sync_ready
+    state = {"index_commit": None, "repository_commit": None}
+    monkeypatch.setattr(REFSYNC, "get_sync_state", lambda tok: dict(state))
+    sent = []
+    monkeypatch.setattr(REFSYNC, "post_repository_bundle",
+                        lambda tok, raw: sent.append(raw) or (200, {}))
+    monkeypatch.setattr(REFSYNC, "post_index", lambda tok, raw: (200, {}))
+
+    assert agentctl.cmd_kb_sync(_sync_args(full=True)) == 0
+    assert len(sent) == 1
+    first_heads = _bundle_heads(sent[0], tmp_path, "full.bundle")
+    assert "refs/remotes/origin/main" in first_heads
+    first_local = agentctl._kb_git("rev-parse", "HEAD").stdout.strip()
+    summary = subprocess.run(["git", "bundle", "verify", str(tmp_path / "full.bundle")],
+                             capture_output=True, text=True)
+    assert "records a complete history" in summary.stdout + summary.stderr
+
+    # The Library now reports it holds exactly what the first run sent.
+    state["index_commit"] = state["repository_commit"] = first_local
+
+    _write_doc(repos.seed, "arrived", body="New content.")
+    _git(repos.seed, "add", "-A")
+    _git(repos.seed, "commit", "--quiet", "-m", "add arrived")
+    _git(repos.seed, "push", "--quiet", "origin", "main")
+
+    assert agentctl.cmd_kb_sync(_sync_args()) == 0
+    assert len(sent) == 2
+    second_heads = _bundle_heads(sent[1], tmp_path, "incremental.bundle")
+    assert "refs/remotes/origin/main" in second_heads
+    summary2 = subprocess.run(["git", "bundle", "verify", str(tmp_path / "incremental.bundle")],
+                              capture_output=True, text=True)
+    assert "records a complete history" not in summary2.stdout + summary2.stderr
 
 
 # --- `kb apply` on a local origin: plain git, no App identity --------------

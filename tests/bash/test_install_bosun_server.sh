@@ -40,18 +40,44 @@ make_stub_venv_bin() { # -> echoes a dir containing a stub python3
 # to a branch literally named "main". The plist is the REAL template from
 # this checkout, not a hand-copy, so a change to the real file is what this
 # suite exercises.
+#
+# The import chain is REAL, not a hand-copy of the production module names:
+# bin/bosun-server imports bosun_registration, which imports bosun_authz,
+# builder_root and vault_plane; vault_plane imports forwarding_transport AND
+# extra_dep — a module named nowhere but in this one `import` line, standing
+# in for bosun_merge_reconcile in the real tree (the module the installer's
+# hand-kept list missed on 2026-11-09). Its deployment proves the installer
+# computed the closure rather than copying a fixed set; unused_dep, imported
+# by nothing, proves the installer does NOT deploy past the closure either.
+#
+# vault_plane also reaches lazy_dep and optional_dep through two import
+# SHAPES ast.walk still has to see inside a nested block: lazy_dep only
+# behind a function body, optional_dep only inside a try/except. Either form
+# missing from the walk would reproduce the outage's own failure mode —
+# a module the real import graph needs, silently absent from the deploy.
 _seed_repo() { # <path> -> commits on main
     local repo=$1
     mkdir -p "$repo/bin" "$repo/lib/agent-platform" "$repo/launchd"
     git -C "$repo" init -q
     git -C "$repo" symbolic-ref HEAD refs/heads/main
     _git_ident "$repo"
-    printf '#!/usr/bin/env python3\nprint("v1")\n' > "$repo/bin/bosun-server"
+    printf '#!/usr/bin/env python3\nimport bosun_registration\nprint("v1")\n' \
+        > "$repo/bin/bosun-server"
     chmod +x "$repo/bin/bosun-server"
-    for dep in bosun_registration.py bosun_authz.py builder_root.py vault_plane.py \
-               forwarding_transport.py; do
-        echo "# $dep" > "$repo/lib/agent-platform/$dep"
-    done
+    printf 'import bosun_authz\nimport builder_root\nimport vault_plane\n' \
+        > "$repo/lib/agent-platform/bosun_registration.py"
+    echo "# bosun_authz" > "$repo/lib/agent-platform/bosun_authz.py"
+    echo "# builder_root" > "$repo/lib/agent-platform/builder_root.py"
+    printf 'import forwarding_transport\nimport extra_dep\n\n\ndef lazy_loader():\n    import lazy_dep\n    return lazy_dep\n\n\ntry:\n    import optional_dep\nexcept ImportError:\n    optional_dep = None\n' \
+        > "$repo/lib/agent-platform/vault_plane.py"
+    echo "# forwarding_transport" > "$repo/lib/agent-platform/forwarding_transport.py"
+    echo "# extra_dep" > "$repo/lib/agent-platform/extra_dep.py"
+    echo "# lazy_dep — reached only through an import inside a function body" \
+        > "$repo/lib/agent-platform/lazy_dep.py"
+    echo "# optional_dep — reached only through an import inside try/except" \
+        > "$repo/lib/agent-platform/optional_dep.py"
+    echo "# unused_dep — imported by nothing in this fixture" \
+        > "$repo/lib/agent-platform/unused_dep.py"
     printf 'cryptography==50.0.1\n' > "$repo/requirements.txt"
     cp "$REPO_ROOT/launchd/$PLIST_NAME" "$repo/launchd/$PLIST_NAME"
     git -C "$repo" add -A
@@ -131,16 +157,35 @@ assert_contains "$(cat "$H$DEPLOY/bin/bosun-server")" "print(\"v1\")" \
 assert_eq "1" "$(test -x "$H$DEPLOY/venv/bin/python3" && echo 1 || echo 0)" \
     "an interpreter is staged inside the deploy area (rule 4)"
 
-# bin/bosun-server's whole import closure must travel with it (the installer's
-# own `git archive` list, above) — a deploy area missing one of these five
-# fails to import at process start, not at review time.
+# CQ·726: a successful install must not leave the whole-library closure
+# scratch copy (DEPLOY_DIR.closure) beside the deploy area — the disarmed
+# EXIT trap no longer removes it, so the installer must remove it itself
+# after the swap.
+assert_eq "0" "$(test -e "$H$DEPLOY.closure" && echo 1 || echo 0)" \
+    "no bosun-server.closure scratch copy survives a successful install"
+
+# bin/bosun-server's whole import closure must travel with it — COMPUTED by
+# the installer from the archived tree (ast), not a hand-kept list — or a
+# deploy area missing one of these fails to import at process start, not at
+# review time. extra_dep is named nowhere but inside vault_plane's own
+# `import` line: its presence proves the closure was computed, not copied
+# from a fixed set. lazy_dep and optional_dep are each named nowhere but
+# inside a function body and a try/except respectively — ast.walk has to
+# see into both nested forms, or a module reached only that way is the next
+# bosun_merge_reconcile.
 for dep in bosun_registration.py bosun_authz.py builder_root.py vault_plane.py \
-           forwarding_transport.py; do
+           forwarding_transport.py extra_dep.py lazy_dep.py optional_dep.py; do
     assert_eq "1" "$(test -f "$H$DEPLOY/lib/agent-platform/$dep" && echo 1 || echo 0)" \
         "$dep is deployed alongside the daemon script"
     assert_eq "0" "$(test -L "$H$DEPLOY/lib/agent-platform/$dep" && echo 1 || echo 0)" \
         "$dep is a real copy, not a symlink (rule 2)"
 done
+
+# ...and nothing the closure does NOT reach travels with it (rule 2: a
+# deliberate copy of only what the server runs) — unused_dep sits right next
+# to the others in lib/agent-platform/ but nothing imports it.
+assert_eq "0" "$(test -e "$H$DEPLOY/lib/agent-platform/unused_dep.py" && echo 1 || echo 0)" \
+    "unused_dep.py, imported by nothing, is NOT deployed"
 
 sha_main=$(git -C "$H/src-repo" rev-parse main)
 assert_contains "$(cat "$H$DEPLOY/DEPLOYED_COMMIT")" "$sha_main" \
@@ -225,6 +270,49 @@ rc=$?
 assert_rc 0 "$rc" "install with --force exits 0"
 assert_contains "$(cat "$plist_live")" "<key>KeepAlive</key>" \
     "--force overwrites the drifted plist with the rendered template"
+rm -rf "$H" "$venv_bin"
+
+# --- 5. a closure walk that cannot parse a reachable module aborts, leaves
+#        the live area intact, cleans up ALL closure/stage scratch ----------
+# This exact installer caused the 2026-11-09 outage, so its failure path is
+# proven here rather than trusted by reading. Modelled on
+# tests/bash/test_install_run_register_api.sh section 8. Asserted as a
+# DELTA: install successfully first, then fail, then prove the GOOD deploy
+# survived untouched — asserting only "the bad install failed" would pass
+# against an implementation that never deploys anything at all.
+H=$(setup)
+venv_bin=$(make_stub_venv_bin)
+HOME="$H" "$INSTALLER" --repo="$H/src-repo" --skip-venv --venv-bin-dir="$venv_bin" \
+    --tls-cert=/etc/bosun/tls/server.crt --tls-key=/etc/bosun/tls/server.key \
+    >/dev/null 2>&1
+good_sha=$(git -C "$H/src-repo" rev-parse main)
+assert_contains "$(cat "$H$DEPLOY/bin/bosun-server" 2>&1)" "v1" \
+    "the good install deployed v1"
+
+# Break a module the closure walk actually reaches (vault_plane, imported by
+# bosun_registration): invalid syntax, so ast.parse raises instead of
+# returning its imports, and the walk fails rather than silently skipping it.
+echo "def totally(" >> "$H/src-repo/lib/agent-platform/vault_plane.py"
+git -C "$H/src-repo" commit -qam "break vault_plane"
+
+out=$(HOME="$H" "$INSTALLER" --repo="$H/src-repo" --skip-venv --venv-bin-dir="$venv_bin" \
+    --tls-cert=/etc/bosun/tls/server.crt --tls-key=/etc/bosun/tls/server.key \
+    2>&1)
+rc=$?
+assert_eq "1" "$([ "$rc" -ne 0 ] && echo 1 || echo 0)" \
+    "a closure walk that cannot parse a reachable module fails rather than deploying"
+
+status_after=$(HOME="$H" "$INSTALLER" --status 2>&1)
+assert_contains "$status_after" "$good_sha" \
+    "the previously deployed commit is still live after the failed install"
+assert_contains "$(cat "$H$DEPLOY/bin/bosun-server")" "v1" \
+    "the live deploy area's content is unchanged from the previous good install"
+assert_contains "$(cat "$H$DEPLOY/DEPLOYED_COMMIT")" "$good_sha" \
+    "the recorded DEPLOYED_COMMIT is unchanged from the previous good install"
+
+leftovers=$(find "$H/.local/deploy" -maxdepth 1 -name 'bosun-server.*' 2>/dev/null)
+assert_eq "" "$leftovers" \
+    "no .new/.new.tar/.closure/.closure.tar staging directory survives a failed install"
 rm -rf "$H" "$venv_bin"
 
 echo "  $_PASS passed, $_FAIL failed"

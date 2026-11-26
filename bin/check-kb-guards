@@ -1,4 +1,4 @@
-#!/usr/bin/env python3.11
+#!/usr/bin/env python3
 """Cross-repo KB-agreement check (substrate ARCH-436).
 
 Several tests across the platform repos assert that a constant HERE agrees with
@@ -76,7 +76,12 @@ import sys
 import tempfile
 import xml.etree.ElementTree as ET
 from typing import Any
+
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib" / "agent-platform"))
+
+import python_floor  # noqa: E402
+python_floor.ensure_floor("check-kb-guards", __file__)
+
 import builder_root as BR  # noqa: E402
 
 CONVIVY_ROOT = BR.root()
@@ -89,7 +94,8 @@ KNOWLEDGE_REPO = CONVIVY_ROOT / "knowledge"
 # row in the same PR that adds the first marked test to a repo.
 _REPOS: dict[str, dict[str, Any]] = {
     "agent-platform": {
-        # The repo's own shebang interpreter; the suite is stdlib + pytest.
+        # The floor version bin/'s own sys.version_info startup check requires;
+        # the suite is stdlib + pytest.
         "python": "python3.11",
     },
     "convivy-orient": {

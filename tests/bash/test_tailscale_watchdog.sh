@@ -177,7 +177,7 @@ printf '#!/bin/sh\ncat <<EOJ\n{"BackendState":"Running","Self":{"Online":true}}\
 chmod +x "$WORK/ts-ok"
 
 run_watchdog() { # <state dir>
-    TAILSCALE_WATCHDOG_CLI="$WORK/ts-ok" TAILSCALE_WATCHDOG_STATE="$1" /bin/sh "$WATCHDOG"
+    TAILSCALE_WATCHDOG_CLI="$WORK/ts-ok" TAILSCALE_WATCHDOG_APP_PATH="$WORK/no-such-app" TAILSCALE_WATCHDOG_STATE="$1" /bin/sh "$WATCHDOG"
 }
 
 # An ordinary run takes the lock and gives it back.
@@ -352,6 +352,39 @@ out=$(env -u TAILSCALE_WATCHDOG_STATE HOME="$_fake_home" /bin/sh "$_state_probe"
 assert_eq "$_fake_home/.local/state/tailscale-watchdog" "$out" \
     "STATE's default is \$HOME-relative, not a hardcoded account"
 
+echo "== the CLI is chosen by what the host has, never by its name =="
+#
+# One host runs tailscaled as a Homebrew system daemon with no app to
+# relaunch; another keeps the app (platform/decisions/0106). The choice has to
+# be made from the app's own CLI existing, overridable the same way
+# TAILSCALE_WATCHDOG_CLI and _STATE already are, so this probe never touches
+# the real /Applications.
+
+_cli_probe="$WORK/cli-default.sh"
+{
+    echo 'set -u'
+    sed -n '/^APP_CLI=/,/^TS=/p' "$WATCHDOG"
+    echo 'echo "APP_FORM=$APP_FORM TS=$TS"'
+} > "$_cli_probe"
+
+out=$(env -u TAILSCALE_WATCHDOG_CLI TAILSCALE_WATCHDOG_APP_PATH="$WORK/no-such-app" /bin/sh "$_cli_probe")
+assert_eq "APP_FORM=0 TS=/opt/homebrew/bin/tailscale" "$out" \
+    "with no app present, the daemon-form CLI is chosen by default"
+
+_present_app="$WORK/present-app-cli"
+printf '#!/bin/sh\nexit 0\n' > "$_present_app"; chmod +x "$_present_app"
+out=$(env -u TAILSCALE_WATCHDOG_CLI TAILSCALE_WATCHDOG_APP_PATH="$_present_app" /bin/sh "$_cli_probe")
+assert_eq "APP_FORM=1 TS=$_present_app" "$out" \
+    "with the app present, the app's own CLI is chosen by default"
+
+out=$(TAILSCALE_WATCHDOG_CLI="$WORK/overridden-cli" TAILSCALE_WATCHDOG_APP_PATH="$WORK/no-such-app" /bin/sh "$_cli_probe")
+assert_eq "APP_FORM=0 TS=$WORK/overridden-cli" "$out" \
+    "TAILSCALE_WATCHDOG_CLI overrides the daemon-form default"
+
+out=$(TAILSCALE_WATCHDOG_CLI="$WORK/overridden-cli" TAILSCALE_WATCHDOG_APP_PATH="$_present_app" /bin/sh "$_cli_probe")
+assert_eq "APP_FORM=1 TS=$WORK/overridden-cli" "$out" \
+    "TAILSCALE_WATCHDOG_CLI overrides the app-form default too, but APP_FORM still reflects what the host has"
+
 echo "== step 2 restores a tunnel on a node with non-default prefs, and keeps its services =="
 #
 # On 2026-10-15 a plain `tailscale up` was refused on a node with non-default
@@ -444,7 +477,10 @@ case "$1" in
             exit 0
         fi
         if [ "$*" = "--timeout=30s" ]; then
-            echo "changing settings via 'tailscale up' requires mentioning all non-default flags. To proceed, either re-run your command with --reset or use the command below to explicitly mention the current value of all non-default settings: tailscale up --timeout=30s $STUB_SUGGESTED"
+            # Wrapped exactly as the real CLI prints it (and the production log shows
+            # it), newline included between "all" and "non-default" — inside the
+            # REFUSAL phrase itself — and a tab before the suggested command.
+            printf "Error: changing settings via 'tailscale up' requires mentioning all\nnon-default flags. To proceed, either re-run your command with --reset or\nuse the command below to explicitly mention the current value of\nall non-default settings:\n\n\ttailscale up --timeout=30s %s\n" "$STUB_SUGGESTED"
             exit 1
         fi
         if [ -n "$STUB_REQUIRED" ] && [ "$*" = "--timeout=30s $STUB_REQUIRED" ]; then
@@ -465,7 +501,14 @@ STUB
     chmod +x "$WORK/ts"
 }
 
-# <dirname> <scenario> <prefs before> <prefs after> <suggested extra flags> <flags required for success>
+# <dirname> <scenario> <prefs before> <prefs after> <suggested extra flags> <flags required for success> [<app path override>]
+#
+# The app path override defaults to the fake app binary already running for
+# step 1 to stand aside against (below), pinning APP_FORM to the app form so
+# every scenario here keeps exercising today's app-host behaviour regardless
+# of whether this test happens to run on a host with a real
+# /Applications/Tailscale.app — the property the issue's "with no app
+# present" case (below) tests the other side of.
 run_scenario() {
     st="$WORK/$1"
     mkdir -p "$st"
@@ -485,9 +528,10 @@ run_scenario() {
     STUB_PREFS_AFTER="$4"
     STUB_SUGGESTED="$5"
     STUB_REQUIRED="$6"
+    app_path="${7:-$FAKE_APP_DIR/Tailscale}"
     export STUB_LOG STUB_STATE STUB_SCENARIO STUB_PREFS_BEFORE STUB_PREFS_AFTER STUB_SUGGESTED STUB_REQUIRED
     write_ts_stub
-    TAILSCALE_WATCHDOG_CLI="$WORK/ts" TAILSCALE_WATCHDOG_STATE="$st" /bin/sh "$WATCHDOG" >/dev/null 2>&1
+    TAILSCALE_WATCHDOG_CLI="$WORK/ts" TAILSCALE_WATCHDOG_APP_PATH="$app_path" TAILSCALE_WATCHDOG_STATE="$st" /bin/sh "$WATCHDOG" >/dev/null 2>&1
 }
 
 # -- an exit-node-shaped node: refused, rerun with exactly the suggested flag,
@@ -506,6 +550,9 @@ expected=$(printf '%s\n' \
     "serve advertise svc:d")
 assert_eq "$expected" "$calls" \
     "an exit-node-shaped node: the exact rerun and re-advertise argv, in order"
+assert_contains "$(cat "$WORK/exitnode/watchdog.log" 2>/dev/null)" \
+    "recovery attempt using the app form" \
+    "...and the recovery log names the app form, since the app's own CLI was the one chosen"
 
 # -- a tag-shaped node: refused, rerun with exactly the suggested flag, and
 #    nothing to re-advertise since there were no services to begin with -------
@@ -593,6 +640,86 @@ assert_contains "$(cat "$WORK/badtoken/watchdog.log" 2>/dev/null)" \
     "RERUN_REFUSED: suggestion held a non-flag token: example-word" \
     "...and the refusal names the non-flag token"
 
+# -- a host with no Tailscale app at all: the daemon-form CLI is chosen, and
+#    step 1 — which would otherwise try to relaunch an app that was never
+#    installed — never runs. The override points at a path nothing creates,
+#    standing in for a host where the app's own CLI genuinely does not exist. ---
+run_scenario "noapp" "default" "$DEFAULT_PREFS" "$DEFAULT_PREFS" "" "" "$WORK/no-tailscale-app-here"
+log=$(cat "$WORK/noapp/watchdog.log" 2>/dev/null)
+case "$log" in
+    *"ACTION: app not running"*) _step1_ran=yes ;;
+    *)                            _step1_ran=no ;;
+esac
+assert_eq "no" "$_step1_ran" \
+    "with no app present: step 1 never runs"
+assert_contains "$log" "recovery attempt using the daemon form" \
+    "...and the recovery log names the daemon form"
+calls=$(grep -E '^(status|debug|up|serve)' "$WORK/stublog-noapp")
+expected=$(printf '%s\n' "status --json" "debug prefs" "up --timeout=30s" "debug prefs" "status --json")
+assert_eq "$expected" "$calls" \
+    "...and both the probe and the up call reach the daemon-form CLI"
+
+echo "== the refusal wraps right where REFUSAL itself splits, as production logged it =="
+#
+# The production log (2026-11-15) shows the wrap landing inside the REFUSAL
+# phrase itself — a newline between "all" and "non-default flags", not between
+# sentences. This stub's refusal text is copied verbatim from that log, tab
+# included on the suggested-command line, rather than built from
+# write_ts_stub's template, so this case is pinned to the exact production
+# shape independently of how the other scenarios construct theirs.
+
+ST_WRAP="$WORK/wraprefusal"; mkdir -p "$ST_WRAP"
+echo 2 > "$ST_WRAP/consecutive-failures"
+echo 0 > "$ST_WRAP/last-action"
+WRAP_STUB_LOG="$WORK/stublog-wraprefusal"
+rm -f "$WRAP_STUB_LOG"
+WRAP_PREFS="$EXITNODE_PREFS_BEFORE"
+export WRAP_STUB_LOG WRAP_PREFS
+
+cat > "$WORK/ts-wrap" <<'STUB'
+#!/bin/sh
+printf '%s\n' "$*" >> "$WRAP_STUB_LOG"
+if [ "$1" = "status" ]; then
+    echo '{"BackendState":"Running","Self":{"Online":false}}'
+    exit 0
+fi
+case "$1" in
+    debug)
+        cat "$WRAP_PREFS"
+        exit 0
+        ;;
+    up)
+        shift
+        if [ "$*" = "--timeout=30s" ]; then
+            printf "Error: changing settings via 'tailscale up' requires mentioning all\nnon-default flags. To proceed, either re-run your command with --reset or\nuse the command below to explicitly mention the current value of\nall non-default settings:\n\n\ttailscale up --timeout=30s --advertise-exit-node\n"
+            exit 1
+        fi
+        if [ "$*" = "--timeout=30s --advertise-exit-node" ]; then
+            exit 0
+        fi
+        echo "unexpected up args, should not have been run: $*" >&2
+        exit 1
+        ;;
+    serve)
+        exit 0
+        ;;
+    *)
+        exit 0
+        ;;
+esac
+STUB
+chmod +x "$WORK/ts-wrap"
+
+TAILSCALE_WATCHDOG_CLI="$WORK/ts-wrap" TAILSCALE_WATCHDOG_APP_PATH="$WORK/no-such-app" TAILSCALE_WATCHDOG_STATE="$ST_WRAP" /bin/sh "$WATCHDOG" >/dev/null 2>&1
+
+calls=$(grep -E '^(debug|up|serve)' "$WRAP_STUB_LOG")
+expected=$(printf '%s\n' "debug prefs" "up --timeout=30s" "up --timeout=30s --advertise-exit-node" "debug prefs")
+assert_eq "$expected" "$calls" \
+    "a refusal wrapped exactly as production logged it: the rerun argv is exactly --timeout=30s --advertise-exit-node"
+assert_contains "$(cat "$ST_WRAP/watchdog.log" 2>/dev/null)" \
+    "RERUN: tailscale up --timeout=30s --advertise-exit-node" \
+    "...and the watchdog log records the exact RERUN line"
+
 echo "== step 2 detects and recovers the exact 2026-10-15 App Store relaunch state =="
 #
 # At 06:43 MST on 2026-10-15 an App Store update to the system extension
@@ -646,7 +773,10 @@ case "$1" in
     up)
         shift
         if [ "$*" = "--timeout=30s" ]; then
-            echo "changing settings via 'tailscale up' requires mentioning all non-default flags. To proceed, either re-run your command with --reset or use the command below to explicitly mention the current value of all non-default settings: tailscale up --timeout=30s $STUB_SUGGESTED"
+            # Wrapped exactly as the real CLI prints it (and the production log shows
+            # it), newline included between "all" and "non-default" — inside the
+            # REFUSAL phrase itself — and a tab before the suggested command.
+            printf "Error: changing settings via 'tailscale up' requires mentioning all\nnon-default flags. To proceed, either re-run your command with --reset or\nuse the command below to explicitly mention the current value of\nall non-default settings:\n\n\ttailscale up --timeout=30s %s\n" "$STUB_SUGGESTED"
             exit 1
         fi
         if [ -n "$STUB_REQUIRED" ] && [ "$*" = "--timeout=30s $STUB_REQUIRED" ]; then
@@ -669,9 +799,10 @@ chmod +x "$WORK/ts-appstore"
 # Reuses the app process already running for the scenarios above (its full
 # command line matches step 1's pgrep pattern), rather than starting a
 # second one: the app staying up throughout is exactly the fixture step 1
-# needs to stand aside in every tick below.
+# needs to stand aside in every tick below. The same path pins APP_FORM to
+# the app form, for the same host-independence reason run_scenario does.
 run_appstore_tick() {
-    TAILSCALE_WATCHDOG_CLI="$WORK/ts-appstore" TAILSCALE_WATCHDOG_STATE="$ST" /bin/sh "$WATCHDOG" >/dev/null 2>&1
+    TAILSCALE_WATCHDOG_CLI="$WORK/ts-appstore" TAILSCALE_WATCHDOG_APP_PATH="$FAKE_APP_DIR/Tailscale" TAILSCALE_WATCHDOG_STATE="$ST" /bin/sh "$WATCHDOG" >/dev/null 2>&1
 }
 
 run_appstore_tick   # check 1/3

@@ -40,14 +40,14 @@ once (reviewer, PR #522).
 - slate_list:       this session's unresolved asks (lib slate.open_asks; no HTTP)
 
 The server reaches the vaults through `vault_plane` (lib/agent-platform),
-which picks the plane at import: unset or `VAULTS_ON_LIBRARY=1` sends every
-call to the Library at `LIBRARY_BASE_URL` (default `http://127.0.0.1:8100`),
-and `0` rolls it back to Orient's control-plane API at `ORIENT_BASE_URL`
-(default `http://127.0.0.1:8099`). Only `LIBRARY_BASE_URL` passes through
-`vault_plane`'s `_refuse_cleartext` check at import; `ORIENT_BASE_URL` is
-read raw, so it must stay a loopback address or https; pointing it at a
-remote plain-http host would send the bearer token in cleartext. Every
-scope and privacy rule is enforced there, not here. It authenticates as an
+which resolves the Library's address at import: unset or `VAULTS_ON_LIBRARY=1`
+sends every call to the Library at `LIBRARY_BASE_URL` (default
+`http://127.0.0.1:8100`); any other value raises at import, naming the
+variable — Orient's control-plane API is gone and there is no rollback to it.
+`LIBRARY_BASE_URL` passes through `vault_plane`'s `_refuse_cleartext` check at
+import, so it must stay a loopback address or https; pointing it at a remote
+plain-http host would send the bearer token in cleartext. Every scope and
+privacy rule is enforced there, not here. It authenticates as an
 agent-class bearer token, and the
 agent role holds no signal_customer capability, so customer-class content
 (System B) is structurally unreachable through this server: filtered from
@@ -118,11 +118,30 @@ import vault_plane  # noqa: E402
 import builder_root as BR  # noqa: E402
 import co_rollover as CRO  # noqa: E402
 import slate  # noqa: E402
+import forwarding_transport as _FT  # noqa: E402
 
 # Set by bin/co and bin/agentctl in the --mcp-config of every launch they give this
 # server; names the one file this server presents on every call. The walled-off
 # crew's ordinary launch, and a private crew's co, carry no variable.
 CREW_TOKEN_FILE_ENV = "ORIENT_OPS_CREW_TOKEN_FILE"
+
+# Set by `bin/agentctl`'s own card step (`_run_session`, platform/specs/
+# library-card-client-plan PR 3) in a carded run's `--mcp-config`, in place
+# of `CREW_TOKEN_FILE_ENV` — never both. Names the file holding this run's
+# library-card HANDLE (never the card's own secret, which stays in the
+# Individuator daemon's memory) — a path outside the run's own sandbox, the
+# identical posture `CREW_TOKEN_FILE_ENV` already has. Its PRESENCE in this
+# process's environment, not its content, is what puts this server into
+# carded mode: every call then goes out over the forwarding socket with the
+# handle, and `_token`/`CREW_TOKEN_FILE_ENV` are never consulted at all —
+# "from its first call" (platform/decisions/0062).
+CARD_HANDLE_FILE_ENV = "ORIENT_OPS_CARD_HANDLE_FILE"
+
+# The header the Individuator's forwarding handler reads and swaps for
+# `Authorization: Bearer <secret>` before the request ever leaves this
+# machine (PR 2's `ForwardingConnectionHandler`) — this server never holds
+# that secret, only the opaque handle it carries here.
+CARD_HEADER = "X-Individuator-Card"
 
 # Search snippets are clipped so a 20-result page can't flood an agent's
 # context; signal_get returns the full stored body.
@@ -158,10 +177,148 @@ def _token() -> tuple[str | None, dict | None]:
     return tok, None
 
 
+_UNCARDED_403_HINT = ("a dispatched run takes an item only when its dispatch names it "
+                     "with `--issue`; report this in your result")
+
+
+def _uncarded_403_hint(res: dict) -> dict:
+    """Adds `_UNCARDED_403_HINT` to an UNCARDED 403 on `issue_checkout`/
+    `issue_claim` (platform/specs/library-card-client-plan PR 5, S7): once
+    the harness cards every `--issue` dispatch by default, a 403 here from
+    an uncarded session usually means the model tried to work an item its
+    own dispatch never named with `--issue`. Carded mode (`CARD_HANDLE_FILE_
+    ENV` set) never gets this hint added — a carded 403 is the Library's own
+    refusal of the card's scope, not this case. Never overwrites a `hint`
+    the response body already carries."""
+    if (CARD_HANDLE_FILE_ENV not in os.environ and "error" in res
+            and res["error"].startswith("HTTP 403:") and "hint" not in res):
+        return {**res, "hint": _UNCARDED_403_HINT}
+    return res
+
+
+def _carded_owner(owner: str | None) -> str | None:
+    """In carded mode, every item call presenting an `owner` sends THIS
+    RUN'S OWN id instead of whatever the model passed — the harness's own
+    checkout (`bin/agentctl`'s card step) is what took the item's lease,
+    under `owner=run_id`, so only that identity's own calls are a refresh
+    rather than a 409 `held` against it (platform/specs/library-card-
+    client-plan PR 3, section "Owner"). Reads `AGENTCTL_RUN_ID` directly —
+    this overrides the MODEL's own argument, not the credential `_call`
+    presents. Not carded, `owner` passes through unchanged."""
+    if CARD_HANDLE_FILE_ENV not in os.environ:
+        return owner
+    return os.environ.get("AGENTCTL_RUN_ID") or owner
+
+
+def _card_handle() -> tuple[str | None, dict | None]:
+    """This run's library-card HANDLE — read fresh on every call rather
+    than cached at import, so the harness deleting the file at finalize
+    (ending the run) is seen by any call still in flight, the same
+    freshness `_token` already gives the crew file. Returns (handle, None)
+    or (None, error). The caller has already checked `CARD_HANDLE_FILE_ENV
+    in os.environ` (`_call`'s own carded-mode branch, below) before calling
+    this."""
+    path = os.environ[CARD_HANDLE_FILE_ENV]
+    try:
+        handle = Path(path).read_text().strip()
+    except OSError:
+        return None, {"error": f"the library card handle is missing or unreadable at {path}"}
+    if not handle:
+        return None, {"error": f"the library card handle at {path} is empty or blank"}
+    return handle, None
+
+
+def _parse_plane_reply(raw: bytes) -> dict:
+    """`raw`'s bytes, parsed as the control plane's JSON reply — shared by
+    `_call`'s ordinary (urlopen) transport and `_card_call`'s forwarding-
+    socket one below, so a malformed or wrongly-shaped body refuses
+    identically whichever transport carried it."""
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return {"error": "control plane returned a non-JSON reply"}
+    except Exception as ex:
+        # NOT EVERY UNPARSEABLE BODY RAISES `JSONDecodeError`, and the two that
+        # do not were bypassing the refusal below (security-reviewer, PR #405).
+        # ~5000 levels of nesting raises `RecursionError`; a bare integer past
+        # 4300 digits raises `ValueError` on Python 3.11's int-conversion limit.
+        # Only `json.loads` is inside this `try`, so the broad catch cannot
+        # swallow anything else. The type is named and the body is not, because
+        # the body is what an attacker controls.
+        return {"error": f"control plane returned a JSON body this client could "
+                         f"not parse ({type(ex).__name__})",
+                "hint": "a reply that defeats the parser is a malformed or "
+                        "hostile body from a reachable plane, not an unreachable "
+                        "one — check what is answering on this port"}
+    # A TOP-LEVEL REPLY THAT IS NOT AN OBJECT IS THE SAME CLASS OF WRONG SHAPE
+    # `_rows` REFUSES, and it has to be caught here rather than there
+    # (security-reviewer, PR #405). Every caller in this file begins `if
+    # "error" in res`, which raises `TypeError` on `null` and searches the
+    # CHARACTERS of a string for a non-object body.
+    if not isinstance(parsed, dict):
+        return {"error": f"control plane returned a JSON "
+                         f"{type(parsed).__name__} where an object was expected",
+                "hint": "every route in platform/contracts/library-protocol "
+                        "answers with an object; a bare list or scalar means the "
+                        "reply did not come from the route this client called"}
+    return parsed
+
+
+def _card_call(method: str, path: str, params: dict | None, body: dict | None) -> dict:
+    """One call over the Individuator's forwarding socket, presenting this
+    run's card HANDLE instead of any bearer token (platform/specs/library-
+    card-client-plan PR 3) — the daemon's own forwarding handler swaps the
+    handle for the card's secret before the request ever leaves this
+    machine; this process never holds that secret and never presents any
+    file credential while carded. Mirrors `_call`'s own `{"error": ...}` /
+    parsed-JSON-body return shape, so every tool function reads either
+    transport identically; a 403 from the Library or a local 401 from the
+    daemon (an unknown or another uid's handle) both land in the `>= 400`
+    branch below and reach the agent as one `{"error": "HTTP ..."}` call —
+    with no retry, so no second request ever follows either."""
+    handle, err = _card_handle()
+    if err:
+        return err
+    target = vault_plane.translate(path)
+    if params:
+        target += "?" + urllib.parse.urlencode(
+            {k: v for k, v in params.items() if v is not None})
+    header_items = [(CARD_HEADER, handle),
+                    (vault_plane.PROTOCOL_HEADER, vault_plane.PROTOCOL_VERSION)]
+    data = json.dumps(body).encode("utf-8") if body is not None else b""
+    if body is not None:
+        header_items.append(("Content-Type", "application/json"))
+    result = _FT.request(method, target, header_items, data)
+    if not result.ok:
+        return {"error": f"{result.reason}: control plane unreachable — "
+                         f"the forwarding socket refused {method} {target}"}
+    resp = result.response
+    if resp.status >= 400:
+        detail, extra = "", {}
+        try:
+            parsed = json.loads(resp.body) if resp.body else {}
+            if isinstance(parsed, dict):
+                extra = parsed
+                detail = parsed.get("error", "")
+        except Exception:
+            pass
+        return {**extra, "error": f"HTTP {resp.status}: {detail or resp.reason_phrase}"}
+    return _parse_plane_reply(resp.body)
+
+
 def _call(method: str, path: str, params: dict | None = None,
           body: dict | None = None) -> dict:
     """One API call → parsed JSON. Errors come back as {"error": ...} so the
-    calling agent gets a readable message instead of a protocol failure."""
+    calling agent gets a readable message instead of a protocol failure.
+
+    CARDED MODE (`CARD_HANDLE_FILE_ENV` set) is checked FIRST, before
+    `_token`/`CREW_TOKEN_FILE_ENV` is ever consulted — from its first call, a
+    carded run presents its card HANDLE and never any file credential
+    (platform/decisions/0062; platform/specs/library-card-client-plan PR 3).
+    `_card_call` is that mode's own dispatcher, over the forwarding socket
+    rather than `urlopen`."""
+    if CARD_HANDLE_FILE_ENV in os.environ:
+        return _card_call(method, path, params, body)
     tok, err = _token()
     if err:
         return err
@@ -203,44 +360,11 @@ def _call(method: str, path: str, params: dict | None = None,
                          f"{vault_plane.describe()}"}
     # Parsed OUTSIDE the network try: a 200 carrying a non-JSON body is a
     # malformed reply from a reachable plane — diagnosing it as "unreachable"
-    # would send the operator debugging the wrong layer.
-    try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError:
-        return {"error": "control plane returned a non-JSON reply"}
-    except Exception as ex:
-        # NOT EVERY UNPARSEABLE BODY RAISES `JSONDecodeError`, and the two that
-        # do not were bypassing the refusal below (security-reviewer, PR #405).
-        # ~5000 levels of nesting raises `RecursionError`; a bare integer past
-        # 4300 digits raises `ValueError` on Python 3.11's int-conversion limit.
-        # Both are decided inside `json.loads`, before anything here runs, so a
-        # clause naming only the expected exception left the caller with a bare
-        # exception string for exactly the shapes most likely to be hostile.
-        #
-        # Only `json.loads` is inside this `try`, so the broad catch cannot
-        # swallow anything else. The type is named and the body is not, because
-        # the body is what an attacker controls.
-        return {"error": f"control plane returned a JSON body this client could "
-                         f"not parse ({type(ex).__name__})",
-                "hint": "a reply that defeats the parser is a malformed or "
-                        "hostile body from a reachable plane, not an unreachable "
-                        "one — check what is answering on this port"}
-    # A TOP-LEVEL REPLY THAT IS NOT AN OBJECT IS THE SAME CLASS OF WRONG SHAPE
-    # `_rows` REFUSES, and it has to be caught here rather than there
-    # (security-reviewer, PR #405). Valid JSON can be a list, a string, a number
-    # or `null`, and every caller in this file begins `if "error" in res`, which
-    # raises `TypeError` on `null` and searches the CHARACTERS of a string. So
-    # the informative refusal this file now gives for a missing key would be
-    # replaced, for a non-object body, by a bare exception string — failing safe
-    # but uselessly. Normalising here means one guard covers every caller rather
-    # than each one testing the type it was handed.
-    if not isinstance(parsed, dict):
-        return {"error": f"control plane returned a JSON "
-                         f"{type(parsed).__name__} where an object was expected",
-                "hint": "every route in platform/contracts/library-protocol "
-                        "answers with an object; a bare list or scalar means the "
-                        "reply did not come from the route this client called"}
-    return parsed
+    # would send the operator debugging the wrong layer. `_parse_plane_reply`
+    # is this same parse, factored out so `_card_call`'s forwarding-socket
+    # transport refuses an identically malformed or wrongly-shaped body the
+    # same way.
+    return _parse_plane_reply(raw)
 
 
 def _rows(res: dict, key: str):
@@ -1083,10 +1207,16 @@ def issue_checkout(issue_id: str, owner: str, run_id: str | None = None) -> str:
     # (CQ·519, issue_01M5BW8G53V9SPK7A6B3BBKPD8). An explicit argument still wins.
     if run_id is None:
         run_id = os.environ.get("AGENTCTL_RUN_ID") or None
+    # Carded mode (platform/specs/library-card-client-plan PR 3): this run's
+    # own harness already checked out its item under `owner=run_id` before
+    # the run ever started, so only that same owner's calls are a refresh
+    # rather than a 409 `held` against the harness's own lease — whatever
+    # owner the model passed is overridden.
+    owner = _carded_owner(owner)
     res = _call("POST", f"/api/issues/{urllib.parse.quote(issue_id, safe='')}/checkout",
                 body={"owner": owner, **({"run_id": run_id} if run_id else {})})
     if "error" in res:
-        return json.dumps(res)
+        return json.dumps(_uncarded_403_hint(res))
     # `res.get("item")`, NOT `res.get("issue")`. The Library answers this route
     # with `{item, lease, policy, adjacency}` (`library/app.py:3619`) — the key
     # is `item`, and it always has been. Reading `issue` yielded `None`, which
@@ -1135,7 +1265,12 @@ def issue_release(issue_id: str, owner: str) -> str:
     expires, and every sibling under that epic stays unreachable to everyone else
     for no reason.
 
-    `owner` must be the identity that holds it — you release what you hold."""
+    `owner` must be the identity that holds it — you release what you hold.
+
+    Carded (platform/specs/library-card-client-plan PR 3): sends this run's
+    own id, whatever `owner` the model passed — the same override
+    `issue_checkout` applies, for the same reason (`_carded_owner`)."""
+    owner = _carded_owner(owner)
     res = _call("POST", f"/api/issues/{urllib.parse.quote(issue_id, safe='')}/release",
                 body={"owner": owner})
     if "error" in res:
@@ -1157,7 +1292,10 @@ def issue_heartbeat(issue_id: str, owner: str) -> str:
 
     404 means you hold no live lease here; this never takes one, because a
     heartbeat that could create a lease would be a checkout that skipped the
-    fence."""
+    fence.
+
+    Carded: sends this run's own id, same override as `issue_checkout`."""
+    owner = _carded_owner(owner)
     res = _call("POST", f"/api/issues/{urllib.parse.quote(issue_id, safe='')}/heartbeat",
                 body={"owner": owner})
     if "error" in res:
@@ -1368,10 +1506,18 @@ def issue_claim(issue_id: str) -> str:
     The returned issue carries `pr_url` and `pr_repo` when it has a linked PR. Use
     those to identify the repo, never `product` + `pr` — a product can cover
     several repos. When both are absent the reference is unresolvable: skip rather
-    than falling back to product."""
+    than falling back to product.
+
+    Carded (platform/specs/library-card-client-plan PR 3): `/claim` takes no
+    owner at all, posted with no body below — but this run's own harness
+    already checked out this item under `owner=run_id` before the run ever
+    started, so a carded run calls `issue_checkout` with that same owner
+    instead, a refresh of its own lease rather than a new, unnamed claim."""
+    if CARD_HANDLE_FILE_ENV in os.environ:
+        return issue_checkout(issue_id, owner=os.environ.get("AGENTCTL_RUN_ID") or "")
     res = _call("POST", f"/api/issues/{urllib.parse.quote(issue_id, safe='')}/claim")
     if "error" in res:
-        return json.dumps(res)
+        return json.dumps(_uncarded_403_hint(res))
     return json.dumps(_shape_issue(res), ensure_ascii=False)
 
 
@@ -1435,7 +1581,10 @@ def issue_resolve(issue_id: str, resolution: str, outcome_note: str = "",
     Left `owner` unset, that lease then blocks `issue_release` too (wrong
     state) and `issue_claim` (already held) — nothing releases it until it
     expires. Pass the same identity you checked out with to resolve what you
-    checked out."""
+    checked out.
+
+    Carded: sends this run's own id, same override as `issue_checkout`."""
+    owner = _carded_owner(owner)
     payload: dict = {"resolution": resolution}
     if outcome_note:
         payload["outcome_note"] = outcome_note
@@ -1475,7 +1624,10 @@ def issue_reconcile_pr(issue_id: str, outcome: str, owner: str | None = None) ->
     the item or when no lease does; another holder's lease refuses it with
     HTTP 409 and `reason: "held"`, an `error` naming the holder, and a `hint`.
     A "held" refusal means someone else is working on the item: leave it to
-    them rather than retrying (the operator, 2026-09-11)."""
+    them rather than retrying (the operator, 2026-09-11).
+
+    Carded: sends this run's own id, same override as `issue_checkout`."""
+    owner = _carded_owner(owner)
     payload: dict = {"outcome": outcome}
     if owner:
         payload["owner"] = owner
@@ -1517,7 +1669,10 @@ def issue_link_pr(issue_id: str, pr: str, url: str = "", owner: str | None = Non
     the item or when no lease does; another holder's lease refuses it with
     HTTP 409 and `reason: "held"`, an `error` naming the holder, and a `hint`.
     A "held" refusal means someone else is working on the item: leave it to
-    them rather than retrying (the operator, 2026-09-11)."""
+    them rather than retrying (the operator, 2026-09-11).
+
+    Carded: sends this run's own id, same override as `issue_checkout`."""
+    owner = _carded_owner(owner)
     payload: dict = {"pr": pr}
     if url:
         payload["url"] = url
@@ -1708,7 +1863,10 @@ def issue_revise(issue_id: str, owner: str, title: str | None = None,
 
     (Contrast `issue_checkout`, where absence IS possible and means the server
     predates the briefing entirely. The guard below is kept for that shape and
-    for deploy-order safety, not because this route omits the key.)"""
+    for deploy-order safety, not because this route omits the key.)
+
+    Carded: sends this run's own id, same override as `issue_checkout`."""
+    owner = _carded_owner(owner)
     payload: dict = {"owner": owner}
     if title is not None:
         payload["title"] = title
@@ -1762,7 +1920,10 @@ def issue_prerequisite_verdict(issue_id: str, text: str, met: bool,
     the item or when no lease does; another holder's lease refuses it with
     HTTP 409 and `reason: "held"`, an `error` naming the holder, and a `hint`.
     A "held" refusal means someone else is working on the item: leave it to
-    them rather than retrying (the operator, 2026-09-11)."""
+    them rather than retrying (the operator, 2026-09-11).
+
+    Carded: sends this run's own id, same override as `issue_checkout`."""
+    owner = _carded_owner(owner)
     # `/api/issues`, matching the other sixteen routes in this file. The Library
     # answers this handler under BOTH `/api/items` and `/api/issues` — probed
     # 2026-09-11, each returning 404 {"error":"no prerequisite with that text"}
@@ -1967,7 +2128,10 @@ def issue_correct(issue_id: str, type: str | None = None,
     A "held" refusal means someone else is working on the item: leave it to
     them rather than retrying (the operator, 2026-09-11).
     That includes re-parenting: a lease never blocks its own holder.
+
+    Carded: sends this run's own id, same override as `issue_checkout`.
     """
+    owner = _carded_owner(owner)
     payload: dict = {}
     if type is not None:
         payload["type"] = type
@@ -2054,7 +2218,10 @@ def issue_move_product(issue_id: str, product: str, owner: str | None = None) ->
       caller's scope.
 
     The route needs the `item.resolve` capability, the same one `issue_correct`
-    needs."""
+    needs.
+
+    Carded: sends this run's own id, same override as `issue_checkout`."""
+    owner = _carded_owner(owner)
     payload: dict = {"product": product}
     if owner:
         payload["owner"] = owner

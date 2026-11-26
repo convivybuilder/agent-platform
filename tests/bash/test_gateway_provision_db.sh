@@ -93,6 +93,17 @@ case "$*" in
             *) exit 1 ;;
         esac
         ;;
+    *"render_config.py"*)
+        # CQ·670 / E34: the launcher now renders active-config.yaml (the 4th
+        # argv here) before exec, on every start, regardless of database state.
+        # This is neither a generate nor a migrate call, so it must not land in
+        # $PY_LOG — "a start provisions nothing" above asserts that log stays
+        # empty. The render's own merge logic is covered by
+        # tests/test_render_config.py against the real render_config.py; this
+        # stub only has to let the launcher reach exec.
+        : > "$4"
+        exit 0
+        ;;
     *)
         echo "UNEXPECTED $*" >> "$PY_LOG"
         exit 2

@@ -12,6 +12,8 @@ from contextlib import contextmanager
 
 import pytest
 
+from mint_token_lifecycle import RevocationLedger
+
 
 @contextmanager
 def _fake_read_token_pool(**kw):
@@ -23,8 +25,21 @@ def _fake_read_token_pool(**kw):
 
 
 @pytest.fixture
-def rec(issue_pr_reconcile):
+def rec(issue_pr_reconcile, monkeypatch, tmp_path):
+    """The module under test, with TOKEN_FILE repointed at a temporary file
+    carrying a synthetic token — never the real ~/.orient-control file, which
+    this suite must never read. Individual token tests override TOKEN_FILE
+    again to drive the missing/empty cases."""
+    token_file = tmp_path / "issue-pr-reconcile-token"
+    token_file.write_text("test-ipr-token\n")
+    monkeypatch.setattr(issue_pr_reconcile, "TOKEN_FILE", token_file)
     return issue_pr_reconcile
+
+
+def _expected_tok(rec):
+    """The token `rec`'s own TOKEN_FILE carries, for asserting it is the one
+    presented to every Library call."""
+    return rec.TOKEN_FILE.read_text().strip()
 
 
 def _issue(iid="issue_1", product="beacon", **kw):
@@ -140,7 +155,12 @@ def test_main_threads_the_minted_tokens_env_into_pr_state(rec, monkeypatch):
     """Drives `main`'s real `GA.read_token_pool` (only `GA.installed_app`
     and `GA.mint_token` are stubbed — `GA.gh_env` runs for real): the minted
     token lands in `GH_TOKEN`, and `GH_CONFIG_DIR` is an empty, throwaway
-    directory, on the `gh pr view` call `pr_state` makes."""
+    directory, on the `gh pr view` call `pr_state` makes.
+
+    The stubbed `mint_token` revokes its token the instant the `with` block
+    that yielded it exits; `fake_run` asserts the token it was handed is
+    still live, catching a `gh` call that ran after that block had already
+    closed (PR #1254's `publish_scan` shape)."""
     from pathlib import Path
 
     issues = [_issue("issue_1", pr_repo="convivy/widget", pr=1095)]
@@ -149,20 +169,20 @@ def test_main_threads_the_minted_tokens_env_into_pr_state(rec, monkeypatch):
         rec.GA, "installed_app",
         lambda: rec.GA.InstalledApp(app_id="1", key_path=Path("/dev/null"), slug=None))
 
-    @contextmanager
-    def fake_mint_token(repo_slug, verb, *, key_path, app_id,
-                        label="the install's GitHub App", opener=None):
+    ledger = RevocationLedger()
+
+    def _check(repo_slug, verb):
         assert repo_slug == "convivy/widget"
         assert verb == "read"
-        yield "ghs_minted_token"
-
-    monkeypatch.setattr(rec.GA, "mint_token", fake_mint_token)
+    monkeypatch.setattr(rec.GA, "mint_token",
+                        ledger.mint_token_stub(token="ghs_minted_token", check=_check))
 
     captured = []
 
     def fake_run(argv, **kwargs):
         env = kwargs.get("env")
         assert env["GH_TOKEN"] == "ghs_minted_token"
+        ledger.assert_live(env["GH_TOKEN"])
         config_dir = Path(env["GH_CONFIG_DIR"])
         assert config_dir.is_dir()
         assert list(config_dir.iterdir()) == []
@@ -346,7 +366,7 @@ def test_abandoned_pr_is_reported_never_resolved(rec, monkeypatch):
     assert resolved == []
     assert len(alerts) == 1
     assert "closed without merging" in alerts[0][0]
-    assert reconciled == [("issue_1", "closed", {})]
+    assert reconciled == [("issue_1", "closed", {"tok": _expected_tok(rec)})]
 
 
 def test_an_epic_with_a_merged_pr_is_never_resolved(rec, monkeypatch):
@@ -373,7 +393,7 @@ def test_an_epic_with_a_merged_pr_is_never_resolved(rec, monkeypatch):
     assert "epic" in alerts[0][0].lower()
     assert "definition_of_done" in alerts[0][0], (
         "the alert has to say what the human should check, not merely that it stopped")
-    assert reconciled == [("issue_epic", "merged", {})]
+    assert reconciled == [("issue_epic", "merged", {"tok": _expected_tok(rec)})]
 
 
 def test_the_epic_hold_fires_on_the_raw_loopback_shape(rec, monkeypatch):
@@ -397,7 +417,7 @@ def test_the_epic_hold_fires_on_the_raw_loopback_shape(rec, monkeypatch):
     assert resolved == [], "the hold must fire on the loopback shape, not only the flat one"
     assert len(alerts) == 1
     assert "definition_of_done" in alerts[0][0]
-    assert reconciled == [("issue_epic", "merged", {})]
+    assert reconciled == [("issue_epic", "merged", {"tok": _expected_tok(rec)})]
 
 
 def test_the_epic_alert_is_deduped_on_the_epic_and_its_pr(rec, monkeypatch):
@@ -451,7 +471,7 @@ def test_an_epic_whose_pr_did_not_merge_takes_the_ordinary_path(
         assert "definition_of_done" not in alerts[0][0], (
             "an unmerged epic is abandoned work, not a held one — the two must not "
             "report the same way")
-        assert reconciled == [("issue_epic", "closed", {})]
+        assert reconciled == [("issue_epic", "closed", {"tok": _expected_tok(rec)})]
     else:
         assert reconciled == [], (
             "an epic type must not change that an OPEN PR calls no reconcile-pr")
@@ -471,7 +491,7 @@ def test_a_blocked_item_with_a_merged_pr_is_never_resolved(rec, monkeypatch):
                                             {"convivy/convivy-deck#326": "MERGED"})
     assert rc == 0
     assert resolved == [], "a blocked item must never be closed on its merged PR"
-    assert reconciled == [("issue_1", "merged", {})]
+    assert reconciled == [("issue_1", "merged", {"tok": _expected_tok(rec)})]
     assert len(alerts) == 1
     assert "prerequisites" in alerts[0][0].lower()
     assert "docs_given route built" in alerts[0][0]
@@ -547,7 +567,7 @@ def test_an_epic_that_is_also_blocked_takes_the_epic_path(rec, monkeypatch):
     _, resolved, reconciled, alerts = _run(rec, monkeypatch, issues,
                                            {"convivy/agent-platform#445": "MERGED"})
     assert resolved == []
-    assert reconciled == [("issue_epic", "merged", {})]
+    assert reconciled == [("issue_epic", "merged", {"tok": _expected_tok(rec)})]
     assert len(alerts) == 1
     assert "definition_of_done" in alerts[0][0], "the epic path must be the one that fires"
     assert "prerequisites are unmet" not in alerts[0][0]
@@ -697,7 +717,7 @@ def test_a_failed_reconcile_write_is_reported_not_swallowed(
     issues = [_issue("issue_1", pr_repo="convivy/widget", pr=1, type=issue_type)]
     _, _, reconciled, alerts = _run(rec, monkeypatch, issues, {"convivy/widget#1": state},
                                     reconcile_status="error:500")
-    assert reconciled == [("issue_1", expected_outcome, {})]
+    assert reconciled == [("issue_1", expected_outcome, {"tok": _expected_tok(rec)})]
     reconcile_alerts = [a for a in alerts if "reconcile-pr write failed" in a[0]]
     assert len(reconcile_alerts) == 1, alerts
 
@@ -744,3 +764,129 @@ def test_a_write_failure_alerts_but_a_gh_failure_does_not(rec, monkeypatch):
     monkeypatch.setattr(rec.sys, "argv", ["issue-pr-reconcile"])
     assert rec.main() == 0
     assert alerts == []
+
+
+# --- the job's own Library credential (issue_01M6VDTFVY805P24YA5R8ETSAG) --------
+#
+# The Library minted this job its own entry (`issue-pr-reconcile`) so a dispatched
+# run never holds the shared agent-platform-token's item.claim/item.resolve scopes.
+# Every call this sweep makes to the Library must present THAT token explicitly,
+# never fall through to the shared credential or AGENT_SIGNAL_TOKEN.
+
+def test_every_library_call_in_a_pass_presents_the_jobs_own_token(rec, monkeypatch):
+    """One pass that exercises all four Library call shapes this job makes
+    (list, resolve, reconcile-pr, post_alert) — each must carry TOKEN_FILE's
+    own token, not the shared agent-platform-token or AGENT_SIGNAL_TOKEN."""
+    monkeypatch.setenv("AGENT_SIGNAL_TOKEN", "shared-token-must-not-be-used")
+    issues = [
+        _issue("issue_1", pr_repo="convivy/widget", pr=1),                      # merged -> resolve
+        _issue("issue_2", pr_repo="convivy/widget", pr=2),                      # closed -> reconcile
+        _issue("issue_epic", pr_repo="convivy/widget", pr=3, type="epic"),       # merged epic -> reconcile + alert
+    ]
+    states = {"convivy/widget#1": "MERGED", "convivy/widget#2": "CLOSED",
+             "convivy/widget#3": "MERGED"}
+    list_toks = []
+    resolve_toks = []
+    reconcile_toks = []
+    alert_toks = []
+    monkeypatch.setattr(
+        rec.ic, "list_issues_by_state",
+        lambda *a, **k: list_toks.append(k.get("tok")) or issues)
+    monkeypatch.setattr(rec.GA, "read_token_pool", _fake_read_token_pool)
+    monkeypatch.setattr(rec, "pr_state", lambda repo, num, env: states.get(f"{repo}#{num}"))
+    monkeypatch.setattr(
+        rec.ic, "resolve_issue",
+        lambda *a, **k: resolve_toks.append(k.get("tok")) or {"status": "ok"})
+    monkeypatch.setattr(
+        rec.ic, "reconcile_pr",
+        lambda *a, **k: reconcile_toks.append(k.get("tok")) or {"status": "ok"})
+    monkeypatch.setattr(
+        rec, "post_alert",
+        lambda *a, **k: alert_toks.append(k.get("tok")))
+    monkeypatch.setattr(rec.sys, "argv", ["issue-pr-reconcile"])
+
+    assert rec.main() == 0
+
+    expected = rec.TOKEN_FILE.read_text().strip()
+    assert list_toks == [expected], "list_issues_by_state must present the job's own token"
+    assert resolve_toks == [expected], "resolve_issue must present the job's own token"
+    assert reconcile_toks == [expected, expected], \
+        "both reconcile_pr calls (closed, merged epic) must present the job's own token"
+    assert alert_toks and all(t == expected for t in alert_toks), \
+        "every post_alert call must present the job's own token"
+
+
+def test_main_exits_nonzero_naming_the_path_when_token_file_is_missing(
+        rec, monkeypatch, capsys):
+    rec.TOKEN_FILE.unlink()
+
+    def _boom(*a, **k):
+        raise AssertionError("must not call the Library with no token on file")
+    monkeypatch.setattr(rec.ic, "list_issues_by_state", _boom)
+    monkeypatch.setattr(rec.sys, "argv", ["issue-pr-reconcile"])
+
+    assert rec.main() == 1
+    assert str(rec.TOKEN_FILE) in capsys.readouterr().err
+
+
+def test_main_exits_nonzero_naming_the_path_when_token_file_is_empty(
+        rec, monkeypatch, capsys):
+    rec.TOKEN_FILE.write_text("")
+
+    def _boom(*a, **k):
+        raise AssertionError("must not call the Library with an empty token file")
+    monkeypatch.setattr(rec.ic, "list_issues_by_state", _boom)
+    monkeypatch.setattr(rec.sys, "argv", ["issue-pr-reconcile"])
+
+    assert rec.main() == 1
+    assert str(rec.TOKEN_FILE) in capsys.readouterr().err
+
+
+def test_main_exits_nonzero_naming_the_path_when_token_file_is_blank(
+        rec, monkeypatch, capsys):
+    """Whitespace-only is the same as empty — it must not strip down to a
+    token that reads as present."""
+    rec.TOKEN_FILE.write_text("   \n\n")
+
+    def _boom(*a, **k):
+        raise AssertionError("must not call the Library with a blank token file")
+    monkeypatch.setattr(rec.ic, "list_issues_by_state", _boom)
+    monkeypatch.setattr(rec.sys, "argv", ["issue-pr-reconcile"])
+
+    assert rec.main() == 1
+    assert str(rec.TOKEN_FILE) in capsys.readouterr().err
+
+
+def test_dry_run_also_reads_the_jobs_own_token(rec, monkeypatch):
+    """--dry-run still lists items, so it still needs the token, and the token
+    it presents must be the job's own."""
+    issues = [_issue("issue_1", pr_repo="convivy/widget", pr=1)]
+    list_toks = []
+    monkeypatch.setattr(
+        rec.ic, "list_issues_by_state",
+        lambda *a, **k: list_toks.append(k.get("tok")) or issues)
+    monkeypatch.setattr(rec.GA, "read_token_pool", _fake_read_token_pool)
+    monkeypatch.setattr(rec, "pr_state", lambda repo, num, env: "MERGED")
+    monkeypatch.setattr(rec.sys, "argv", ["issue-pr-reconcile", "--dry-run"])
+
+    assert rec.main() == 0
+    assert list_toks == [rec.TOKEN_FILE.read_text().strip()]
+
+
+def test_agent_signal_token_env_does_not_change_what_is_presented(rec, monkeypatch):
+    """AGENT_SIGNAL_TOKEN is the shared signal credential's env override — it
+    must have no effect on what this job presents to the Library."""
+    monkeypatch.setenv("AGENT_SIGNAL_TOKEN", "shared-token-must-not-be-used")
+    issues = [_issue("issue_1", pr_repo="convivy/widget", pr=1)]
+    list_toks = []
+    monkeypatch.setattr(
+        rec.ic, "list_issues_by_state",
+        lambda *a, **k: list_toks.append(k.get("tok")) or issues)
+    monkeypatch.setattr(rec.GA, "read_token_pool", _fake_read_token_pool)
+    monkeypatch.setattr(rec, "pr_state", lambda repo, num, env: "MERGED")
+    monkeypatch.setattr(rec.ic, "resolve_issue", lambda *a, **k: {"status": "ok"})
+    monkeypatch.setattr(rec.sys, "argv", ["issue-pr-reconcile"])
+
+    assert rec.main() == 0
+    assert list_toks == [rec.TOKEN_FILE.read_text().strip()]
+    assert list_toks != ["shared-token-must-not-be-used"]

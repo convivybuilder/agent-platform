@@ -307,6 +307,11 @@ def sandbox(tmp_path, monkeypatch, agentctl):
     # No real (or fake) GitHub App call: CQ·564's ci_workflows fill is a
     # live GitHub read this sandbox has no need to exercise.
     monkeypatch.setattr(CR, "_repo_ci_workflows", lambda repo, row, **kw: ["ci.yml"])
+    # Never the real /opt/builder/install.json: a scratch file listing one
+    # synthetic entity, so `_create_args`'s default `--entity` resolves.
+    install_json = tmp_path / "install.json"
+    install_json.write_text(json.dumps({"entities": ["entity-a"]}), encoding="utf-8")
+    monkeypatch.setattr(CR, "_INSTALL_JSON_PATH", install_json)
     monkeypatch.setattr(CD, "_own_bin", lambda name, base: {
         "co": co_wrap, "knowledge-ctx": kctx_wrap}[name])
 
@@ -339,8 +344,8 @@ def _session_names(socket: str) -> list[tuple[str, str]]:
 
 
 def _create_args(box, **over) -> argparse.Namespace:
-    base = dict(slug=CREW, display=DISPLAY, dir=str(box.working),
-                registry=str(box.registry), crews_dir=str(box.crews_dir))
+    base = dict(slug=CREW, display=DISPLAY, dir=str(box.working), entity="entity-a",
+                registry=str(box.registry), crews_dir=str(box.crews_dir), theme=None)
     base.update(over)
     return argparse.Namespace(**base)
 
@@ -518,6 +523,139 @@ def test_a_stored_row_differing_in_another_field_still_refuses(monkeypatch):
     assert result == 1
     refusal = next(line for line in out if "refused" in line)
     assert "display" in refusal and "updated_at" not in refusal and "updated_by" not in refusal
+
+
+def _deck_spec_env(crews_dir: Path) -> CC.Env:
+    return CC.Env(crews_dir=crews_dir, knowledge_ctx=Path("/unused"),
+                  knowledge_root=Path("/unused"), library_loader=Path("/unused"),
+                  host="unused-host", propose=_unused, served=_unused, doctor=_unused,
+                  emit=print)
+
+
+def test_a_valid_theme_is_written_to_the_deck_spec(tmp_path):
+    crews_dir = tmp_path / "crews.d"
+    refused, body = CC._step_deck_spec(
+        _deck_spec_env(crews_dir), "sample-crew", "Sample Crew", tmp_path / "sample-crew", "teal")
+    assert refused is None
+    assert body["theme"] == "teal"
+    spec = json.loads((crews_dir / "sample-crew.json").read_text(encoding="utf-8"))
+    assert spec["theme"] == "teal"
+
+
+def test_no_theme_given_writes_no_theme_key(tmp_path):
+    crews_dir = tmp_path / "crews.d"
+    refused, body = CC._step_deck_spec(
+        _deck_spec_env(crews_dir), "sample-crew", "Sample Crew", tmp_path / "sample-crew", None)
+    assert refused is None
+    assert "theme" not in body
+    spec = json.loads((crews_dir / "sample-crew.json").read_text(encoding="utf-8"))
+    assert "theme" not in spec
+
+
+def test_an_invalid_theme_is_refused_before_any_write(tmp_path):
+    calls = []
+
+    def must_not_run(*a, **kw):
+        raise AssertionError("must not be reached before the theme check")
+
+    env = CC.Env(crews_dir=tmp_path / "crews.d", knowledge_ctx=Path("/unused"),
+                knowledge_root=Path("/unused"), library_loader=Path("/unused"),
+                host="unused-host", propose=must_not_run, served=must_not_run,
+                doctor=must_not_run, emit=calls.append)
+    spec = CR.CrewSpec(slug="sample-crew", display="Sample Crew", repos=["sample-crew"],
+                       entity="entity-a")
+    rc = CC.create("sample-crew", display="Sample Crew", working_dir=tmp_path / "sample-crew",
+                   spec=spec, env=env, theme="not-a-theme")
+    assert rc == 1
+    assert any("step 0 preflight" in line and "refused" in line for line in calls), calls
+    assert not (tmp_path / "crews.d").exists()
+
+
+# --- setting a theme on a crew whose spec already exists -------------------
+
+def test_an_existing_spec_with_no_theme_gains_the_given_theme(tmp_path):
+    crews_dir = tmp_path / "crews.d"
+    working_dir = tmp_path / "example-crew"
+    refused, before = CC._step_deck_spec(
+        _deck_spec_env(crews_dir), "example-crew", "Example Crew", working_dir, None)
+    assert refused is None
+    assert "theme" not in before
+
+    refused, after = CC._step_deck_spec(
+        _deck_spec_env(crews_dir), "example-crew", "Example Crew", working_dir, "teal")
+    assert refused is None
+    assert after["theme"] == "teal"
+    assert {k: v for k, v in after.items() if k != "theme"} == before
+
+    spec = json.loads((crews_dir / "example-crew.json").read_text(encoding="utf-8"))
+    assert spec["theme"] == "teal"
+    assert {k: v for k, v in spec.items() if k != "theme"} == before
+
+
+def test_an_existing_spec_with_a_different_theme_has_it_replaced(tmp_path):
+    crews_dir = tmp_path / "crews.d"
+    working_dir = tmp_path / "example-crew"
+    CC._step_deck_spec(_deck_spec_env(crews_dir), "example-crew", "Example Crew",
+                       working_dir, "teal")
+
+    refused, after = CC._step_deck_spec(
+        _deck_spec_env(crews_dir), "example-crew", "Example Crew", working_dir, "rose")
+    assert refused is None
+    assert after["theme"] == "rose"
+    spec = json.loads((crews_dir / "example-crew.json").read_text(encoding="utf-8"))
+    assert spec["theme"] == "rose"
+
+
+def test_an_existing_spec_given_the_same_theme_is_not_rewritten(tmp_path):
+    crews_dir = tmp_path / "crews.d"
+    working_dir = tmp_path / "example-crew"
+    CC._step_deck_spec(_deck_spec_env(crews_dir), "example-crew", "Example Crew",
+                       working_dir, "teal")
+    spec_path = crews_dir / "example-crew.json"
+    before_mtime = spec_path.stat().st_mtime_ns
+
+    refused, after = CC._step_deck_spec(
+        _deck_spec_env(crews_dir), "example-crew", "Example Crew", working_dir, "teal")
+    assert refused is None
+    assert after["theme"] == "teal"
+    assert spec_path.stat().st_mtime_ns == before_mtime
+
+
+def test_an_existing_spec_with_a_theme_and_no_theme_given_keeps_its_theme(tmp_path):
+    crews_dir = tmp_path / "crews.d"
+    working_dir = tmp_path / "example-crew"
+    CC._step_deck_spec(_deck_spec_env(crews_dir), "example-crew", "Example Crew",
+                       working_dir, "teal")
+
+    refused, after = CC._step_deck_spec(
+        _deck_spec_env(crews_dir), "example-crew", "Example Crew", working_dir, None)
+    assert refused is None
+    assert after["theme"] == "teal"
+    spec = json.loads((crews_dir / "example-crew.json").read_text(encoding="utf-8"))
+    assert spec["theme"] == "teal"
+
+
+def test_an_invalid_theme_against_an_existing_spec_is_refused_and_the_file_is_unchanged(tmp_path):
+    crews_dir = tmp_path / "crews.d"
+    working_dir = tmp_path / "example-crew"
+    CC._step_deck_spec(_deck_spec_env(crews_dir), "example-crew", "Example Crew",
+                       working_dir, "teal")
+    spec_path = crews_dir / "example-crew.json"
+    before = spec_path.read_text(encoding="utf-8")
+
+    def must_not_run(*a, **kw):
+        raise AssertionError("must not be reached before the theme check")
+
+    env = CC.Env(crews_dir=crews_dir, knowledge_ctx=Path("/unused"),
+                knowledge_root=Path("/unused"), library_loader=Path("/unused"),
+                host="unused-host", propose=must_not_run, served=must_not_run,
+                doctor=must_not_run, emit=print)
+    spec = CR.CrewSpec(slug="example-crew", display="Example Crew", repos=["example-crew"],
+                       entity="entity-a")
+    rc = CC.create("example-crew", display="Example Crew", working_dir=working_dir,
+                   spec=spec, env=env, theme="not-a-theme")
+    assert rc == 1
+    assert spec_path.read_text(encoding="utf-8") == before
 
 
 def test_a_working_directory_outside_the_crews_root_is_refused_before_any_write(sandbox, capsys,

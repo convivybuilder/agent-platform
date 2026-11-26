@@ -13,11 +13,16 @@ import json
 import os as _os
 import shlex as _shlex
 import subprocess as _sp
+import threading as _threading
+from datetime import date as _date, datetime as _datetime, timedelta as _timedelta, timezone as _timezone
 from pathlib import Path
 
 import pytest
 import projects as PJ
+import registry as R
+import telemetry as T
 import worktrees as W
+from mint_token_lifecycle import RevocationLedger
 
 
 def test_branch_for():
@@ -636,6 +641,522 @@ def test_cleanup_squash_merged_still_reclaimed_via_pr_merged(monkeypatch):
     assert reasons["squash-merged"] == "removable:pr-merged"
 
 
+# --- a usage-held run's worktree (issue_01M7QHX87TR617WCKSZMDTEGJ6) ----------
+#
+# `bin/agentctl`'s `_run_session` allocates the worktree and writes meta.json
+# BEFORE a usage hold (`_wait_for_rate_limit_hold`), and that hold runs BEFORE
+# `registry.reserve_slot` — deliberately, so a multi-hour hold never holds a
+# reservation open past `registry.RESERVATION_TIMEOUT_SECONDS`. For as long as
+# a run sleeps in that hold, `registry.list_runs()` has no entry for it at
+# all, so `in_use_map`'s registry scan alone cannot see it: on 2026-11-18 the
+# daily sweep read two held security-reviewer runs' clean, fully published
+# worktrees as `removable:published` and removed them mid-hold. These tests
+# exercise the REAL `in_use_map`/`cleanup_candidates` (not monkeypatched),
+# with `telemetry.RUNS_ROOT` repointed at the `runs_root` fixture's tmp dir,
+# so each is proven against the actual scan.
+#
+# A held run has no registry entry to corroborate its `dispatcher_pid`
+# against either (same reason), so a bare `os.kill(pid, 0)` alone would read
+# a RECYCLED pid as this run's live dispatcher forever — the two tests below
+# this group's dead-dispatcher case prove that corroboration against
+# `dispatcher_pid_started_at` (security review of PR #1244 round 1).
+
+
+def _now_iso() -> str:
+    return _datetime.now(_timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# This sandbox denies spawning `ps` outright (`PermissionError` from
+# `subprocess.run`), which `usage_window.pid_start_time` reads the same as any
+# other unreadable probe — `None`. A default that called the real thing would
+# make a held run's start time unreadable here regardless of which pid wrote
+# it, and every "still held" test below would read `removable` whether or not
+# the fix is correct. This fixed sentinel, paired with `_fake_pid_start_time`,
+# stands in for whatever the OS would really report.
+_FAKE_DISPATCHER_START_TIME = "synthetic-dispatcher-t0"
+
+
+def _fake_pid_start_time(monkeypatch, pid: int, value: str | None) -> None:
+    """Monkeypatch `usage_window.pid_start_time` so `pid` reads back `value`
+    and every other pid reads `None` — the shape a real `ps` probe would
+    have, without this sandbox's denial of spawning one."""
+    monkeypatch.setattr(W.UW, "pid_start_time",
+                        lambda p: value if p == pid else None)
+
+
+def _write_held_meta(run_dir: Path, *, worktree: Path, hold_checked_at: str,
+                     dispatcher_pid: int, held_until: str = "2099-01-01T00:00:00Z",
+                     dispatcher_pid_started_at: str | None = _FAKE_DISPATCHER_START_TIME) -> None:
+    run_dir.mkdir(parents=True)
+    meta = {
+        "run_id": run_dir.name, "worktree": str(worktree),
+        "held_until": held_until, "hold_checked_at": hold_checked_at,
+        "dispatcher_pid": dispatcher_pid,
+    }
+    if dispatcher_pid_started_at is not None:
+        meta["dispatcher_pid_started_at"] = dispatcher_pid_started_at
+    (run_dir / "meta.json").write_text(json.dumps(meta))
+
+
+def test_cleanup_candidates_keeps_a_held_runs_worktree_with_a_live_dispatcher(
+        monkeypatch, runs_root):
+    """A held run with no registry entry yet, but a recent `hold_checked_at`
+    and a live `dispatcher_pid`, keeps its clean, fully published worktree
+    out of the removable set. Against the code before this change, `held`
+    reads `removable:published` here — the exact bug."""
+    monkeypatch.setattr(T, "RUNS_ROOT", runs_root)
+    held = _wt("held", ahead=1)
+    monkeypatch.setattr(W, "all_worktrees", lambda *, base_branch, **_kw: [held])
+    monkeypatch.setattr(W, "is_dispatched", lambda p: True)
+    monkeypatch.setattr(W, "unpublished_commits", lambda path: 0)
+    _fake_pid_start_time(monkeypatch, _os.getpid(), _FAKE_DISPATCHER_START_TIME)
+
+    _write_held_meta(runs_root / T.today_dir() / "run-heldlive1",
+                     worktree=held.path, hold_checked_at=_now_iso(),
+                     dispatcher_pid=_os.getpid())
+
+    reasons = {c.worktree.label: c.reason for c in W.cleanup_candidates()}
+    assert reasons["held"] == "skip:in_use"
+
+
+def test_cleanup_candidates_keeps_a_held_runs_worktree_across_a_three_day_old_bucket(
+        monkeypatch, runs_root):
+    """A held run whose day-bucket is three days old — the shape run-acb4c128
+    actually took (spawned 2026-11-18, held until 2026-11-22T11:00Z, four days
+    later) — still keeps its worktree out of the removable set. Against a
+    fixed two-day lookback, this run's bucket already fell outside the scan
+    and `held` read `removable:published`, the exact bug."""
+    monkeypatch.setattr(T, "RUNS_ROOT", runs_root)
+    held = _wt("held-three-days-old", ahead=1)
+    monkeypatch.setattr(W, "all_worktrees", lambda *, base_branch, **_kw: [held])
+    monkeypatch.setattr(W, "is_dispatched", lambda p: True)
+    monkeypatch.setattr(W, "unpublished_commits", lambda path: 0)
+    _fake_pid_start_time(monkeypatch, _os.getpid(), _FAKE_DISPATCHER_START_TIME)
+
+    old_day = (_date.today() - _timedelta(days=3)).isoformat()
+    _write_held_meta(runs_root / old_day / "run-heldold001",
+                     worktree=held.path, hold_checked_at=_now_iso(),
+                     dispatcher_pid=_os.getpid())
+
+    reasons = {c.worktree.label: c.reason for c in W.cleanup_candidates()}
+    assert reasons["held-three-days-old"] == "skip:in_use"
+
+
+def test_cleanup_candidates_does_not_protect_a_held_run_with_a_dead_dispatcher(
+        monkeypatch, runs_root):
+    """A held run whose `dispatcher_pid` names no live process does not
+    protect its worktree forever — it reads removable as before."""
+    monkeypatch.setattr(T, "RUNS_ROOT", runs_root)
+    held = _wt("held-dead-dispatcher")
+    monkeypatch.setattr(W, "all_worktrees", lambda *, base_branch, **_kw: [held])
+    monkeypatch.setattr(W, "is_dispatched", lambda p: True)
+    monkeypatch.setattr(W, "unpublished_commits", lambda path: 0)
+
+    _write_held_meta(runs_root / T.today_dir() / "run-helddead1",
+                     worktree=held.path, hold_checked_at=_now_iso(),
+                     dispatcher_pid=999999)  # guaranteed dead, same convention test_agentctl.py uses
+
+    reasons = {c.worktree.label: c.reason for c in W.cleanup_candidates()}
+    assert reasons["held-dead-dispatcher"] == "removable"
+
+
+def test_cleanup_candidates_does_not_protect_a_held_run_with_a_recycled_dispatcher_pid(
+        monkeypatch, runs_root):
+    """A held run's `dispatcher_pid` names a LIVE process (this test process
+    itself, guaranteed alive) but its recorded `dispatcher_pid_started_at`
+    does not match that pid's current start time — the pid-recycling shape:
+    the OS reassigned the recorded number to an unrelated process while this
+    run still slept. Must read `removable`, the same as a confirmed-dead
+    dispatcher, rather than being protected forever by the bare pid match.
+
+    Against the code before this change (`_dispatcher_pid_alive(pid)` took no
+    start time to corroborate against), `held-recycled-pid` reads
+    `skip:in_use` here instead."""
+    monkeypatch.setattr(T, "RUNS_ROOT", runs_root)
+    held = _wt("held-recycled-pid")
+    monkeypatch.setattr(W, "all_worktrees", lambda *, base_branch, **_kw: [held])
+    monkeypatch.setattr(W, "is_dispatched", lambda p: True)
+    monkeypatch.setattr(W, "unpublished_commits", lambda path: 0)
+    # The pid is genuinely alive (it's this test process), and reads back a
+    # start time that just doesn't match what meta.json recorded below —
+    # the recycling shape, not an unreadable probe.
+    _fake_pid_start_time(monkeypatch, _os.getpid(), _FAKE_DISPATCHER_START_TIME)
+
+    _write_held_meta(runs_root / T.today_dir() / "run-heldrecycled1",
+                     worktree=held.path, hold_checked_at=_now_iso(),
+                     dispatcher_pid=_os.getpid(),
+                     dispatcher_pid_started_at="Mon Jan  1 00:00:00 2024")
+
+    reasons = {c.worktree.label: c.reason for c in W.cleanup_candidates()}
+    assert reasons["held-recycled-pid"] == "removable"
+
+
+def test_cleanup_candidates_does_not_protect_a_held_run_with_no_recorded_start_time(
+        monkeypatch, runs_root):
+    """A held run's `dispatcher_pid` names a live process, but its meta.json
+    carries no `dispatcher_pid_started_at` at all to corroborate against —
+    an older run, or a hold that never reached the `on_hold` stamp. A bare
+    live pid proves nothing on its own, so this reads `removable`, not
+    `skip:in_use`.
+
+    Against the code before this change, `held-no-start-time` reads
+    `skip:in_use` here instead."""
+    monkeypatch.setattr(T, "RUNS_ROOT", runs_root)
+    held = _wt("held-no-start-time")
+    monkeypatch.setattr(W, "all_worktrees", lambda *, base_branch, **_kw: [held])
+    monkeypatch.setattr(W, "is_dispatched", lambda p: True)
+    monkeypatch.setattr(W, "unpublished_commits", lambda path: 0)
+
+    _write_held_meta(runs_root / T.today_dir() / "run-heldnostart1",
+                     worktree=held.path, hold_checked_at=_now_iso(),
+                     dispatcher_pid=_os.getpid(),
+                     dispatcher_pid_started_at=None)
+
+    reasons = {c.worktree.label: c.reason for c in W.cleanup_candidates()}
+    assert reasons["held-no-start-time"] == "removable"
+
+
+def test_in_use_map_does_not_raise_on_an_out_of_range_dispatcher_pid(monkeypatch, runs_root):
+    """A held run's `dispatcher_pid` is an out-of-range number (tampered or
+    corrupted meta.json, not a shape the dispatcher itself ever writes) —
+    `os.kill` raises `OverflowError` for a pid outside the platform's C
+    `long` range. `in_use_map()` (reached from `agentctl spawn`'s worktree
+    allocation) and `cleanup_candidates()` must not raise, and the held
+    worktree must read `removable` rather than being protected by a crash.
+
+    Against the code before this change, `in_use_map()` raises
+    `OverflowError` here (security review of PR #1244 round 2)."""
+    monkeypatch.setattr(T, "RUNS_ROOT", runs_root)
+    held = _wt("held-overflow-pid")
+    monkeypatch.setattr(W, "all_worktrees", lambda *, base_branch, **_kw: [held])
+    monkeypatch.setattr(W, "is_dispatched", lambda p: True)
+    monkeypatch.setattr(W, "unpublished_commits", lambda path: 0)
+
+    _write_held_meta(runs_root / T.today_dir() / "run-heldoverflow1",
+                     worktree=held.path, hold_checked_at=_now_iso(),
+                     dispatcher_pid=2**64)
+
+    W.in_use_map()  # must not raise
+    reasons = {c.worktree.label: c.reason for c in W.cleanup_candidates()}
+    assert reasons["held-overflow-pid"] == "removable"
+
+
+def test_cleanup_candidates_does_not_crash_on_an_out_of_range_dispatcher_pid_as_a_string(
+        monkeypatch, runs_root):
+    """The same out-of-range pid, but written as a JSON string rather than a
+    JSON number — a `dispatcher_pid` read back as `str` still reaches
+    `int(pid)` and then `os.kill`, so the `OverflowError` crash is not
+    specific to the number having been stored as an int.
+
+    Against the code before this change, `in_use_map()` raises
+    `OverflowError` here too."""
+    monkeypatch.setattr(T, "RUNS_ROOT", runs_root)
+    held = _wt("held-overflow-pid-string")
+    monkeypatch.setattr(W, "all_worktrees", lambda *, base_branch, **_kw: [held])
+    monkeypatch.setattr(W, "is_dispatched", lambda p: True)
+    monkeypatch.setattr(W, "unpublished_commits", lambda path: 0)
+
+    _write_held_meta(runs_root / T.today_dir() / "run-heldoverflow2",
+                     worktree=held.path, hold_checked_at=_now_iso(),
+                     dispatcher_pid=str(2**64))
+
+    W.in_use_map()  # must not raise
+    reasons = {c.worktree.label: c.reason for c in W.cleanup_candidates()}
+    assert reasons["held-overflow-pid-string"] == "removable"
+
+
+def test_cleanup_candidates_does_not_protect_a_held_run_with_a_negative_dispatcher_pid(
+        monkeypatch, runs_root):
+    """A held run's `dispatcher_pid` is a negative int — never a shape the
+    dispatcher itself writes, but a value `_dispatcher_pid_alive` must still
+    read as not held, without raising, rather than being protected forever.
+
+    This assertion already passes against the code before this change
+    (`pid <= 0` returns False before `os.kill` is ever called), so it adds
+    coverage alongside the string/overflow cases above rather than proving a
+    fix on its own."""
+    monkeypatch.setattr(T, "RUNS_ROOT", runs_root)
+    held = _wt("held-negative-pid")
+    monkeypatch.setattr(W, "all_worktrees", lambda *, base_branch, **_kw: [held])
+    monkeypatch.setattr(W, "is_dispatched", lambda p: True)
+    monkeypatch.setattr(W, "unpublished_commits", lambda path: 0)
+
+    _write_held_meta(runs_root / T.today_dir() / "run-heldneg1",
+                     worktree=held.path, hold_checked_at=_now_iso(),
+                     dispatcher_pid=-5)
+
+    W.in_use_map()  # must not raise
+    reasons = {c.worktree.label: c.reason for c in W.cleanup_candidates()}
+    assert reasons["held-negative-pid"] == "removable"
+
+
+def test_cleanup_candidates_does_not_protect_a_held_run_when_start_time_is_unreadable(
+        monkeypatch, runs_root):
+    """A held run's `dispatcher_pid` names a live process with a recorded
+    `dispatcher_pid_started_at`, but the current start-time probe itself
+    fails (`ps` unavailable, or a transient read failure) and returns None.
+    A bare live pid proves nothing without a start time to corroborate
+    against, so this reads `removable`, the same as the no-recorded-start-
+    time case above.
+
+    This assertion already passes against the code before this change (the
+    `current is None` branch already returns False), so it adds coverage
+    for that existing branch rather than proving a fix."""
+    monkeypatch.setattr(T, "RUNS_ROOT", runs_root)
+    held = _wt("held-unreadable-start-time")
+    monkeypatch.setattr(W, "all_worktrees", lambda *, base_branch, **_kw: [held])
+    monkeypatch.setattr(W, "is_dispatched", lambda p: True)
+    monkeypatch.setattr(W, "unpublished_commits", lambda path: 0)
+    monkeypatch.setattr(W.UW, "pid_start_time", lambda p: None)
+
+    _write_held_meta(runs_root / T.today_dir() / "run-heldunread1",
+                     worktree=held.path, hold_checked_at=_now_iso(),
+                     dispatcher_pid=_os.getpid())
+
+    reasons = {c.worktree.label: c.reason for c in W.cleanup_candidates()}
+    assert reasons["held-unreadable-start-time"] == "removable"
+
+
+def test_cleanup_candidates_does_not_protect_a_finished_held_run(monkeypatch, runs_root):
+    """A held run that has already finished (`outcome.json` written) does not
+    protect its worktree — the run no longer owns it."""
+    monkeypatch.setattr(T, "RUNS_ROOT", runs_root)
+    held = _wt("held-finished")
+    monkeypatch.setattr(W, "all_worktrees", lambda *, base_branch, **_kw: [held])
+    monkeypatch.setattr(W, "is_dispatched", lambda p: True)
+    monkeypatch.setattr(W, "unpublished_commits", lambda path: 0)
+
+    run_dir = runs_root / T.today_dir() / "run-heldfinished1"
+    _write_held_meta(run_dir, worktree=held.path, hold_checked_at=_now_iso(),
+                     dispatcher_pid=_os.getpid())
+    (run_dir / "outcome.json").write_text(json.dumps({"exit_status": "success"}))
+
+    reasons = {c.worktree.label: c.reason for c in W.cleanup_candidates()}
+    assert reasons["held-finished"] == "removable"
+
+
+def test_cleanup_candidates_still_reads_a_registry_held_worktree_as_skip_in_use(
+        monkeypatch, runs_root):
+    """A worktree the registry shows in use (an ordinary, non-held live run)
+    still reads `skip:in_use`, through the real `in_use_map`/`registry.list_runs`
+    path rather than a monkeypatched stand-in — unaffected by the held-run
+    overlay added alongside it."""
+    monkeypatch.setattr(T, "RUNS_ROOT", runs_root)
+    busy = _wt("registry-held")
+    monkeypatch.setattr(W, "all_worktrees", lambda *, base_branch, **_kw: [busy])
+    monkeypatch.setattr(W, "is_dispatched", lambda p: True)
+
+    R.add_run({"run_id": "run-registryheld1", "agent": "coder", "task": "t",
+               "started_at": _now_iso(), "repo": "agent-platform",
+               "worktree": str(busy.path), "pid": _os.getpid()})
+
+    reasons = {c.worktree.label: c.reason for c in W.cleanup_candidates()}
+    assert reasons["registry-held"] == "skip:in_use"
+
+
+# Round 3 fixed `os.kill`'s `OverflowError` for an out-of-range `dispatcher_pid`
+# but left the per-FIELD shape of the fix: the next malformed field in a held
+# run's meta.json still crashes `in_use_map()` (reached from `agentctl
+# spawn`'s worktree allocation) and the worktree sweep. These tests exercise
+# the per-RECORD fix instead, each proven to raise against the code before
+# this change.
+
+
+def _write_raw_meta(run_dir: Path, content) -> None:
+    """Write `content` (any JSON-serializable value, not necessarily a dict)
+    as `run_dir`'s meta.json — for the malformed-top-level cases below, where
+    `_write_held_meta`'s dict shape doesn't apply."""
+    run_dir.mkdir(parents=True)
+    (run_dir / "meta.json").write_text(json.dumps(content))
+
+
+def test_in_use_map_does_not_raise_on_a_dispatcher_pid_of_infinity(monkeypatch, runs_root):
+    """A held run's `dispatcher_pid` is the bare JSON literal `Infinity`,
+    which `json.loads` accepts by default and reads back as `float('inf')`.
+    `int(pid)` then raises `OverflowError` — `_dispatcher_pid_alive`'s own
+    `except (TypeError, ValueError)` around that conversion does not catch
+    it, since `OverflowError` is neither. `in_use_map()` (reached from
+    `agentctl spawn`'s worktree allocation) and `cleanup_candidates()` must
+    not raise, and the held worktree must read `removable` rather than being
+    protected by a crash.
+
+    Against the code before this change, `in_use_map()` raises
+    `OverflowError` here (security review of PR #1244 round 3)."""
+    monkeypatch.setattr(T, "RUNS_ROOT", runs_root)
+    held = _wt("held-infinity-pid")
+    monkeypatch.setattr(W, "all_worktrees", lambda *, base_branch, **_kw: [held])
+    monkeypatch.setattr(W, "is_dispatched", lambda p: True)
+    monkeypatch.setattr(W, "unpublished_commits", lambda path: 0)
+
+    _write_held_meta(runs_root / T.today_dir() / "run-heldinf1",
+                     worktree=held.path, hold_checked_at=_now_iso(),
+                     dispatcher_pid=float("inf"))
+
+    W.in_use_map()  # must not raise
+    reasons = {c.worktree.label: c.reason for c in W.cleanup_candidates()}
+    assert reasons["held-infinity-pid"] == "removable"
+
+
+def test_in_use_map_does_not_raise_on_a_dispatcher_pid_of_negative_infinity(
+        monkeypatch, runs_root):
+    """Same as above for `-Infinity` — `int(float('-inf'))` also raises
+    `OverflowError`, not just the positive case."""
+    monkeypatch.setattr(T, "RUNS_ROOT", runs_root)
+    held = _wt("held-negative-infinity-pid")
+    monkeypatch.setattr(W, "all_worktrees", lambda *, base_branch, **_kw: [held])
+    monkeypatch.setattr(W, "is_dispatched", lambda p: True)
+    monkeypatch.setattr(W, "unpublished_commits", lambda path: 0)
+
+    _write_held_meta(runs_root / T.today_dir() / "run-heldninf1",
+                     worktree=held.path, hold_checked_at=_now_iso(),
+                     dispatcher_pid=float("-inf"))
+
+    W.in_use_map()  # must not raise
+    reasons = {c.worktree.label: c.reason for c in W.cleanup_candidates()}
+    assert reasons["held-negative-infinity-pid"] == "removable"
+
+
+@pytest.mark.parametrize("bad_worktree,tag", [
+    (404, "int"),
+    (True, "bool"),
+    ([1, 2], "list"),
+    ({"a": 1}, "dict"),
+])
+def test_in_use_map_skips_a_held_run_whose_worktree_field_is_not_a_string(
+        monkeypatch, runs_root, bad_worktree, tag):
+    """A held run's `worktree` field is not a string — an int, a bool, a
+    list, or a dict, none of them a shape the dispatcher itself ever writes,
+    but any of them readable from a tampered or corrupted meta.json. `Path(wt)`
+    raises `TypeError` for all four. `in_use_map()` must not raise on the bad
+    record, and every OTHER valid held run in the same scan must still be
+    protected — the per-record fix must not let one bad record take the
+    whole scan down with it.
+
+    Against the code before this change, `in_use_map()` raises `TypeError`
+    here for each of the four parametrized values."""
+    monkeypatch.setattr(T, "RUNS_ROOT", runs_root)
+    good = _wt(f"held-good-beside-{tag}-worktree")
+    monkeypatch.setattr(W, "all_worktrees", lambda *, base_branch, **_kw: [good])
+    monkeypatch.setattr(W, "is_dispatched", lambda p: True)
+    monkeypatch.setattr(W, "unpublished_commits", lambda path: 0)
+    _fake_pid_start_time(monkeypatch, _os.getpid(), _FAKE_DISPATCHER_START_TIME)
+
+    _write_held_meta(runs_root / T.today_dir() / f"run-heldgood{tag}1",
+                     worktree=good.path, hold_checked_at=_now_iso(),
+                     dispatcher_pid=_os.getpid())
+    _write_raw_meta(runs_root / T.today_dir() / f"run-heldbad{tag}1", {
+        "run_id": f"run-heldbad{tag}1", "worktree": bad_worktree,
+        "held_until": "2099-01-01T00:00:00Z", "hold_checked_at": _now_iso(),
+        "dispatcher_pid": _os.getpid(),
+        "dispatcher_pid_started_at": _FAKE_DISPATCHER_START_TIME,
+    })
+
+    W.in_use_map()  # must not raise
+    reasons = {c.worktree.label: c.reason for c in W.cleanup_candidates()}
+    assert reasons[f"held-good-beside-{tag}-worktree"] == "skip:in_use"
+
+
+@pytest.mark.parametrize("top_level,tag", [
+    ([1, 2, 3], "list"),
+    (None, "null"),
+    ("not-an-object", "string"),
+    (7, "number"),
+])
+def test_in_use_map_does_not_raise_when_a_meta_json_top_level_is_not_a_dict(
+        monkeypatch, runs_root, top_level, tag):
+    """A run's meta.json parses to valid JSON, but its top level is not an
+    object — a list, `null`, a string, or a number. `meta.get("worktree")`
+    then raises `AttributeError`, since none of those four types has a
+    `.get` method. `in_use_map()` must not raise.
+
+    Against the code before this change, `in_use_map()` raises
+    `AttributeError` here for each of the four parametrized values."""
+    monkeypatch.setattr(T, "RUNS_ROOT", runs_root)
+    _write_raw_meta(runs_root / T.today_dir() / f"run-heldnotdict{tag}1", top_level)
+
+    W.in_use_map()  # must not raise
+
+
+def test_in_use_map_skips_a_held_run_whose_worktree_path_has_a_symlink_loop(
+        monkeypatch, runs_root, tmp_path):
+    """A held run's `worktree` field names a path that is itself a symlink
+    loop — two symlinks each pointing at the other — which makes
+    `Path.resolve()` raise `RuntimeError` on the Python 3.11 CI pins
+    (security review of PR #1244 round 3). `in_use_map()` must not raise,
+    and the run must read as not held rather than protected by a crash.
+
+    Against the code before this change, `in_use_map()` raises `RuntimeError`
+    here."""
+    monkeypatch.setattr(T, "RUNS_ROOT", runs_root)
+    held = _wt("held-symlink-loop")
+    monkeypatch.setattr(W, "all_worktrees", lambda *, base_branch, **_kw: [held])
+    monkeypatch.setattr(W, "is_dispatched", lambda p: True)
+    monkeypatch.setattr(W, "unpublished_commits", lambda path: 0)
+    _fake_pid_start_time(monkeypatch, _os.getpid(), _FAKE_DISPATCHER_START_TIME)
+
+    loop_a = tmp_path / "synthetic-loop-a"
+    loop_b = tmp_path / "synthetic-loop-b"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+
+    _write_held_meta(runs_root / T.today_dir() / "run-heldsymloop1",
+                     worktree=loop_a, hold_checked_at=_now_iso(),
+                     dispatcher_pid=_os.getpid())
+
+    W.in_use_map()  # must not raise
+    reasons = {c.worktree.label: c.reason for c in W.cleanup_candidates()}
+    assert reasons["held-symlink-loop"] == "removable"
+
+
+def test_in_use_map_skips_a_held_run_whose_worktree_string_has_an_embedded_nul(
+        monkeypatch, runs_root):
+    """A held run's `worktree` field is a string holding an embedded NUL
+    byte, which makes `Path.resolve()` raise `ValueError` (`embedded null
+    byte`) — found by the security review of PR #1244 round 3. `in_use_map()`
+    must not raise, and the run must read as not held rather than protected
+    by a crash.
+
+    Against the code before this change, `in_use_map()` raises `ValueError`
+    here."""
+    monkeypatch.setattr(T, "RUNS_ROOT", runs_root)
+    held = _wt("held-nul-worktree")
+    monkeypatch.setattr(W, "all_worktrees", lambda *, base_branch, **_kw: [held])
+    monkeypatch.setattr(W, "is_dispatched", lambda p: True)
+    monkeypatch.setattr(W, "unpublished_commits", lambda path: 0)
+    _fake_pid_start_time(monkeypatch, _os.getpid(), _FAKE_DISPATCHER_START_TIME)
+
+    _write_held_meta(runs_root / T.today_dir() / "run-heldnul1",
+                     worktree=Path("synthetic-nul-\x00-worktree"),
+                     hold_checked_at=_now_iso(), dispatcher_pid=_os.getpid())
+
+    W.in_use_map()  # must not raise
+    reasons = {c.worktree.label: c.reason for c in W.cleanup_candidates()}
+    assert reasons["held-nul-worktree"] == "removable"
+
+
+def test_cleanup_candidates_does_not_protect_a_held_run_with_a_true_dispatcher_pid(
+        monkeypatch, runs_root):
+    """A held run's `dispatcher_pid` is the bool `True` — the
+    `isinstance(pid, bool)` guard `_dispatcher_pid_alive` already has reads
+    it as not held without reaching `int(pid)` or `os.kill` at all. This
+    assertion already passes against the code before this change (the guard
+    was added in round 3), so it adds coverage for that branch rather than
+    proving a fix."""
+    monkeypatch.setattr(T, "RUNS_ROOT", runs_root)
+    held = _wt("held-true-pid")
+    monkeypatch.setattr(W, "all_worktrees", lambda *, base_branch, **_kw: [held])
+    monkeypatch.setattr(W, "is_dispatched", lambda p: True)
+    monkeypatch.setattr(W, "unpublished_commits", lambda path: 0)
+
+    _write_held_meta(runs_root / T.today_dir() / "run-heldtrue1",
+                     worktree=held.path, hold_checked_at=_now_iso(),
+                     dispatcher_pid=True)
+
+    W.in_use_map()  # must not raise
+    reasons = {c.worktree.label: c.reason for c in W.cleanup_candidates()}
+    assert reasons["held-true-pid"] == "removable"
+
+
 # --- venv symlink -----------------------------------------------------------
 
 
@@ -918,9 +1439,12 @@ def test_pr_merged_threads_the_minted_tokens_env_into_the_gh_call(monkeypatch):
     `GA.mint_token` are stubbed — `GA.gh_env` runs for real, and `git remote
     get-url` is stubbed so the test needs no real checkout): the minted
     token lands in `GH_TOKEN`, and `GH_CONFIG_DIR` is an empty, throwaway
-    directory, on the `gh pr list` call."""
-    from contextlib import contextmanager
+    directory, on the `gh pr list` call.
 
+    The stubbed `mint_token` revokes its token the instant the `with` block
+    that yielded it exits; `fake_run` asserts the token it was handed is
+    still live, so a `gh` call running after that block had already closed
+    (PR #1254's `publish_scan` shape) would fail here too."""
     wt = _wt("squash-merged", ahead=2)
     monkeypatch.setattr(W, "_gh_path", lambda: "/opt/homebrew/bin/gh")
     monkeypatch.setattr(W, "_origin_github_slug", lambda path: "convivy/widget")
@@ -928,20 +1452,21 @@ def test_pr_merged_threads_the_minted_tokens_env_into_the_gh_call(monkeypatch):
         W.GA, "installed_app",
         lambda: W.GA.InstalledApp(app_id="1", key_path=Path("/dev/null"), slug=None))
 
-    @contextmanager
-    def fake_mint_token(repo_slug, verb, *, key_path, app_id,
-                        label="the install's GitHub App", opener=None):
+    ledger = RevocationLedger()
+
+    def _check(repo_slug, verb):
         assert repo_slug == "convivy/widget"
         assert verb == "read"
-        yield "ghs_minted_token"
 
-    monkeypatch.setattr(W.GA, "mint_token", fake_mint_token)
+    monkeypatch.setattr(W.GA, "mint_token",
+                        ledger.mint_token_stub(token="ghs_minted_token", check=_check))
 
     captured = []
 
     def fake_run(argv, **kwargs):
         env = kwargs.get("env")
         assert env["GH_TOKEN"] == "ghs_minted_token"
+        ledger.assert_live(env["GH_TOKEN"])
         config_dir = Path(env["GH_CONFIG_DIR"])
         assert config_dir.is_dir()
         assert list(config_dir.iterdir()) == []
@@ -2094,6 +2619,123 @@ def test_commit_in_pr_redacts_a_credentialed_url_from_the_base_fetch_failure(
     assert problem is not None
     assert "secret" not in problem
     assert "<url omitted>" in problem
+
+
+# --- the GitHub credential seam (E10 S10a, platform/specs/github-credential-
+# seam): `_github_fetch` authenticates a fetch against a github.com origin
+# with a minted convivy-bosun read token rather than this process's own
+# ambient ssh key or `gh` login --------------------------------------------
+
+
+def _github_origin_primary(tmp_path) -> Path:
+    primary = tmp_path / "demo"
+    primary.mkdir()
+    _sp.run(["git", "init", "-q", "-b", "main", str(primary)], check=True)
+    _sp.run(["git", "-C", str(primary), "remote", "add", "origin",
+             "git@github.com:convivy/demo.git"], check=True)
+    return primary
+
+
+def test_github_fetch_carries_the_minted_tokens_header_in_git_config_not_argv(
+        tmp_path, monkeypatch):
+    """Drives the real `GA.run_git_config_pairs` (only `GA.installed_app` and
+    `GA.mint_token` are stubbed): the fetch against a github.com origin gets
+    the token's extraHeader and an empty credential.helper in `GIT_CONFIG_*`,
+    and the token never appears in argv — the same pairs `cmd_git`
+    (`bin/agentctl`) and `dispatch_env`'s own seventh gap already build.
+
+    The stubbed `mint_token` revokes its token the instant the `with` block
+    that yielded it exits; `fake_run` asserts the token it was handed is
+    still live, catching a fetch that ran after that block had already
+    closed (PR #1254's `publish_scan` shape)."""
+    import base64
+
+    primary = _github_origin_primary(tmp_path)
+    monkeypatch.setattr(
+        W.GA, "installed_app",
+        lambda: W.GA.InstalledApp(app_id="1", key_path=Path("/dev/null"), slug=None))
+
+    ledger = RevocationLedger()
+
+    def _check(repo_slug, verb):
+        assert repo_slug == "convivy/demo"
+        assert verb == "read"
+
+    monkeypatch.setattr(W.GA, "mint_token",
+                        ledger.mint_token_stub(token="ghs_minted_token", check=_check))
+
+    captured: dict = {}
+    real_run = _sp.run
+
+    def fake_run(argv, **kwargs):
+        if argv[:2] == ["git", "fetch"]:
+            env = kwargs.get("env") or {}
+            pairs = {
+                env[k]: env[f"GIT_CONFIG_VALUE_{k.rsplit('_', 1)[-1]}"]
+                for k in env if k.startswith("GIT_CONFIG_KEY_")
+            }
+            header_key = "http.https://github.com/convivy/demo.git.extraHeader"
+            basic = pairs[header_key].rsplit(" ", 1)[-1]
+            token = base64.b64decode(basic).decode().split(":", 1)[-1]
+            ledger.assert_live(token)
+            captured["argv"] = list(argv)
+            captured["env"] = env
+            return _sp.CompletedProcess(argv, 0, "", "")
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(W.subprocess, "run", fake_run)
+
+    cp = W._github_fetch(primary, "origin", check=False)
+    assert cp.returncode == 0
+    assert "ghs_minted_token" not in captured["argv"]
+    env = captured["env"]
+    pairs = {
+        env[k]: env[f"GIT_CONFIG_VALUE_{k.rsplit('_', 1)[-1]}"]
+        for k in env if k.startswith("GIT_CONFIG_KEY_")
+    }
+    assert pairs.get("credential.helper") == ""
+    header_key = "http.https://github.com/convivy/demo.git.extraHeader"
+    assert header_key in pairs
+    basic = pairs[header_key].rsplit(" ", 1)[-1]
+    assert base64.b64decode(basic).decode() == "x-access-token:ghs_minted_token"
+
+
+def test_github_fetch_a_failed_mint_fetches_nothing(tmp_path, monkeypatch):
+    """A failed mint never falls back to the ambient ssh key or `gh` login: no
+    `git fetch` runs, and the returned `CompletedProcess` names the mint
+    failure in `stderr` for the caller's own existing failure handling to
+    report — the same way every call site here already reports a nonzero
+    `returncode`."""
+    from contextlib import contextmanager
+
+    primary = _github_origin_primary(tmp_path)
+    monkeypatch.setattr(
+        W.GA, "installed_app",
+        lambda: W.GA.InstalledApp(app_id="1", key_path=Path("/dev/null"), slug=None))
+
+    @contextmanager
+    def failing_mint_token(repo_slug, verb, *, key_path, app_id,
+                           label="the install's GitHub App", opener=None):
+        raise W.GA.Unreadable("no App key configured at .../app.pem")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(W.GA, "mint_token", failing_mint_token)
+
+    calls: list = []
+    real_run = _sp.run
+
+    def fake_run(argv, **kwargs):
+        if argv[:2] == ["git", "fetch"]:
+            calls.append(argv)
+            return _sp.CompletedProcess(argv, 0, "", "")
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(W.subprocess, "run", fake_run)
+
+    cp = W._github_fetch(primary, "origin", check=False)
+    assert cp.returncode != 0
+    assert "cannot mint a read-only GitHub token" in cp.stderr
+    assert calls == []
 
 
 # --- dispatchability (ARCH-392) -----------------------------------------------
@@ -3337,3 +3979,163 @@ def test_gh_path_a_planted_gh_under_a_fake_home_is_not_chosen(monkeypatch, tmp_p
     assert got is not None and not got.startswith(str(fake_home)), \
         f"the planted gh under the fake HOME was chosen: {got}"
     assert got == baseline
+
+
+# --- declared-sibling-repo placement (CQ·707) ---
+#
+# Repo/crew names are synthetic, naming no real Convivy crew.
+
+
+def _sibling_primary_with_origin(tmp_path, monkeypatch, repo="synth-sibling-tools"):
+    """A real `repo` primary, cloned from a bare `origin`, with one commit
+    pushed to `origin/main` — `CONVIVY_ROOT` repointed at `tmp_path` so
+    `ensure_sibling_worktree`'s own `sibling_link_path`/`.siblings` paths land
+    under the test's own tmp dir rather than the real machine's."""
+    monkeypatch.setattr(W, "CONVIVY_ROOT", tmp_path)
+    origin = tmp_path / "origin.git"
+    _sp.run(["git", "init", "-q", "-b", "main", "--bare", str(origin)], check=True)
+    primary = tmp_path / repo
+    _sp.run(["git", "clone", "-q", str(origin), str(primary)], check=True)
+
+    def g(*a):
+        return _sp.run(
+            ["git", "-C", str(primary), "-c", "user.email=t@t", "-c", "user.name=t", *a],
+            check=True, capture_output=True, text=True)
+
+    (primary / "f.py").write_text("v = 1\n")
+    g("add", ".")
+    g("commit", "-qm", "c1")
+    g("push", "-q", "origin", "main")
+    return primary, origin
+
+
+def test_ensure_sibling_worktree_creates_a_readable_symlink(tmp_path, monkeypatch):
+    repo = "synth-sibling-tools"
+    _sibling_primary_with_origin(tmp_path, monkeypatch, repo)
+    link = W.ensure_sibling_worktree(repo)
+    assert link == W.sibling_link_path(repo)
+    assert link.is_symlink()
+    assert (link / "f.py").read_text() == "v = 1\n"
+
+
+def test_ensure_sibling_worktree_swap_is_atomic_and_keeps_the_old_target(tmp_path, monkeypatch):
+    """A newer dispatch's placement must not disturb a run already reading the
+    OLD target through the still-valid symlink path — the old per-sha
+    directory survives the swap, and the symlink itself always resolves to a
+    complete directory, never a half-written one."""
+    repo = "synth-sibling-tools"
+    primary, origin = _sibling_primary_with_origin(tmp_path, monkeypatch, repo)
+    link1 = W.ensure_sibling_worktree(repo)
+    target1 = link1.resolve()
+    assert target1.exists()
+
+    other = tmp_path / "other-clone"
+    _sp.run(["git", "clone", "-q", str(origin), str(other)], check=True)
+
+    def g2(*a):
+        return _sp.run(
+            ["git", "-C", str(other), "-c", "user.email=t@t", "-c", "user.name=t", *a],
+            check=True, capture_output=True, text=True)
+
+    (other / "f.py").write_text("v = 2\n")
+    g2("commit", "-qam", "c2")
+    g2("push", "-q", "origin", "main")
+
+    link2 = W.ensure_sibling_worktree(repo)
+    target2 = link2.resolve()
+    assert target2 != target1, "the sha moved, so the symlink must point at a new target"
+    assert target1.exists(), "the OLD per-sha directory must survive the swap"
+    assert (target1 / "f.py").read_text() == "v = 1\n"
+    assert (link2 / "f.py").read_text() == "v = 2\n"
+
+
+def test_ensure_sibling_worktree_is_idempotent_for_an_unchanged_origin(tmp_path, monkeypatch):
+    repo = "synth-sibling-tools"
+    _sibling_primary_with_origin(tmp_path, monkeypatch, repo)
+    link1 = W.ensure_sibling_worktree(repo)
+    target1 = link1.resolve()
+    link2 = W.ensure_sibling_worktree(repo)
+    assert link2.resolve() == target1
+
+
+def test_ensure_sibling_worktree_refuses_a_pre_existing_non_symlink_path(tmp_path, monkeypatch):
+    """Fails against the unchanged code (no such refusal existed before this
+    function did): a plain directory already sitting at `../<repo>` must
+    refuse rather than be silently replaced."""
+    repo = "synth-sibling-tools"
+    _sibling_primary_with_origin(tmp_path, monkeypatch, repo)
+    link_path = W.sibling_link_path(repo)
+    link_path.mkdir(parents=True)
+    (link_path / "unrelated.txt").write_text("not touched by this code\n")
+
+    with pytest.raises(W.SiblingPathConflict):
+        W.ensure_sibling_worktree(repo)
+    assert (link_path / "unrelated.txt").is_file(), "the pre-existing directory must be untouched"
+
+
+def test_ensure_sibling_worktree_is_detached_with_no_branch_in_the_primary(tmp_path, monkeypatch):
+    """CQ·707 round 2 (reviewer finding): the placement is a bare detached
+    checkout (`git worktree add --detach`) — it must never cut a
+    `sibling/<repo>@<sha>` branch in `repo`'s own primary checkout."""
+    repo = "synth-sibling-tools"
+    primary, _origin = _sibling_primary_with_origin(tmp_path, monkeypatch, repo)
+    link = W.ensure_sibling_worktree(repo)
+    branches = _sp.run(["git", "-C", str(primary), "branch", "--list"],
+                       check=True, capture_output=True, text=True).stdout
+    assert "sibling/" not in branches
+    head = _sp.run(["git", "-C", str(link), "rev-parse", "--abbrev-ref", "HEAD"],
+                   check=True, capture_output=True, text=True).stdout.strip()
+    assert head == "HEAD", f"the sibling worktree is not detached: on branch {head!r}"
+
+
+def test_ensure_sibling_worktree_concurrent_callers_never_race(tmp_path, monkeypatch):
+    """CQ·707 round 2, blocking finding: two dispatches declaring the same
+    sibling, started together, must not let the loser's `git worktree add`
+    raise uncaught (occurrence: 2026-11-17, the two dimension-reviewer
+    dispatches for nyh-silvestrina PRs 1 and 2 — run-30e16476, run-ddc040fb).
+    Both concurrent callers must return the same link path, exactly one
+    per-sha worktree directory must exist, and neither may raise."""
+    repo = "synth-sibling-tools"
+    _sibling_primary_with_origin(tmp_path, monkeypatch, repo)
+
+    results: list = []
+    errors: list = []
+    barrier = _threading.Barrier(2)
+
+    def _call():
+        try:
+            barrier.wait(timeout=10)
+            results.append(W.ensure_sibling_worktree(repo))
+        except BaseException as e:  # noqa: BLE001 - a thread's own escape must be visible
+            errors.append(e)
+
+    threads = [_threading.Thread(target=_call) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+
+    assert not errors, f"a concurrent caller raised: {errors!r}"
+    assert len(results) == 2
+    assert results[0] == results[1] == W.sibling_link_path(repo)
+    siblings_root = tmp_path / W.EXTRA_WT_DIRNAME / W._SIBLINGS_DIRNAME
+    worktree_dirs = [p for p in siblings_root.iterdir() if p.is_dir()]
+    assert len(worktree_dirs) == 1, f"expected exactly one per-sha worktree, found {worktree_dirs}"
+
+
+def test_ensure_sibling_worktree_wraps_a_git_failure_never_a_bare_calledprocesserror(
+        tmp_path, monkeypatch):
+    """CQ·707 round 2, blocking finding (second half): a placement failure other
+    than a path conflict must refuse with a clear error naming the repo, never
+    escape as a bare `subprocess.CalledProcessError` (what a dispatch cannot
+    catch today — `bin/agentctl`'s `_place_declared_siblings` only catches
+    `SiblingPathConflict`/`ValueError`)."""
+    repo = "synth-sibling-tools"
+    _sibling_primary_with_origin(tmp_path, monkeypatch, repo)
+
+    def _boom(*_a, **_kw):
+        raise _sp.CalledProcessError(1, ["git", "worktree", "add"])
+
+    monkeypatch.setattr(W, "_git_worktree_add", _boom)
+    with pytest.raises(W.SiblingPlacementError, match=repo):
+        W.ensure_sibling_worktree(repo)

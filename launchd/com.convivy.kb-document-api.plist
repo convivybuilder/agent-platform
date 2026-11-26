@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.convivy.kb-document-api</string>
+
+    <!-- Serves Orient's two read/write routes onto a knowledge document, over
+         a group-restricted Unix socket, so Orient's own account never has to
+         run `agentctl` itself once it moves off this one (CQ·657,
+         platform/specs/kb-document-api-plan, Decision 1). KeepAlive: Orient's
+         saves and reads must reach a live socket, not only when an operator
+         happens to have this running.
+
+         Deploy-pinned per platform/decisions/0059 rule 1, the same shape as
+         com.convivy.run-register-api.plist: this plist and the code it execs
+         both live outside the agent-platform checkout. This file in the repo
+         is only the versioned template, copied by
+         bin/install-kb-document-api into ~/Library/LaunchAgents/ (rule 8) —
+         never what launchd loads directly. ProgramArguments names the venv's
+         own interpreter explicitly (rule 4) and the code path is a copy
+         installed from `main` (rules 2, 6, 7), never a symlink into the
+         checkout.
+
+         The socket argument names the plan's Decision 1 path explicitly
+         (bin/kb-document-api's own default, read from
+         $KB_DOCUMENT_API_SOCKET else this same literal path —
+         _default_socket_path()), rather than leaving it to that default:
+         the installer's printed root commands
+         create the socket's directory at this exact path, so the two must
+         never drift apart. No HOME override is needed for the `agentctl`
+         path this service shells out to (AGENTCTL_PYTHON/AGENTCTL_PATH):
+         both read Path.home(), which launchd sets from whichever account
+         this job runs as, GUI or LaunchDaemon alike. -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>__HOME__/.local/deploy/kb-document-api/venv/bin/python3</string>
+        <string>__HOME__/.local/deploy/kb-document-api/bin/kb-document-api</string>
+        <string>--socket=/var/db/convivy-kb-documents/kb-documents.sock</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>__HOME__/.local/deploy/kb-document-api</string>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <true/>
+
+    <key>StandardOutPath</key>
+    <string>__HOME__/Convivy/agent-runs/kb-document-api.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>__HOME__/Convivy/agent-runs/kb-document-api.err.log</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    </dict>
+</dict>
+</plist>

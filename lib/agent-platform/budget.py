@@ -30,8 +30,9 @@ finished runs from one day, in both directions. That sample is enough to act
 on, not a bound, and not to be quoted as one — so it can itself under-report
 live spend; see `write_cost_partial`'s
 docstring for the full trust-boundary discussion. `_partial_usd` trusts only
-a finite, non-negative recorded `usd` (the file is writable by the run it
-measures, the same trust boundary as meta.json). The flat `elapsed_minutes *
+a finite, non-negative recorded `usd` (the file is writable by any process
+running as the operator's user outside the run's own sandbox, the same
+trust boundary as meta.json). The flat `elapsed_minutes *
 BURN_RATE_USD_PER_MIN` estimate (empirically ~$0.16/min observed for an
 actively-generating worker; default 0.15, override via
 `BUDGET_BURN_RATE_USD_PER_MIN`) is now only the fallback for a run too young
@@ -230,14 +231,15 @@ def _partial_usd(run_dir: Path) -> float | None:
     `T.read_cost_partial` already treats a missing/corrupt/non-regular file as
     "none"; this extracts and validates the one field this module needs.
 
-    Trust boundary: `cost-partial.json` is writable by the run it measures
+    Trust boundary: `cost-partial.json` is writable by any process running as
+    the operator's user outside the run's own sandbox
     (see `write_cost_partial`'s docstring), so this accepts only a finite,
     non-negative number — rejecting a negative, NaN, infinite, or non-numeric
     `usd` and falling back to the flat rate for that run instead. That bounds
-    one run's own forged file to hiding, at most, its own spend from the
-    pool-wide in-flight estimate (which it could already do by rewriting its
-    own meta.json `started_at`); it can't drag the pool's figure below what
-    it itself is spending, let alone the whole pool's — and, since
+    a forged file to hiding, at most, that run's own spend from the
+    pool-wide in-flight estimate (which such a writer could already do by
+    rewriting that run's own meta.json `started_at`); it can't drag the pool's
+    figure below what that run is spending, let alone the whole pool's — and, since
     `read_cost_partial` refuses a non-regular file before ever opening it
     (round 3), can't hang the reader either, so this bound is now the whole
     story rather than one of two. No further plausibility bound (e.g. against

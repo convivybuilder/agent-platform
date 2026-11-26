@@ -258,7 +258,7 @@ def test_main_suite_reset_lands_on_the_remote_tracking_ref(repos):
     import main_suite
     forged = _plant_decoys(repos)
     real = _advance_origin(repos, "Real body.")
-    assert main_suite.reset_to_origin_main(repos.checkout) == real
+    assert main_suite.reset_to_origin_main(repos.checkout, str(repos.origin)) == real
     head = _git(repos.checkout, "rev-parse", "HEAD").stdout.strip()
     assert head == real
     assert head != forged
@@ -360,7 +360,7 @@ def test_main_suite_reset_refuses_when_the_ref_is_absent(repos, agentctl, monkey
         subprocess.CompletedProcess(cmd, 0, b"", b"") if cmd[1] == "fetch"
         else real_run(cmd, **kw)))
     with pytest.raises(RuntimeError, match="refs/remotes/origin/main does not exist"):
-        main_suite.reset_to_origin_main(repos.checkout)
+        main_suite.reset_to_origin_main(repos.checkout, str(repos.origin))
     assert _git(repos.checkout, "rev-parse", "HEAD").stdout.strip() == before != forged
 
 

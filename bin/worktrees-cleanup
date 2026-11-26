@@ -1,4 +1,4 @@
-#!/usr/bin/env python3.11
+#!/usr/bin/env python3
 """worktrees-cleanup — remove extra worktrees that are safe to drop.
 
 Safe = not the primary, not in use by an active agent, no real uncommitted
@@ -17,6 +17,10 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib" / "agent-platform"))
+
+import python_floor  # noqa: E402
+python_floor.ensure_floor("worktrees-cleanup", __file__)
+
 
 import worktrees as W  # noqa: E402
 

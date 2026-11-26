@@ -1,4 +1,4 @@
-#!/usr/bin/env python3.11
+#!/usr/bin/env python3
 """orchestrator-tokens — per-night orchestrator token/turn report (ARCH-129).
 
 Decomposes an overnight-orchestrator transcript into the cost drivers the
@@ -20,8 +20,12 @@ from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib" / "agent-platform"))
-import builder_root as BR
-import telemetry as T
+
+import python_floor  # noqa: E402
+python_floor.ensure_floor("orchestrator-tokens", __file__)
+
+import builder_root as BR  # noqa: E402
+import telemetry as T  # noqa: E402
 RUNS_ROOT = BR.runs_root()
 HISTORY = RUNS_ROOT / "orchestrator-tokens-history.jsonl"
 

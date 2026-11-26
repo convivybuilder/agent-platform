@@ -75,6 +75,14 @@ _PERMISSION_REFUSAL = "resource not accessible by integration"
 _STATUS_IN_GIT_STDERR = re.compile(r"\b(40[0-9]|50[0-9])\b")
 
 
+def _git(args: list[str], *, env: dict | None = None) -> subprocess.CompletedProcess:
+    """The production `run_git`: prepends `git` to the arguments every call
+    site in this file passes bare, and returns a result whose `returncode`
+    and `stderr` are read as-is by those call sites (an int and a str,
+    `text=True`). `main()` wires this in; tests inject their own stub."""
+    return subprocess.run(["git", *args], env=env, capture_output=True, text=True)
+
+
 class MergeAdmitted(Exception):
     """Step 3 or step 4 succeeded: proof the ruleset did NOT refuse the App.
     Carries the result recorded so far for the repository this happened on,
@@ -196,7 +204,7 @@ def run_repository(owner: str, *, key_path: Path, app_id: str, opener, run_git,
                     wait_for_operator, workdir: Path, out=sys.stdout) -> dict:
     """The probe, run once against `<owner>/builder-merge-rehearsal`
     ("The rehearsal", platform/specs/github-credential-seam). `run_git` is
-    `subprocess.run` in production and a stub in tests; `wait_for_operator`
+    `_git` in production and a stub in tests; `wait_for_operator`
     is a zero-argument callable step 6 calls once, after printing the pull
     request's URL, and is expected to block until the operator has merged
     it in the browser.
@@ -305,6 +313,15 @@ def main(argv: list[str] | None = None) -> int:
                         help="where the JSON transcript is written")
     args = parser.parse_args(argv)
 
+    try:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        with open(args.out, "a"):
+            pass
+    except OSError as e:
+        print(f"merge-refusal-rehearsal: cannot write the transcript to "
+              f"{args.out}: {e}", file=sys.stderr)
+        return 1
+
     owners = rehearsal_owners()
     if not owners:
         print("merge-refusal-rehearsal: rehearsal_repository_owners is missing or "
@@ -323,7 +340,7 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 result = run_repository(
                     owner, key_path=app.key_path, app_id=app.app_id,
-                    opener=urllib.request.urlopen, run_git=subprocess.run,
+                    opener=urllib.request.urlopen, run_git=_git,
                     wait_for_operator=lambda: input(
                         "merge-refusal-rehearsal: press Enter once merged... "),
                     workdir=Path(workdir))

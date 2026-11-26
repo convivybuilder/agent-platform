@@ -70,6 +70,32 @@ def test_nothing_is_reopened_inside_the_grant_directory(tmp_path):
     assert str(oc) in fs["denyRead"]
 
 
+def test_merge_notice_crew_records_are_denied_read_and_granted_no_write(tmp_path):
+    """`.local/state/convivy` holds the pr-crews and run-crews attribution
+    records a merge notice is routed on (merge-notice plan's S1,
+    `lib/agent-platform/pr_crew_record.py`). A dispatched run must not read
+    either, and no `allowWrite` grant may reach the directory (write is
+    denied by omission; this pins that no later `allowWrite` entry widens it
+    unnoticed). Uses `_fake_account_home()`, not `tmp_path` itself: `tmp_path`
+    sits under the system temp root, which an ordinary dispatch's own
+    `allowWrite` always grants — see that helper's own docstring."""
+    home = _fake_account_home()
+    try:
+        runs = tmp_path / "agent-runs"
+        settings = RS.settings(home=home, worktree=tmp_path / "wt", runs_root=runs)
+        fs = settings["sandbox"]["filesystem"]
+        crew_dir = home / ".local" / "state" / "convivy"
+        assert str(crew_dir) in fs["denyRead"]
+        assert f"Read({_rule(crew_dir)}/**)" in settings["permissions"]["deny"]
+        for entry in fs["allowWrite"]:
+            entry_path = Path(entry)
+            assert entry_path != crew_dir, f"{entry} grants write directly on {crew_dir}"
+            assert not crew_dir.is_relative_to(entry_path), \
+                f"{entry} grants write that reaches {crew_dir}"
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+
 def test_the_denial_covers_the_callers_home_too(tmp_path, monkeypatch):
     # A nested spawn can run with a HOME it chose. The passwd-home grant directory
     # must stay denied whatever HOME the caller had, and so must the caller's own.
@@ -754,6 +780,43 @@ def test_a_trial_dispatch_never_reopens_its_own_run_dir(tmp_path, monkeypatch):
                     runs_root=runs_root, run_dir=run_dir)
     allow_read = s["sandbox"]["filesystem"]["allowRead"]
     assert str(run_dir) not in allow_read
+
+
+def test_extra_read_dirs_renders_into_both_the_bash_and_file_tools_layers(tmp_path, monkeypatch):
+    """CQ·665 round 2: `extra_read_dirs` is how a caller grants a run's claude a
+    directory it must open individually, rather than through `run_dir` (which may
+    hold something that must stay closed, like `review_launch`'s own `claude/`).
+    Both layers render the SAME directory — the one invariant `settings()`'s own
+    docstring makes for `allow_read_list` as a whole."""
+    monkeypatch.setattr(RS.BR, "real_account_home", lambda: tmp_path)
+    monkeypatch.setattr(RS.BR, "root", lambda: tmp_path / "convivy")
+    extra = tmp_path / "widget-inputs"
+    extra.mkdir()
+    (extra / "diff.patch").write_text("diff\n")
+    s = RS.settings(home=tmp_path / "home", worktree=tmp_path / "wt", extra_read_dirs=(extra,))
+    allow_read = s["sandbox"]["filesystem"]["allowRead"]
+    additional_dirs = s["permissions"]["additionalDirectories"]
+    assert str(extra) in allow_read
+    assert str(extra) in additional_dirs
+    assert os.path.isdir(extra)
+
+
+def test_extra_read_dirs_refuses_a_file_rather_than_silently_misrendering_it(tmp_path, monkeypatch):
+    """CQ·665 round 1 (#1187) granted three files through the equivalent
+    parameter of that round, `extra_read_files`, and every real review still
+    ended NO VERDICT — `claude -p` renders this list into
+    `permissions.additionalDirectories` too, and that key takes directories,
+    never individual files, so the grant silently did nothing for the Read tool.
+    `extra_read_dirs` refuses outright when an entry is not a directory, rather
+    than rendering a file path into `additionalDirectories` a second time with
+    the same silent failure."""
+    monkeypatch.setattr(RS.BR, "real_account_home", lambda: tmp_path)
+    monkeypatch.setattr(RS.BR, "root", lambda: tmp_path / "convivy")
+    not_a_dir = tmp_path / "widget.patch"
+    not_a_dir.write_text("diff\n")
+    with pytest.raises(ValueError):
+        RS.settings(home=tmp_path / "home", worktree=tmp_path / "wt",
+                   extra_read_dirs=(not_a_dir,))
 
 
 def test_no_read_allowlist_entry_contains_or_equals_a_denied_path(tmp_path, monkeypatch):
@@ -3413,6 +3476,355 @@ def test_codex_permission_overrides_uses_only_this_homes_copy(tmp_path, monkeypa
     worktree = tmp_path / "wt"
     _, value = RS.codex_permission_overrides("agentctl_read_only", home, worktree=worktree)
     assert str(Path.home()) not in value
+
+
+# --- the standalone Codex review clone (issue_01M8518JBVEHAQ6Y3Y4PJ97CPH) --------
+#
+# A Codex reviewer's own read-only profile denies the account home wholesale; a
+# LINKED worktree's own `.git` file names a gitdir under the primary checkout's
+# `.git/worktrees/<name>`, and resolving that real path means `lstat`-ing every
+# ancestor up through the home, which the profile's "deny" on the home refuses —
+# live findings, codex-cli 0.161.0, 2026-11-23. `create_codex_review_clone` makes
+# a standalone, self-contained clone outside the home instead.
+
+def _git(*args, cwd):
+    return subprocess.run(["git", *args], cwd=str(cwd), check=True,
+                          capture_output=True, text=True)
+
+
+def _real_source_repo(path: Path) -> str:
+    """A real, tiny git repository at `path`, with one commit on `main`. Returns
+    that commit's sha."""
+    path.mkdir(parents=True, exist_ok=True)
+    _git("init", "-q", "-b", "main", ".", cwd=path)
+    _git("config", "user.email", "t@example.invalid", cwd=path)
+    _git("config", "user.name", "Test", cwd=path)
+    (path / "f.txt").write_text("hello\n")
+    _git("add", "f.txt", cwd=path)
+    _git("commit", "-q", "-m", "c1", cwd=path)
+    return _git("rev-parse", "HEAD", cwd=path).stdout.strip()
+
+
+def test_create_codex_review_clone_lives_outside_the_account_home(tmp_path, monkeypatch):
+    # `tempdir` stands in for the system temp root; `home` is a SEPARATE directory
+    # under `tmp_path` (never under `tempdir`) — the shape a real account home and
+    # a real system temp root already have on this machine.
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "tempdir"))
+    (tmp_path / "tempdir").mkdir()
+    home = tmp_path / "home"
+    source = home / "worktrees" / "wt"
+    sha = _real_source_repo(source)
+    clone = RS.create_codex_review_clone(source, sha)
+    try:
+        assert clone.is_dir()
+        assert not clone.is_relative_to(home)
+        assert clone.is_relative_to(tmp_path / "tempdir")
+        assert stat.S_IMODE(clone.stat().st_mode) == 0o700
+    finally:
+        shutil.rmtree(clone, ignore_errors=True)
+
+
+def test_create_codex_review_clone_checks_out_the_pinned_commit(tmp_path, monkeypatch):
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    source = tmp_path / "wt"
+    _real_source_repo(source)
+    # A second commit on the source, made AFTER the sha this call pins to — the
+    # clone must be checked out at the pin, never the source's current HEAD.
+    pinned_sha = _git("rev-parse", "HEAD", cwd=source).stdout.strip()
+    (source / "f.txt").write_text("changed\n")
+    _git("commit", "-q", "-am", "c2", cwd=source)
+
+    clone = RS.create_codex_review_clone(source, pinned_sha)
+    try:
+        assert _git("rev-parse", "HEAD", cwd=clone).stdout.strip() == pinned_sha
+        head = _git("rev-parse", "--abbrev-ref", "HEAD", cwd=clone).stdout.strip()
+        assert head == "HEAD", "checked out detached, not on a branch"
+    finally:
+        shutil.rmtree(clone, ignore_errors=True)
+
+
+def test_create_codex_review_clone_origin_tracks_the_sources_fresh_origin_not_its_stale_local_branch(
+        tmp_path, monkeypatch):
+    """`source` here is a LINKED worktree (`git worktree add`), matching the shape
+    a real review dispatch's `worktree` always has: `_ensure_commit_present`'s own
+    `fetch_first` path runs `git fetch origin` against the SHARED gitdir before this
+    function is ever reached, which moves `refs/remotes/origin/main` forward without
+    ever moving the checked-out local `main` branch — so the two routinely point at
+    different commits. A reviewer runs `git merge-base origin/main HEAD` inside the
+    clone, so the clone's own `origin/main` must be `source`'s fresh
+    `refs/remotes/origin/main`, never `source`'s stale local `main`."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+
+    upstream = tmp_path / "upstream.git"
+    _git("init", "-q", "--bare", "-b", "trunk", str(upstream), cwd=tmp_path)
+
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    _git("init", "-q", "-b", "trunk", ".", cwd=primary)
+    _git("config", "user.email", "t@example.invalid", cwd=primary)
+    _git("config", "user.name", "Test", cwd=primary)
+    (primary / "f.txt").write_text("hello\n")
+    _git("add", "f.txt", cwd=primary)
+    _git("commit", "-q", "-m", "c1", cwd=primary)
+    c1_sha = _git("rev-parse", "HEAD", cwd=primary).stdout.strip()
+    _git("remote", "add", "origin", str(upstream), cwd=primary)
+    _git("push", "-q", "origin", "trunk", cwd=primary)
+
+    # A second clone, standing in for another contributor: advances `trunk` past
+    # `c1_sha` (so `source`'s local `trunk`, never re-fetched below, goes stale),
+    # and pushes a SEPARATE commit on its own branch, standing in for a PR head.
+    contributor = tmp_path / "contributor"
+    _git("clone", "-q", str(upstream), str(contributor), cwd=tmp_path)
+    _git("config", "user.email", "t2@example.invalid", cwd=contributor)
+    _git("config", "user.name", "Test2", cwd=contributor)
+    (contributor / "f.txt").write_text("advanced\n")
+    _git("commit", "-q", "-am", "c2", cwd=contributor)
+    fresh_trunk_sha = _git("rev-parse", "HEAD", cwd=contributor).stdout.strip()
+    _git("push", "-q", "origin", "trunk", cwd=contributor)
+    _git("checkout", "-q", "-b", "pr-branch", c1_sha, cwd=contributor)
+    (contributor / "pr.txt").write_text("pr change\n")
+    _git("add", "pr.txt", cwd=contributor)
+    _git("commit", "-q", "-m", "pr commit", cwd=contributor)
+    pr_sha = _git("rev-parse", "HEAD", cwd=contributor).stdout.strip()
+    _git("push", "-q", "origin", "pr-branch", cwd=contributor)
+    assert fresh_trunk_sha != c1_sha
+
+    # The review pin's own fetch (`_ensure_commit_present`'s `fetch_first=True`):
+    # freshens `primary`'s `refs/remotes/origin/trunk` and brings `pr_sha` in via
+    # `refs/remotes/origin/pr-branch`, but `primary`'s own local `trunk` stays at
+    # `c1_sha` — nothing here ever checks that branch out again.
+    _git("fetch", "-q", "origin", cwd=primary)
+    assert _git("rev-parse", "trunk", cwd=primary).stdout.strip() == c1_sha
+    assert _git("rev-parse", "refs/remotes/origin/trunk", cwd=primary).stdout.strip() \
+        == fresh_trunk_sha
+
+    source = tmp_path / "wt"
+    _git("worktree", "add", "-q", "--detach", str(source), pr_sha, cwd=primary)
+
+    clone = RS.create_codex_review_clone(source, pr_sha)
+    try:
+        assert _git("rev-parse", "HEAD", cwd=clone).stdout.strip() == pr_sha
+        clone_origin_trunk = _git("rev-parse", "refs/remotes/origin/trunk",
+                                  cwd=clone).stdout.strip()
+        assert clone_origin_trunk == fresh_trunk_sha, (
+            "clone's origin/trunk must be source's fresh refs/remotes/origin/trunk, "
+            "not source's stale local trunk")
+    finally:
+        shutil.rmtree(clone, ignore_errors=True)
+
+
+def test_create_codex_review_clone_is_a_real_independent_copy_of_the_objects(
+        tmp_path, monkeypatch):
+    """No `--shared`, no alternates file, no hard link into the source: a commit
+    made in `source` AFTER the clone is invisible to the clone until it fetches,
+    which this function never does again once it returns."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    source = tmp_path / "wt"
+    sha = _real_source_repo(source)
+
+    clone = RS.create_codex_review_clone(source, sha)
+    try:
+        assert not (clone / ".git" / "objects" / "info" / "alternates").exists()
+        source_obj = RS.git_common_dir(source) / "objects"
+        clone_obj = clone / ".git" / "objects"
+        assert source_obj.resolve() != clone_obj.resolve()
+
+        (source / "f.txt").write_text("a later change the clone must never see\n")
+        _git("commit", "-q", "-am", "c2", cwd=source)
+        later_sha = _git("rev-parse", "HEAD", cwd=source).stdout.strip()
+        cp = subprocess.run(["git", "cat-file", "-e", later_sha], cwd=str(clone),
+                            capture_output=True)
+        assert cp.returncode != 0, "the clone fetched nothing after it was made"
+    finally:
+        shutil.rmtree(clone, ignore_errors=True)
+
+
+def test_create_codex_review_clone_with_no_commit_leaves_the_sources_head(
+        tmp_path, monkeypatch):
+    """`commit=None` (a direct caller with nothing to pin — never a real review
+    dispatch) leaves the clone checked out on whatever `source`'s own HEAD was."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    source = tmp_path / "wt"
+    sha = _real_source_repo(source)
+    clone = RS.create_codex_review_clone(source, None)
+    try:
+        assert _git("rev-parse", "HEAD", cwd=clone).stdout.strip() == sha
+    finally:
+        shutil.rmtree(clone, ignore_errors=True)
+
+
+def test_create_codex_review_clone_raises_and_cleans_up_on_an_unknown_commit(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    source = tmp_path / "wt"
+    _real_source_repo(source)
+    before = set((tmp_path).iterdir())
+
+    with pytest.raises(subprocess.CalledProcessError):
+        RS.create_codex_review_clone(source, "f" * 40)
+
+    after = set(p for p in tmp_path.iterdir() if p not in before)
+    assert after == set(), "a failed clone must leave nothing behind"
+
+
+def test_remove_codex_review_clone_removes_the_directory(tmp_path, monkeypatch):
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    source = tmp_path / "wt"
+    sha = _real_source_repo(source)
+    clone = RS.create_codex_review_clone(source, sha)
+    assert clone.is_dir()
+
+    RS.remove_codex_review_clone(clone)
+
+    assert not clone.exists()
+
+
+# --- CQ·728: a Codex launch's PATH must not resolve `git` to the /usr/bin xcrun
+# dispatch stub, whose own cache write the Codex read-only sandbox refuses ---------
+
+class _XcodeSelectDone:
+    def __init__(self, stdout, returncode):
+        self.stdout, self.returncode = stdout, returncode
+
+
+def _fake_xcode_select(stdout: str, returncode: int = 0, *, captured: list | None = None):
+    def fake_run(argv, **kw):
+        assert argv[0] == RS.XCODE_SELECT
+        if captured is not None:
+            captured.append(kw)
+        return _XcodeSelectDone(stdout, returncode)
+    return fake_run
+
+
+def test_codex_git_path_prefix_resolves_the_developer_dirs_usr_bin(tmp_path, monkeypatch):
+    dev_dir = tmp_path / "CommandLineTools"
+    usr_bin = dev_dir / "usr" / "bin"
+    usr_bin.mkdir(parents=True)
+    (usr_bin / "git").write_text("#!/bin/sh\n")
+    monkeypatch.setattr(RS.subprocess, "run", _fake_xcode_select(f"{dev_dir}\n"))
+
+    assert RS.codex_git_path_prefix() == str(usr_bin)
+
+
+def test_codex_git_path_prefix_is_none_when_xcode_select_is_absent(monkeypatch):
+    def boom(argv, **kw):
+        raise FileNotFoundError("no such file: xcode-select")
+    monkeypatch.setattr(RS.subprocess, "run", boom)
+
+    assert RS.codex_git_path_prefix() is None
+
+
+def test_codex_git_path_prefix_is_none_on_a_nonzero_exit(monkeypatch):
+    monkeypatch.setattr(RS.subprocess, "run", _fake_xcode_select("", returncode=2))
+
+    assert RS.codex_git_path_prefix() is None
+
+
+def test_codex_git_path_prefix_is_none_on_empty_output(monkeypatch):
+    monkeypatch.setattr(RS.subprocess, "run", _fake_xcode_select("\n"))
+
+    assert RS.codex_git_path_prefix() is None
+
+
+def test_codex_git_path_prefix_is_none_when_no_git_sits_under_the_resolved_dir(
+        tmp_path, monkeypatch):
+    dev_dir = tmp_path / "CommandLineTools"
+    (dev_dir / "usr" / "bin").mkdir(parents=True)
+    monkeypatch.setattr(RS.subprocess, "run", _fake_xcode_select(f"{dev_dir}\n"))
+
+    assert RS.codex_git_path_prefix() is None
+
+
+def test_codex_git_path_prefix_resolves_xcode_select_by_absolute_path(monkeypatch):
+    """Round 1 (both reviewers, blocking): the bare name `xcode-select` resolves
+    through the dispatcher's own inherited PATH, which on this platform puts
+    operator-writable directories (`~/.local/bin`, `/opt/homebrew/bin`) ahead of
+    `/usr/bin` — the same class of bug `kb_audit.py` fixes for `/usr/bin/git`/
+    `/usr/bin/ssh-keygen`. `argv[0]` must be `RS.XCODE_SELECT`'s own absolute
+    path, confirmed inside `_fake_xcode_select` itself on every call above; this
+    test also confirms the constant's own value."""
+    assert RS.XCODE_SELECT == "/usr/bin/xcode-select"
+    captured = []
+    monkeypatch.setattr(RS.subprocess, "run", _fake_xcode_select("\n", captured=captured))
+
+    RS.codex_git_path_prefix()
+
+    assert len(captured) == 1
+
+
+def test_codex_git_path_prefix_runs_under_a_scrubbed_env_with_no_developer_dir(
+        monkeypatch):
+    """Round 1 (both reviewers, blocking): a `DEVELOPER_DIR` set in this
+    process's own inherited environment — which `xcode-select -p` honours, and
+    which `codex_probe.ENV_ALLOW` deliberately keeps off a Codex launch's own
+    environment — must never reach the subprocess's own `env`, and neither must
+    a hostile inherited `PATH`."""
+    monkeypatch.setenv("DEVELOPER_DIR", "/hostile/Xcode.app/Contents/Developer")
+    monkeypatch.setenv("PATH", "/hostile/bin:/usr/bin:/bin")
+    captured = []
+    monkeypatch.setattr(RS.subprocess, "run", _fake_xcode_select("\n", captured=captured))
+
+    RS.codex_git_path_prefix()
+
+    assert len(captured) == 1
+    env = captured[0]["env"]
+    assert "DEVELOPER_DIR" not in env
+    assert env["PATH"] == "/usr/bin:/bin"
+
+
+def test_codex_git_path_prefix_is_none_on_a_timeout(monkeypatch):
+    def boom(argv, **kw):
+        raise subprocess.TimeoutExpired(cmd=argv, timeout=10)
+    monkeypatch.setattr(RS.subprocess, "run", boom)
+
+    assert RS.codex_git_path_prefix() is None
+
+
+# --- CQ·728 round 1: a Codex reviewer launch's PATH gains only `git`, never the
+# whole resolved usr/bin, so no other binary under it moves ahead of /usr/bin ----
+
+def test_create_codex_review_git_path_dir_holds_only_a_git_symlink(tmp_path, monkeypatch):
+    dev_dir = tmp_path / "CommandLineTools"
+    usr_bin = dev_dir / "usr" / "bin"
+    usr_bin.mkdir(parents=True)
+    real_git = usr_bin / "git"
+    real_git.write_text("#!/bin/sh\n")
+    (usr_bin / "python3").write_text("#!/bin/sh\n")
+    monkeypatch.setattr(RS.subprocess, "run", _fake_xcode_select(f"{dev_dir}\n"))
+
+    path_dir = RS.create_codex_review_git_path_dir()
+    try:
+        assert path_dir is not None
+        assert [p.name for p in path_dir.iterdir()] == ["git"]
+        assert (path_dir / "git").is_symlink()
+        assert (path_dir / "git").resolve() == real_git.resolve()
+    finally:
+        RS.remove_codex_review_git_path_dir(path_dir)
+
+
+def test_create_codex_review_git_path_dir_is_none_on_a_failed_resolution(monkeypatch):
+    """Creates nothing on disk when resolution fails — the same fail-open
+    contract `codex_git_path_prefix` keeps."""
+    before = {p.name for p in Path(os.path.realpath(tempfile.gettempdir())).glob(
+        f"{RS.CODEX_REVIEW_GIT_PATH_DIR_PREFIX}*")}
+    monkeypatch.setattr(RS.subprocess, "run", _fake_xcode_select("\n"))
+
+    assert RS.create_codex_review_git_path_dir() is None
+
+    after = {p.name for p in Path(os.path.realpath(tempfile.gettempdir())).glob(
+        f"{RS.CODEX_REVIEW_GIT_PATH_DIR_PREFIX}*")}
+    assert after == before
+
+
+def test_remove_codex_review_git_path_dir_removes_it_and_tolerates_none(tmp_path):
+    path_dir = tmp_path / "git-path-dir"
+    path_dir.mkdir()
+    (path_dir / "git").write_text("#!/bin/sh\n")
+
+    RS.remove_codex_review_git_path_dir(path_dir)
+
+    assert not path_dir.exists()
+    RS.remove_codex_review_git_path_dir(None)  # must not raise
 
 
 # --- epic E33 slice 3: web tools are granted per agent, through `web_tools` -------

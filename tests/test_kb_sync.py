@@ -8,11 +8,13 @@ the bug lived in the seam between git and the index, which a mock would hide.
 """
 from __future__ import annotations
 
+import http.server
 import json
 import os
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from argparse import Namespace
 from pathlib import Path
@@ -22,6 +24,8 @@ import pytest
 import indexer
 import knowledge
 import projects
+import reference_sync as REFSYNC
+import vault_plane
 
 REPO = Path(__file__).resolve().parent.parent
 SCHEMA = REPO / "lib" / "knowledge" / "schema.sql"
@@ -1987,3 +1991,346 @@ def test_kb_sync_verify_only_needs_no_identity(kb_repos, agentctl, monkeypatch):
         raise AssertionError("verify-only asked for the App identity")
     monkeypatch.setattr(agentctl, "_kb_library", no_identity)
     assert agentctl.cmd_kb_sync(_args(verify_only=True)) == 0
+
+
+# --- reference sync: the Library's `/reference/sync` routes (CQ·653) ---------
+
+
+class _FixtureLibrary:
+    """A local HTTP server standing in for the Library's reference-sync
+    routes (library/specs/reference-room-sync-over-the-listener §2).
+    Records every request as `(method, path, body_bytes)`; `repository_
+    answers` and `index_answers` are queues of `(status, body_dict)`
+    consumed in order, falling back to a bare 200 once exhausted."""
+
+    def __init__(self):
+        self.requests = []
+        self.sync_state = {"index_commit": None, "repository_commit": None}
+        self.sync_status = 200
+        self.repository_answers = []
+        self.index_answers = []
+        state = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def _body(self):
+                n = int(self.headers.get("Content-Length", 0))
+                return self.rfile.read(n) if n else b""
+
+            def _send(self, status, body):
+                payload = json.dumps(body).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_GET(self):
+                state.requests.append(("GET", self.path, self._body()))
+                if self.path == "/reference/sync":
+                    if state.sync_status != 200:
+                        self._send(state.sync_status, {"error": "refused"})
+                        return
+                    self._send(200, state.sync_state)
+                    return
+                self._send(404, {"error": "not found"})
+
+            def do_POST(self):
+                body = self._body()
+                state.requests.append(("POST", self.path, body))
+                if self.path == "/reference/sync/repository":
+                    queue = state.repository_answers
+                elif self.path == "/reference/sync/index":
+                    queue = state.index_answers
+                else:
+                    self._send(404, {"error": "not found"})
+                    return
+                status, resp = queue.pop(0) if queue else (200, {"ok": True})
+                self._send(status, resp)
+
+            def log_message(self, *a):
+                pass
+
+        self._srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        self.url = f"http://127.0.0.1:{self._srv.server_port}"
+        threading.Thread(target=self._srv.serve_forever, daemon=True).start()
+
+    def close(self):
+        self._srv.shutdown()
+        self._srv.server_close()
+
+
+@pytest.fixture
+def fixture_library(monkeypatch):
+    srv = _FixtureLibrary()
+    monkeypatch.setattr(vault_plane, "LIBRARY_BASE_URL", srv.url)
+    yield srv
+    srv.close()
+
+
+@pytest.fixture
+def reference_sync_ready(kb_repos, tmp_path, monkeypatch):
+    """Points the reference-sync credential at a real token file, and the
+    dedicated complete clone (`reference_sync.complete_clone_path`) at a
+    bare repo under this test's own `BUILDER_ROOT`, pre-wired with an
+    `origin` remote naming `kb_repos`' own bare origin — the one
+    `library_identity`'s Stub (already wired into `kb_repos`) knows how to
+    translate `kb_merge.push_url()` onto."""
+    monkeypatch.setenv("BUILDER_ROOT", str(tmp_path / "builder-root"))
+    monkeypatch.setenv("LIBRARY_REFERENCE_SYNC_TOKEN_FILE", str(tmp_path / "token"))
+    (tmp_path / "token").write_text("reference-sync-test-token\n")
+
+    clone = REFSYNC.complete_clone_path()
+    clone.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "--quiet", "--bare", str(clone)], check=True)
+    subprocess.run(["git", "-C", str(clone), "remote", "add", "origin",
+                    str(kb_repos.origin)], check=True)
+    return clone
+
+
+def _bundle_summary(raw: bytes, tmp_path, name="probe.bundle") -> str:
+    """`git bundle verify`'s own text for a bundle's raw bytes — names
+    'records a complete history' for a full bundle, and otherwise the
+    prerequisite commits an incremental one needs."""
+    path = tmp_path / name
+    path.write_bytes(raw)
+    r = subprocess.run(["git", "bundle", "verify", str(path)], capture_output=True, text=True)
+    return r.stdout + r.stderr
+
+
+def test_kb_sync_with_no_credential_file_makes_no_reference_sync_request(
+        kb_repos, agentctl, fixture_library, monkeypatch, tmp_path):
+    """The default, single-account install: `LIBRARY_REFERENCE_SYNC_TOKEN_FILE`
+    names a file that does not exist, so `kb sync` must never even read the
+    Library's sync state."""
+    monkeypatch.setenv("LIBRARY_REFERENCE_SYNC_TOKEN_FILE", str(tmp_path / "absent-token"))
+    assert agentctl.cmd_kb_sync(_args(full=True)) == 0
+    assert fixture_library.requests == []
+
+
+def test_kb_sync_sends_a_full_bundle_and_the_index_on_the_first_run(
+        kb_repos, agentctl, fixture_library, reference_sync_ready, tmp_path):
+    assert agentctl.cmd_kb_sync(_args(full=True)) == 0
+
+    methods_paths = [(m, p) for m, p, _ in fixture_library.requests]
+    assert ("GET", "/reference/sync") in methods_paths
+    assert ("POST", "/reference/sync/repository") in methods_paths
+    assert ("POST", "/reference/sync/index") in methods_paths
+
+    repo_body = next(b for m, p, b in fixture_library.requests
+                     if (m, p) == ("POST", "/reference/sync/repository"))
+    assert "records a complete history" in _bundle_summary(repo_body, tmp_path)
+
+    index_body = next(b for m, p, b in fixture_library.requests
+                      if (m, p) == ("POST", "/reference/sync/index"))
+    lines = index_body.decode("utf-8").splitlines()
+    local = agentctl._kb_git("rev-parse", "HEAD").stdout.strip()
+    assert json.loads(lines[0]) == {"commit": local}
+    assert len(lines) == 2  # one seeded doc
+
+
+def test_kb_sync_sends_an_incremental_bundle_once_the_library_has_the_first(
+        kb_repos, agentctl, fixture_library, reference_sync_ready, tmp_path):
+    assert agentctl.cmd_kb_sync(_args(full=True)) == 0
+    first_local = agentctl._kb_git("rev-parse", "HEAD").stdout.strip()
+    # The Library now reports it holds exactly what the first run sent.
+    fixture_library.sync_state = {"index_commit": first_local, "repository_commit": first_local}
+    fixture_library.requests = []
+
+    _write_doc(kb_repos.seed, "arrived", body="New content.")
+    _git(kb_repos.seed, "add", "-A")
+    _git(kb_repos.seed, "commit", "--quiet", "-m", "add arrived")
+    _git(kb_repos.seed, "push", "--quiet", "origin", "main")
+
+    assert agentctl.cmd_kb_sync(_args()) == 0
+    repo_body = next(b for m, p, b in fixture_library.requests
+                     if (m, p) == ("POST", "/reference/sync/repository"))
+    summary = _bundle_summary(repo_body, tmp_path)
+    assert "records a complete history" not in summary
+
+
+def test_kb_sync_sends_nothing_when_the_librarys_commit_already_matches(
+        kb_repos, agentctl, fixture_library, reference_sync_ready):
+    assert agentctl.cmd_kb_sync(_args(full=True)) == 0
+    local = agentctl._kb_git("rev-parse", "HEAD").stdout.strip()
+    fixture_library.sync_state = {"index_commit": local, "repository_commit": local}
+    fixture_library.requests = []
+
+    assert agentctl.cmd_kb_sync(_args(full=True)) == 0
+    posts = [(m, p) for m, p, _ in fixture_library.requests if m == "POST"]
+    assert posts == []
+
+
+def test_kb_sync_retries_once_as_a_full_bundle_on_missing_prerequisite(
+        kb_repos, agentctl, fixture_library, reference_sync_ready, tmp_path):
+    """The prerequisite named must be a commit this clone actually holds —
+    `git bundle create ^<sha>` fails locally otherwise, which is a different
+    refusal from the 409 this test means to drive."""
+    assert agentctl.cmd_kb_sync(_args(full=True)) == 0
+    first_local = agentctl._kb_git("rev-parse", "HEAD").stdout.strip()
+
+    _write_doc(kb_repos.seed, "arrived", body="New content.")
+    _git(kb_repos.seed, "add", "-A")
+    _git(kb_repos.seed, "commit", "--quiet", "-m", "add arrived")
+    _git(kb_repos.seed, "push", "--quiet", "origin", "main")
+
+    fixture_library.sync_state = {"index_commit": None, "repository_commit": first_local}
+    fixture_library.repository_answers = [
+        (409, {"reason": "missing_prerequisite", "repository_commit": first_local})]
+    fixture_library.requests = []
+
+    assert agentctl.cmd_kb_sync(_args()) == 0
+
+    repo_bodies = [b for m, p, b in fixture_library.requests
+                  if (m, p) == ("POST", "/reference/sync/repository")]
+    assert len(repo_bodies) == 2
+    assert "records a complete history" not in _bundle_summary(repo_bodies[0], tmp_path, name="incremental.bundle")
+    assert "records a complete history" in _bundle_summary(repo_bodies[1], tmp_path, name="retry.bundle")
+
+
+def test_kb_sync_reports_a_403_and_does_not_fall_back(
+        kb_repos, agentctl, fixture_library, reference_sync_ready, capsys):
+    fixture_library.sync_status = 403
+    assert agentctl.cmd_kb_sync(_args(full=True)) == 0
+    err = capsys.readouterr().err
+    assert "403" in err
+    assert [(m, p) for m, p, _ in fixture_library.requests] == [("GET", "/reference/sync")]
+
+
+def test_kb_sync_reports_a_404_and_does_not_fall_back(
+        kb_repos, agentctl, fixture_library, reference_sync_ready, capsys):
+    fixture_library.sync_status = 404
+    assert agentctl.cmd_kb_sync(_args(full=True)) == 0
+    err = capsys.readouterr().err
+    assert "404" in err
+    assert [(m, p) for m, p, _ in fixture_library.requests] == [("GET", "/reference/sync")]
+
+
+def test_kb_sync_reference_sync_wiring_reaches_the_complete_clone_and_sends(
+        kb_repos, agentctl, reference_sync_ready, monkeypatch, tmp_path):
+    """A companion to the `fixture_library` tests above that needs no local
+    socket bind: the three HTTP calls are stubbed directly, and everything
+    else — the credential read, the dedicated complete clone's real fetch
+    (through `library_identity`'s Stub), and the real `git bundle` this
+    builds from it — runs for real."""
+    calls = []
+    monkeypatch.setattr(REFSYNC, "get_sync_state",
+                        lambda tok: calls.append(("state", tok)) or
+                        {"index_commit": None, "repository_commit": None})
+    monkeypatch.setattr(REFSYNC, "post_repository_bundle",
+                        lambda tok, raw: calls.append(("repo", tok, raw)) or (200, {}))
+    monkeypatch.setattr(REFSYNC, "post_index",
+                        lambda tok, raw: calls.append(("index", tok, raw)) or (200, {}))
+
+    assert agentctl.cmd_kb_sync(_args(full=True)) == 0
+
+    assert [c[0] for c in calls] == ["state", "repo", "index"]
+    assert calls[0][1] == "reference-sync-test-token"
+    assert "records a complete history" in _bundle_summary(calls[1][2], tmp_path)
+
+
+def test_kb_sync_with_no_credential_file_makes_no_reference_sync_request_wiring(
+        kb_repos, agentctl, monkeypatch, tmp_path):
+    """A companion to the `fixture_library` version above that needs no
+    local socket bind: the default, single-account install must never even
+    read the Library's sync state, let alone send it anything."""
+    monkeypatch.setenv("LIBRARY_REFERENCE_SYNC_TOKEN_FILE", str(tmp_path / "absent-token"))
+
+    def never_called(*a, **k):
+        raise AssertionError("a single-account install must make no reference-sync call")
+    monkeypatch.setattr(REFSYNC, "get_sync_state", never_called)
+    monkeypatch.setattr(REFSYNC, "post_repository_bundle", never_called)
+    monkeypatch.setattr(REFSYNC, "post_index", never_called)
+
+    assert agentctl.cmd_kb_sync(_args(full=True)) == 0
+
+
+def test_kb_sync_reports_a_403_and_does_not_fall_back_wiring(
+        kb_repos, agentctl, reference_sync_ready, monkeypatch, capsys):
+    """A companion to the `fixture_library` version above that needs no
+    local socket bind."""
+    calls = []
+
+    def refused(tok):
+        calls.append(tok)
+        raise REFSYNC.SyncError("403", "refused")
+    monkeypatch.setattr(REFSYNC, "get_sync_state", refused)
+
+    def never_called(*a, **k):
+        raise AssertionError("a 403 must never fall back to another call")
+    monkeypatch.setattr(REFSYNC, "post_repository_bundle", never_called)
+    monkeypatch.setattr(REFSYNC, "post_index", never_called)
+
+    assert agentctl.cmd_kb_sync(_args(full=True)) == 0
+    err = capsys.readouterr().err
+    assert "403" in err
+    assert len(calls) == 1
+
+
+def test_kb_sync_retries_once_as_a_full_bundle_on_missing_prerequisite_wiring(
+        kb_repos, agentctl, reference_sync_ready, monkeypatch, tmp_path):
+    """A companion to the `fixture_library` version above that needs no
+    local socket bind: `create_bundle`'s own `since` argument is recorded on
+    each call, proving the retry is a FULL bundle (`since=None`), not merely
+    a second attempt. The prerequisite named must be a commit this clone
+    actually holds — `git bundle create ^<sha>` fails locally otherwise,
+    which is a different refusal from the 409 this test means to drive."""
+    # The credential file is already in place (`reference_sync_ready`), so
+    # even this first, scene-setting run would otherwise try a real network
+    # call; stub it inert until the real commit this test needs exists.
+    monkeypatch.setattr(REFSYNC, "get_sync_state",
+                        lambda tok: {"index_commit": None, "repository_commit": None})
+    monkeypatch.setattr(REFSYNC, "post_repository_bundle", lambda tok, raw: (200, {}))
+    monkeypatch.setattr(REFSYNC, "post_index", lambda tok, raw: (200, {}))
+    assert agentctl.cmd_kb_sync(_args(full=True)) == 0
+    first_local = agentctl._kb_git("rev-parse", "HEAD").stdout.strip()
+
+    _write_doc(kb_repos.seed, "arrived", body="New content.")
+    _git(kb_repos.seed, "add", "-A")
+    _git(kb_repos.seed, "commit", "--quiet", "-m", "add arrived")
+    _git(kb_repos.seed, "push", "--quiet", "origin", "main")
+
+    sent_since = []
+    real_create_bundle = REFSYNC.create_bundle
+
+    def recording_create_bundle(clone, out, refs, since=None):
+        sent_since.append(since)
+        return real_create_bundle(clone, out, refs, since=since)
+
+    monkeypatch.setattr(REFSYNC, "create_bundle", recording_create_bundle)
+    monkeypatch.setattr(REFSYNC, "get_sync_state",
+                        lambda tok: {"index_commit": None, "repository_commit": first_local})
+    monkeypatch.setattr(REFSYNC, "post_index", lambda tok, raw: (200, {}))
+
+    posts = []
+
+    def fake_post_repository_bundle(tok, raw):
+        posts.append(raw)
+        if len(posts) == 1:
+            return 409, {"reason": "missing_prerequisite", "repository_commit": first_local}
+        return 200, {}
+    monkeypatch.setattr(REFSYNC, "post_repository_bundle", fake_post_repository_bundle)
+
+    assert agentctl.cmd_kb_sync(_args()) == 0
+    assert sent_since == [first_local, None]
+    assert len(posts) == 2
+    assert "records a complete history" in _bundle_summary(posts[1], tmp_path)
+
+
+def test_kb_sync_refuses_to_bundle_from_a_shallow_complete_clone(
+        kb_repos, agentctl, reference_sync_ready, monkeypatch, capsys):
+    """The dedicated complete clone must never be bundled from if it is
+    shallow (library/specs/reference-room-sync-over-the-listener §2: 'A
+    bundle from a shallow clone is refused as bad_bundle'). `fetch_complete`
+    always produces a complete clone here, so the shallow check itself is
+    forced to answer true, standing in for a clone some other means left
+    shallow."""
+    monkeypatch.setattr(REFSYNC, "is_shallow", lambda repo: True)
+
+    def never_called(*a, **k):
+        raise AssertionError("a shallow clone must never be asked about or bundled")
+    monkeypatch.setattr(REFSYNC, "get_sync_state", never_called)
+    monkeypatch.setattr(REFSYNC, "post_repository_bundle", never_called)
+
+    assert agentctl.cmd_kb_sync(_args(full=True)) == 0
+    err = capsys.readouterr().err
+    assert "shallow" in err

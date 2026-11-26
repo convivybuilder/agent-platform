@@ -90,6 +90,92 @@ def fake_pwent():
     return types.SimpleNamespace(pw_dir="/var/empty/reviewers", pw_uid=501, pw_gid=501)
 
 
+# --- CQ·665 follow-up: the registry-reader credential's own fixed path -----
+
+
+def test_registry_token_path_is_the_fixed_installer_delivered_path(review_launch_bin):
+    """Same root-owned-fixed-path reasoning as `KEY_PATH`/`INSTALL_JSON_
+    PATH`: never home-relative, never an environment override. The
+    installer delivers this file separately; this module does not create
+    it — see the module docstring's own account of the real three-account
+    install that found this missing."""
+    assert review_launch_bin.REGISTRY_TOKEN_PATH == \
+        review_launch_bin.Path("/opt/builder/etc/registry-reader-token")
+
+
+# --- issue_01M88B9M7CTPZ8G7Q58301QB2W: the App id and owner reach the gate -
+# --- as read from the install, never a hardcoded constant ------------------
+
+
+def test_build_gate_passes_the_installs_own_app_id_and_owner_to_the_gate(
+        review_launch_bin, tmp_path, monkeypatch):
+    """At main bc66364e6, this built `RL.ProductionGate` with
+    `app_id=RL.APPROVER_APP_ID` (a hardcoded `"0"`) and `owner=OWNER` (a
+    hardcoded `"convivy"`). This fails against that code: neither constant
+    exists any more, and the gate must instead carry exactly what this
+    fixture's own files hold — a numeric id with surrounding whitespace
+    (proving it is stripped) and a synthetic, non-`convivy` organisation."""
+    app_id_path = tmp_path / "approver-app-id"
+    app_id_path.write_text(" 918273 \n")
+    install_json_path = tmp_path / "install.json"
+    install_json_path.write_text(json.dumps({"entities": ["default"], "org": "example-labs"}))
+    monkeypatch.setattr(review_launch_bin, "APPROVER_APP_ID_PATH", app_id_path)
+    monkeypatch.setattr(review_launch_bin, "INSTALL_JSON_PATH", install_json_path)
+
+    gate = review_launch_bin._build_gate()
+
+    assert gate.app_id == "918273"
+    assert gate.owner == "example-labs"
+
+
+def test_build_gate_refuses_naming_the_file_when_the_app_id_file_is_missing(
+        review_launch_bin, tmp_path, monkeypatch):
+    app_id_path = tmp_path / "approver-app-id"  # never created: missing file
+    install_json_path = tmp_path / "install.json"
+    install_json_path.write_text(json.dumps({"entities": ["default"], "org": "example-labs"}))
+    monkeypatch.setattr(review_launch_bin, "APPROVER_APP_ID_PATH", app_id_path)
+    monkeypatch.setattr(review_launch_bin, "INSTALL_JSON_PATH", install_json_path)
+
+    with pytest.raises(review_launch_bin.RL.LaunchRefused) as exc_info:
+        review_launch_bin._build_gate()
+    assert str(app_id_path) in str(exc_info.value)
+
+
+# --- CQ·665: the sudo caller's own account, resolved from SUDO_UID ---------
+
+
+def test_caller_account_resolves_a_valid_sudo_uid(review_launch_bin):
+    seen = []
+
+    def getpwuid(uid):
+        seen.append(uid)
+        return types.SimpleNamespace(pw_name="example-a-agents")
+
+    account = review_launch_bin._caller_account("501", getpwuid=getpwuid)
+
+    assert account == "example-a-agents"
+    assert seen == [501]
+
+
+def test_caller_account_refuses_a_missing_sudo_uid(review_launch_bin):
+    with pytest.raises(review_launch_bin.CallerUnresolved, match="SUDO_UID"):
+        review_launch_bin._caller_account(None, getpwuid=lambda uid: 1 / 0)
+
+
+@pytest.mark.parametrize("bad_sudo_uid", ["", "abc", "-1", "5.0", " 5", "5 "])
+def test_caller_account_refuses_a_non_numeric_sudo_uid(review_launch_bin, bad_sudo_uid):
+    with pytest.raises(review_launch_bin.CallerUnresolved, match="SUDO_UID"):
+        review_launch_bin._caller_account(bad_sudo_uid, getpwuid=lambda uid: 1 / 0)
+
+
+def test_caller_account_refuses_a_sudo_uid_with_no_passwd_entry(review_launch_bin):
+    def getpwuid(uid):
+        raise KeyError(f"getpwuid(): uid not found: {uid}")
+
+    with pytest.raises(review_launch_bin.CallerUnresolved, match="501"):
+        review_launch_bin._caller_account("501", getpwuid=getpwuid)
+
+
 # A fixed, deterministic stand-in for the `reviewers` account's real
 # supplementary groups (round 3 of #732, finding 1) — never the real
 # `os.getgrouplist("reviewers", ...)`, which on a machine with no such

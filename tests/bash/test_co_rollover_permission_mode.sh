@@ -12,9 +12,23 @@
 # CO_ROLLOVER_PERMISSION_MODE, a third prefix assignment alongside
 # CO_ROLLOVER_SUCCESSOR and CO_ROLLOVER_EXEMPT_PID. This file exercises
 # bin/co's own half of that: a known mode reaches claude's own
-# --permission-mode, an unknown or missing one falls back to
-# bypassPermissions (today's fixed behaviour), and a launch with no rollover
-# marker at all is unaffected.
+# --permission-mode, an unknown or missing one falls back to the configured
+# mode (CO_PERMISSION_MODE in the root-owned co-launch.env — the security
+# review, round 2; auto when unconfigured, which
+# test_co_rollover_permission_mode.sh's fixture leaves unset unless a case
+# says otherwise), and a launch with no rollover marker at all is
+# unaffected. test_co_permission_mode_remote_control.sh covers
+# CO_PERMISSION_MODE/CO_REMOTE_CONTROL themselves (defaults, every valid
+# value, and refusal on an invalid one); this file stays about the rollover
+# fallback.
+#
+# The two "falls back to the CONFIGURED mode" cases below need co to ACCEPT
+# a CO_PERMISSION_MODE=acceptEdits file. bin/co's ownership check accepts
+# uid 0 OR the trusted-uid constant, so these rewrite the trusted uid to
+# this test's own uid (co_launch_config_copy's third argument) and write the
+# fixture with tests/bash/lib.sh's co_launch_config_user_fixture, which this
+# test process owns outright — no root needed. Every other case here needs
+# no file at all (missing means auto).
 #
 # `co` is zsh (excluded from the ARCH-082 bash-3.2 contract by lint.sh's
 # shebang filter); bash invoking it here is exactly how a login shell will.
@@ -23,7 +37,6 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=/dev/null
 . "$HERE/lib.sh"
 
-CO="$REPO_ROOT/bin/co"
 PROMPT="/handoff-pickup /x/handoff.md"
 
 # A fake HOME with a real ~/Convivy/knowledge tracking a real bare origin (the
@@ -91,16 +104,34 @@ EOF
 
 # run_co <home> <dir-under-home> [co args...] -> sets RC, CLAUDE_ARGS, CLAUDE_ENV, ERR
 # Honours CO_ROLLOVER_SUCCESSOR and CO_ROLLOVER_PERMISSION_MODE from the
-# caller's environment if set.
+# caller's environment if set. CO_CONFIGURED_PERMISSION_MODE, if set, is
+# written as CO_PERMISSION_MODE into a fresh co-launch.env owned by this
+# test's own uid (co_launch_config_user_fixture), with the co copy's trusted
+# uid rewritten to match — the configured mode the rollover fallback lands
+# on when the captured mode is missing or invalid. Left unset, every case
+# here keeps the unconfigured default (auto), with no fixture file at all,
+# and the trusted uid rewritten to 0 (unused, since there is no file to
+# check).
 run_co() {
     local home=$1 rel=$2; shift 2
-    local call_log env_log kx_log err_log
+    local call_log env_log kx_log err_log config config_dir config_path co_copy trusted_uid
     call_log=$(mktemp); env_log=$(mktemp); kx_log=$(mktemp); err_log=$(mktemp)
+    config=$(co_root_config "$home" "$REPO_ROOT/tests/fixtures/rich_registry.json")
+    config_dir="$home/co-launch-config"
+    config_path="$config_dir/co-launch.env"
+    rm -f "$config_path"
+    trusted_uid=0
+    if [[ -n "${CO_CONFIGURED_PERMISSION_MODE:-}" ]]; then
+        trusted_uid=$(id -u)
+        co_launch_config_user_fixture "$config_dir" "CO_PERMISSION_MODE=${CO_CONFIGURED_PERMISSION_MODE}
+"
+    fi
+    co_copy=$(co_launch_config_copy "$home/stubbin" "$config_path" "$trusted_uid")
     ( cd "$home/$rel" && HOME="$home" PATH="$home/stubbin:$PATH" \
       CLAUDE_CALL_LOG="$call_log" CLAUDE_ENV_LOG="$env_log" KX_CALL_LOG="$kx_log" \
       CO_ROLLOVER_SUCCESSOR="${CO_ROLLOVER_SUCCESSOR:-}" \
       CO_ROLLOVER_PERMISSION_MODE="${CO_ROLLOVER_PERMISSION_MODE:-}" \
-      /bin/zsh "$CO" --root-config "$(co_root_config "$home" "$REPO_ROOT/tests/fixtures/rich_registry.json")" "$@" >/dev/null 2>"$err_log" )
+      /bin/zsh "$co_copy" --root-config "$config" "$@" >/dev/null 2>"$err_log" )
     RC=$?
     CLAUDE_ARGS=$(cat "$call_log")
     CLAUDE_ENV=$(cat "$env_log")
@@ -134,30 +165,46 @@ for mode in default acceptEdits bypassPermissions dontAsk; do
         "marked successor + $mode: claude launches with --permission-mode $mode"
 done
 
-echo "== a missing mode falls back to bypassPermissions (today's behaviour) =="
+echo "== a missing mode falls back to the configured mode (auto, unconfigured) =="
 
 CO_ROLLOVER_SUCCESSOR=1 run_co "$H" Convivy/finch -r "$PROMPT"
 assert_rc 0 "$RC" "marked successor, no mode captured: co -r exits 0"
-assert_eq "bypassPermissions" "$(_permission_mode_value "$CLAUDE_ARGS")" \
-    "marked successor, no mode captured: falls back to bypassPermissions"
+assert_eq "auto" "$(_permission_mode_value "$CLAUDE_ARGS")" \
+    "marked successor, no mode captured: falls back to the configured mode (auto)"
 assert_eq "" "$(echo "$ERR" | grep -F 'invalid permission mode')" \
     "marked successor, no mode captured: no fallback warning for a merely-missing mode"
 
-echo "== an invalid mode falls back to bypassPermissions and says so =="
+echo "== an invalid mode falls back to the configured mode (auto, unconfigured) and says so =="
 
 CO_ROLLOVER_SUCCESSOR=1 CO_ROLLOVER_PERMISSION_MODE="not-a-real-mode" run_co "$H" Convivy/finch -r "$PROMPT"
 assert_rc 0 "$RC" "marked successor + invalid mode: co -r exits 0"
-assert_eq "bypassPermissions" "$(_permission_mode_value "$CLAUDE_ARGS")" \
-    "marked successor + invalid mode: falls back to bypassPermissions"
+assert_eq "auto" "$(_permission_mode_value "$CLAUDE_ARGS")" \
+    "marked successor + invalid mode: falls back to the configured mode (auto)"
 assert_contains "$ERR" "invalid permission mode" \
     "marked successor + invalid mode: the fallback is announced on stderr"
+
+echo "== an invalid mode on a rollover successor falls back to the CONFIGURED mode, not a hardcoded one =="
+
+CO_CONFIGURED_PERMISSION_MODE=acceptEdits CO_ROLLOVER_SUCCESSOR=1 \
+    CO_ROLLOVER_PERMISSION_MODE="not-a-real-mode" run_co "$H" Convivy/finch -r "$PROMPT"
+assert_rc 0 "$RC" "marked successor + invalid mode + configured acceptEdits: co -r exits 0"
+assert_eq "acceptEdits" "$(_permission_mode_value "$CLAUDE_ARGS")" \
+    "marked successor + invalid mode + configured acceptEdits: falls back to the configured mode, not auto"
+
+echo "== a valid predecessor mode wins over the configured mode =="
+
+CO_CONFIGURED_PERMISSION_MODE=acceptEdits CO_ROLLOVER_SUCCESSOR=1 \
+    CO_ROLLOVER_PERMISSION_MODE=plan run_co "$H" Convivy/finch -r "$PROMPT"
+assert_rc 0 "$RC" "marked successor + plan mode + configured acceptEdits: co -r exits 0"
+assert_eq "plan" "$(_permission_mode_value "$CLAUDE_ARGS")" \
+    "marked successor + plan mode + configured acceptEdits: the predecessor's own mode wins"
 
 echo "== a non-rollover launch ignores CO_ROLLOVER_PERMISSION_MODE entirely =="
 
 CO_ROLLOVER_PERMISSION_MODE=plan run_co "$H" Convivy/finch -r "$PROMPT"
 assert_rc 0 "$RC" "unmarked launch + mode set: co -r exits 0"
-assert_eq "bypassPermissions" "$(_permission_mode_value "$CLAUDE_ARGS")" \
-    "unmarked launch + mode set: still launches with the fixed bypassPermissions"
+assert_eq "auto" "$(_permission_mode_value "$CLAUDE_ARGS")" \
+    "unmarked launch + mode set: still launches with the configured mode (auto, unconfigured)"
 assert_eq "" "$CLAUDE_ENV" \
     "unmarked launch + mode set: the marker does not reach claude's environment"
 
@@ -165,8 +212,8 @@ echo "== an ordinary co -r (no markers at all) is unaffected =="
 
 run_co "$H" Convivy/finch -r
 assert_rc 0 "$RC" "ordinary co -r: exits 0"
-assert_eq "bypassPermissions" "$(_permission_mode_value "$CLAUDE_ARGS")" \
-    "ordinary co -r: still launches with bypassPermissions"
+assert_eq "auto" "$(_permission_mode_value "$CLAUDE_ARGS")" \
+    "ordinary co -r: still launches with the configured mode (auto, unconfigured)"
 assert_eq "" "$CLAUDE_ENV" \
     "ordinary co -r: no rollover marker reaches claude's environment"
 

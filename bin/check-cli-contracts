@@ -1,4 +1,4 @@
-#!/usr/bin/env python3.11
+#!/usr/bin/env python3
 """Cross-repo CLI-contract check.
 
 For each shared bin/ tool with known product callers, assert that every
@@ -34,7 +34,12 @@ import re
 import subprocess
 import sys
 from typing import Any
+
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib" / "agent-platform"))
+
+import python_floor  # noqa: E402
+python_floor.ensure_floor("check-cli-contracts", __file__)
+
 import builder_root as BR  # noqa: E402
 import projects  # noqa: E402
 

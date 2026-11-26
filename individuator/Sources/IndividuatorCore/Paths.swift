@@ -20,6 +20,20 @@ public enum IndividuatorPaths {
     /// holds this key itself, root-owned, through `KeyFileStore`.
     public static let softwareKeyFileName = "software-machine-key.p256"
     public static let certificateFileName = "machine-cert.pem"
+    /// The root-held redeemer credential's file name (E15·2 slice S3,
+    /// platform/specs/library-card-client-plan PR 2): the one bearer token
+    /// `POST /tokens/redeem` and `POST /tokens/revoke` present, installed by
+    /// `bin/install-individuator --library-redeemer-token-file` into the
+    /// same root-owned, 0700 directory as the machine key and certificate.
+    public static let redeemerTokenFileName = "library-redeemer-token"
+    /// The daemon's own pending-revocation store's file name
+    /// (issue_01M7M3FSQ7GA3GQV6RCM864FRC): every card `end_run_cards`
+    /// dropped locally without the Library's confirmation, each with its
+    /// own failure reason and the time it was recorded, never the card's
+    /// secret — a root-owned, 0600 sibling of the redeemer token in the
+    /// same key directory, retried at daemon start-up and at the start of
+    /// every later `end_run_cards`.
+    public static let pendingRevocationsFileName = "pending-revocations.json"
 
     /// The root-owned configuration `IndividuatorRootConfig` reads (CQ·447
     /// slice 3): the Bosun host name and address, the Library root CA path,
@@ -50,4 +64,12 @@ public enum IndividuatorPaths {
     /// real access control being the peer-uid check against the root-owned
     /// account map at `accept()` time, not this directory's mode.
     public static let defaultForwardingSocketPath = URL(fileURLWithPath: "/var/db/individuator-daemon/forward.sock")
+
+    /// The Unix socket the root daemon listens on for the Deck-to-Keel wire
+    /// (CQ·688; platform/contracts/deck-keel-wire): a sibling of
+    /// `defaultDaemonSocketPath` and `defaultForwardingSocketPath`, same
+    /// directory, same mode — this endpoint serves every account on the
+    /// machine (the contract's stage-one no-account-boundary precondition),
+    /// never only the forwarding socket's own admitted-accounts set.
+    public static let defaultKeelSocketPath = URL(fileURLWithPath: "/var/db/individuator-daemon/keel.sock")
 }

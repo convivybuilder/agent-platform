@@ -7,7 +7,8 @@
 
     <!-- Threshold alerts on cost/quality + code-health (ARCH-112). Fires 07:50,
          after the scorecards (07:30/07:35) and the code-health harvest (07:45)
-         that writes health.json. Edge-triggered: posts only on change. -->
+         that records the code-health report in the Archives, which this job
+         reads. Edge-triggered: posts only on change. -->
     <!-- Deploy-pinned per platform/decisions/0059 rule 1
          (issue_01M19RRWSS9ETR09N9M2BJPA0Q): a timer firing unattended is
          production USE of metric-alerts, not someone working on it, so this reads

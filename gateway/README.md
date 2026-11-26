@@ -5,6 +5,31 @@ non-Anthropic providers. This deployment runs it as the launchd job
 `com.convivy.llm-gateway`, and its agents route `co -m deepseek` and the `scout` agent's
 DeepSeek lane through it.
 
+## Enabled providers
+
+`gateway/config.yaml` defines Anthropic and OpenAI model groups only. Every other
+provider — DeepSeek, Moonshot, Xiaomi, Z.ai — is disabled on a fresh install and stays
+disabled until the operator enables it by name. Each disabled provider's model groups,
+pricing and routing aliases live in their own `gateway/providers/<name>.yaml` fragment,
+unused until enabled.
+
+On every start, before it execs LiteLLM, `gateway/llm-gateway-run.sh` runs
+`gateway/render_config.py` to merge the base config with whichever fragment the
+model-providers record (at the fixed path `/opt/builder/config/model-providers`, written
+by the enable/disable command) names, into `active-config.yaml` in the pinned directory —
+the file LiteLLM actually reads. A disabled provider's fragment is never read, so its
+model groups and any fallback naming them are absent from what starts; a fallback that
+would otherwise reach a disabled provider's group is dropped rather than left to fail at
+request time. A render failure (a malformed record, an unparseable fragment, or a record
+naming a provider with no fragment) refuses to start (exit 78) rather than falling back to
+the unrendered base, which would start on a fuller configuration than the record enables.
+
+**Enabling a provider takes effect only after `install.sh` runs and the gateway restarts.**
+On an install that needs DeepSeek or Moonshot, enable the provider before that restart —
+the live gateway keeps running on whatever it last rendered until it restarts, so an
+install without the enable step first still starts without the provider the operator meant
+to add.
+
 ## Configuration directory
 
 `LLM_GATEWAY_CONFIG_DIR` names the directory that holds `llm-gateway.env` and
@@ -134,6 +159,12 @@ or point `LLM_GATEWAY_CONSUMERS_FILE` at another file. Consumer names must be un
 and so must entry names. The mint refuses a malformed declaration before it sends any
 request.
 
+An item may also declare a budget cap as `max_budget` (US dollars, a positive number)
+and `budget_duration` (a LiteLLM duration string, e.g. `"30d"`). The mint passes a
+declared cap to `/key/generate` alongside `metadata.consumer`; a consumer with no cap
+sends neither field. None of this deployment's three consumers is capped — the operator
+sets a cap by editing the declaration.
+
 Run the mint once the proxy is up with its database connected. `/health/readiness` reports
 the database state.
 
@@ -148,12 +179,39 @@ whose `key` field hashes the same as the master key or another entry's, and then
 nothing. It prints each consumer with a sha256 prefix of its key, never the key itself.
 Re-running it mints a new key per consumer and does not revoke the old ones.
 
+To change the cap on a key that is already minted, edit the declaration and run
+`bin/gateway-mint-keys --apply-budgets` instead of re-minting. For each declared
+consumer whose cap is set and whose entry already exists in `litellm-keys.json`, it
+calls `/key/update` with the stored key and the declared cap; it writes nothing to
+`litellm-keys.json` and leaves an uncapped consumer alone.
+
 **Why the file and not the plist (ARCH-342).** Provider keys used to sit in the plist's
 `EnvironmentVariables`. A plist is world-readable by default, `install.sh` copies templates
 over the live one, and `launchctl print` renders every value to anyone who can run it. One
 0600 file that nothing copies is the right home.
 
-To rotate a key, edit the file and restart the daemon. Nothing else reads it.
+To rotate a consumer's key, edit the file and restart the daemon. Nothing else reads it.
+
+## Rotating the master key
+
+`bin/gateway-rotate-master` rotates `LITELLM_MASTER_KEY` once every consumer holds its
+own key (the mint above). It refuses, writing nothing, unless `litellm-keys.json` holds
+at least one entry whose `key` differs from the master key — rotating while a consumer
+still presents the master key would cut it off.
+
+```
+bin/gateway-rotate-master                  # gateway at http://127.0.0.1:4000
+bin/gateway-rotate-master --base-url URL   # any other gateway
+bin/gateway-rotate-master --dry-run        # validate only; writes and restarts nothing
+```
+
+It generates a new key, rewrites only the `LITELLM_MASTER_KEY=` line of `llm-gateway.env`
+(every other line byte for byte, mode 0600), and restarts the gateway with `launchctl
+kickstart`. It then verifies against the running proxy that the old key is refused on an
+admin-only route, the new key is accepted there, and a stored consumer key still
+authenticates on an ordinary route. If any of those checks fails, it restores the previous
+env file, restarts again, and exits non-zero naming which check failed. It never prints a
+key; every key it reports is a sha256 prefix.
 
 ## Deploying a change
 

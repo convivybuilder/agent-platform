@@ -23,17 +23,9 @@ DEFAULT_PER_MODEL_CAP_USD: dict[str, float] = {
 }
 
 
-def load_gateway_prices(config_path: Path) -> dict[str, dict[str, float]]:
-    """Per-token pricing by gateway model-group name (`gateway/config.yaml`'s
-    `model_list[].model_name` — the same names `GATEWAY_MODEL_GROUPS` in
-    bin/agentctl routes `--model` to), read from each entry's pinned
-    `model_info`. An entry with no `model_info` block is skipped — this
-    harness only prices a model it has a pinned rate for, the same "a missing
-    row is refused rather than silently free" rule telemetry.py's own pricing
-    tables carry."""
-    data = yaml.safe_load(Path(config_path).read_text()) or {}
+def _prices_from_model_list(entries) -> dict[str, dict[str, float]]:
     prices: dict[str, dict[str, float]] = {}
-    for entry in data.get("model_list") or []:
+    for entry in entries or []:
         name = entry.get("model_name")
         info = entry.get("model_info") or {}
         if not name or not info.get("input_cost_per_token"):
@@ -44,6 +36,32 @@ def load_gateway_prices(config_path: Path) -> dict[str, dict[str, float]]:
             "cache_read": float(info.get("cache_read_input_token_cost") or in_rate),
             "out": float(info.get("output_cost_per_token") or 0.0),
         }
+    return prices
+
+
+def load_gateway_prices(config_path: Path) -> dict[str, dict[str, float]]:
+    """Per-token pricing by gateway model-group name (`gateway/config.yaml`'s
+    `model_list[].model_name` — the same names `GATEWAY_MODEL_GROUPS` in
+    bin/agentctl routes `--model` to), read from each entry's pinned
+    `model_info`. An entry with no `model_info` block is skipped — this
+    harness only prices a model it has a pinned rate for, the same "a missing
+    row is refused rather than silently free" rule telemetry.py's own pricing
+    tables carry.
+
+    gateway/config.yaml now defines Anthropic and OpenAI model groups only
+    (CQ·670 / E34); every other provider's model groups and pricing live in
+    their own `gateway/providers/<name>.yaml` fragment, a sibling of
+    `config_path`'s directory. This reads every fragment there too, regardless
+    of which provider an install has enabled — the eval harness prices
+    whatever model a replay names, not only what one install's gateway
+    currently serves."""
+    data = yaml.safe_load(Path(config_path).read_text()) or {}
+    prices = _prices_from_model_list(data.get("model_list"))
+    providers_dir = Path(config_path).parent / "providers"
+    if providers_dir.is_dir():
+        for frag_path in sorted(providers_dir.glob("*.yaml")):
+            fragment = yaml.safe_load(frag_path.read_text()) or {}
+            prices.update(_prices_from_model_list(fragment.get("model_list")))
     return prices
 
 

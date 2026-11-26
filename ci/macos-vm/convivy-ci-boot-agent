@@ -1,0 +1,158 @@
+#!/bin/bash
+# ci/macos-vm/convivy-ci-boot-agent — the per-slot boot agent for the CI
+# host's macOS CI VMs (the macOS-CI-in-a-VM runbook in the knowledge base,
+# step 4 (the job loop)). Runs as mac-ci, from a LaunchAgent loaded in
+# mac-ci's own Aqua (GUI) login session — never from the root job loop's
+# LaunchDaemon.
+#
+# Why this is a separate script in a separate session: the root job loop
+# (convivy-ci-job-loop) drives clone, exec, stop, delete and list through
+# tart as mac-ci already, over `sudo -u mac-ci`, and all five work from the
+# daemon. Only `tart run` does not — Virtualization.framework needs the
+# launching user's own GUI security session to reach that user's Secure
+# Enclave host key, and a process started from a root LaunchDaemon has none.
+# The first live boot failed there with "SecKeyCreateRandomKey failed ...
+# errSecInteractionNotAllowed", identically over SSH, and only succeeded
+# from a GUI Terminal. This agent is the one thing that runs `tart run`,
+# from the one place that session exists.
+#
+# NOT installed by this repo. The operator installs a reviewed copy by hand:
+#   sudo install -o root -g wheel -m 0755 convivy-ci-boot-agent \
+#     /usr/local/libexec/convivy-ci/convivy-ci-boot-agent
+# beside convivy-ci-job-loop, and loads it only through the two LaunchAgents
+# beside this file (com.convivy.mac-ci-boot-agent-slot1.plist and -slot2),
+# which run it in mac-ci's own GUI session (LimitLoadToSessionType Aqua).
+#
+# Usage: convivy-ci-boot-agent <slot>     (slot is 1 or 2)
+#
+# Takes exactly one line of input, read from this slot's handover FIFO (see
+# BOOT_FIFO_DIR below): a clone name, matched against ^ci-<slot>-[0-9]+$ and
+# refused — without being echoed anywhere — otherwise. Nothing else ever
+# reaches this script from outside itself: no flags, no paths, no other
+# field on the line.
+#
+# Everything this script runs is root's own copy, through the same PATH the
+# job loop's own t() uses (runbook step 3). Every tool path below is a
+# plain, unconditional assignment, the same convention convivy-ci-job-loop
+# itself follows, for the same reason: nothing here is taken from the
+# launchd session's environment.
+#
+# Must parse under macOS's /bin/bash 3.2.57 (ARCH-082): no declare -A, no
+# mapfile, no ${var,,}.
+
+set -uo pipefail
+
+ID_BIN=/usr/bin/id
+ENV_BIN=/usr/bin/env
+DATE_BIN=/bin/date
+SLEEP_BIN=/bin/sleep
+TART_PATH=/usr/local/libexec/convivy-ci:/usr/bin:/bin:/usr/sbin:/sbin
+BOOT_FIFO_DIR=/var/run/convivy-ci
+# The one group the handover fifo's permissions depend on (mac-ci is its
+# only member) — named here only for the failure message below; this
+# script never chgrps anything itself, that's convivy-ci-job-loop's job.
+BOOT_GROUP=convivy-ci
+
+# log <slot> <step> <outcome> — one line per step, to stdout, which the
+# LaunchAgent routes to this slot's own log under /Library/Logs/convivy-ci/
+# (the root side never reads it).
+log() {
+    printf '[%s] slot=%s step=%s outcome=%s\n' \
+        "$("$DATE_BIN" -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$2" "$3"
+}
+
+# _boot_fifo_path <slot> — matches convivy-ci-job-loop's own
+# _boot_fifo_path exactly; the two scripts share no code, so this is kept in
+# sync by hand on either side of the boundary.
+_boot_fifo_path() {
+    printf '%s/slot%s.boot' "$BOOT_FIFO_DIR" "$1"
+}
+
+# _valid_clone_name <slot> <name> — the one check the handover line must
+# pass: ci-<slot>-<digits>, exactly, with nothing before or after.
+_valid_clone_name() {
+    [[ $2 =~ ^ci-${1}-[0-9]+$ ]]
+}
+
+# _run_tart <clone> — runs in the foreground, exactly the flags
+# _clone_and_boot used to run directly before this split: `tart run <clone>
+# --no-graphics --net-softnet-block=@host,224.0.0.0/4`, through the same
+# root-owned tart path and PATH as the job loop's own t().
+_run_tart() {
+    "$ENV_BIN" PATH="$TART_PATH" tart run "$1" --no-graphics --net-softnet-block=@host,224.0.0.0/4
+}
+
+# _handle_one_boot_request <slot> <fifo> — one read-validate-run cycle:
+# waits for the fifo to exist (created by the job loop at its own startup;
+# /var/run is cleared at boot, so this agent may start first), reads one
+# line, and either refuses it silently or runs it. Always returns 0 — a
+# refusal or a tart exit is not this agent's own failure, so main's loop
+# keeps running either way. A failed open or read sleeps before returning
+# to that loop: the live incident was a fifo whose group this agent could
+# not read (wheel, not mac-ci), so `read ... < "$fifo"` failed on the open
+# itself, and the old `|| return 0` went straight back around the loop with
+# no pause at all, spinning and writing about 800MB of log in ten minutes.
+# bash prints the redirection failure to its own stderr; nothing here needs
+# to repeat it. The invalid-line refusal branch below returns without
+# sleeping — safe because it only runs after a completed read, and the
+# fifo is written once per job, by the root job loop alone, with a name it
+# generated itself, so it cannot repeat faster than jobs run.
+_handle_one_boot_request() {
+    local slot=$1 fifo=$2 name="" rc=0
+
+    while [ ! -p "$fifo" ]; do
+        log "$slot" "wait" "handover fifo not present yet, retrying"
+        "$SLEEP_BIN" 5
+    done
+
+    name=""
+    if ! IFS= read -r name < "$fifo"; then
+        log "$slot" "handover" "failed: could not open or read the handover fifo (check it is group $BOOT_GROUP, mode 0640)"
+        "$SLEEP_BIN" 5
+        return 0
+    fi
+
+    if ! _valid_clone_name "$slot" "$name"; then
+        log "$slot" "handover" "refused: line did not match ^ci-$slot-[0-9]+\$"
+        return 0
+    fi
+
+    log "$slot" "handover" "received clone $name"
+    _run_tart "$name"
+    rc=$?
+    log "$slot" "run" "tart exited $rc"
+    return 0
+}
+
+main() {
+    local slot=${1:-} me="" fifo=""
+
+    case "$slot" in
+        1|2) ;;
+        *)
+            log "${slot:--}" "startup" "refused: slot must be 1 or 2"
+            return 2
+            ;;
+    esac
+
+    me=$("$ID_BIN" -un) || return 2
+    if [ "$me" != "mac-ci" ]; then
+        log "$slot" "startup" "refused: must run as mac-ci, not $me"
+        return 2
+    fi
+
+    fifo=$(_boot_fifo_path "$slot")
+    while :; do
+        _handle_one_boot_request "$slot" "$fifo"
+    done
+}
+
+# Sourceable for its functions alone (the test suite does this) without
+# running the agent itself. The live path never sources this file; it runs
+# as a fresh process under the LaunchAgent.
+if [ "${BASH_SOURCE[0]:-$0}" != "$0" ]; then
+    return 0
+fi
+
+main "$@"
+exit $?

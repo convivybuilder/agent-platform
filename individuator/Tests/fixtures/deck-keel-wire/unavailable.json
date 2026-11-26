@@ -1,0 +1,8 @@
+{
+  "ok": false,
+  "error": {
+    "kind": "unavailable",
+    "message": "the endpoint cannot serve this right now",
+    "detail": {}
+  }
+}

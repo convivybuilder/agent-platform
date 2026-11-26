@@ -9,7 +9,12 @@ from __future__ import annotations
 
 import base64
 import json
+import os
+import re
+import shutil
 import subprocess
+import sys
+import tempfile
 import urllib.error
 from pathlib import Path
 
@@ -21,10 +26,146 @@ TRAILER = "KB-Write: update {ref} {prov} {holder}"
 SCRIBE = ("Applied via `agentctl scribe apply` (ARCH-048/081 cage). "
           "Provenance: {prov}. Guards: target under knowledge root.")
 
+# Every test in this module must never read the operator's own real Library
+# credential (platform/contracts/library-protocol §2.2's
+# `reference.person_save` token) — point `signal_client.TOKEN_FILE` at a path
+# that does not exist, so `fetch_signer_line` fails fast with "unreadable"
+# rather than silently reading a real file, for any test that calls
+# `kb_audit.audit` without its own `fetch_signer` override.
+@pytest.fixture(autouse=True)
+def _no_real_signer_credential(tmp_path, monkeypatch):
+    monkeypatch.setattr(kb_audit.signal_client, "TOKEN_FILE", tmp_path / "no-such-token")
+
+
+# The real git-SSH-signing fixtures below need `ssh-keygen` on PATH, and a git
+# new enough to sign with `gpg.format=ssh` (2.34; https://github.blog/2022-08-10
+# -git-2-37-2-and-friends-now-available/ landed ssh signing in 2.34). The
+# `python` job's `convivy-linux` runner now installs openssh-client before
+# pytest runs (see .github/workflows/ci.yml's "install openssh-client" step),
+# so on CI this should never be missing.
+#
+# A skip exits 0 exactly like a pass, so on a developer machine lacking either
+# piece these tests skip — a slower box, honestly missing the tool, is not
+# this suite's problem to solve — but under CI (`CI=true`, set by GitHub
+# Actions) that same absence must FAIL, or the five tests carrying this PR's
+# whole guarantee (platform/decisions/0104) could go quietly unrun forever
+# behind a green check, exactly the gap this PR's own body flagged.
+_HAS_SSH_KEYGEN = shutil.which("ssh-keygen") is not None
+
+
+def _git_version() -> tuple[int, int] | None:
+    out = subprocess.run(["git", "--version"], capture_output=True, text=True, check=False)
+    m = re.search(r"(\d+)\.(\d+)", out.stdout)
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+_GIT_VERSION = _git_version()
+_GIT_SUPPORTS_SSH_SIGNING = _GIT_VERSION is not None and _GIT_VERSION >= (2, 34)
+
+if not _HAS_SSH_KEYGEN:
+    _SSH_SIGNING_UNAVAILABLE_REASON = "ssh-keygen is not on PATH"
+elif not _GIT_SUPPORTS_SSH_SIGNING:
+    _SSH_SIGNING_UNAVAILABLE_REASON = (
+        f"git supports gpg.format=ssh only from 2.34; found {_GIT_VERSION}")
+else:
+    _SSH_SIGNING_UNAVAILABLE_REASON = None
+
+
+@pytest.fixture
+def _ssh_signing_available():
+    """Skips on a developer machine; fails under CI (see the module comment
+    above `_HAS_SSH_KEYGEN`)."""
+    if _SSH_SIGNING_UNAVAILABLE_REASON is None:
+        return
+    if os.environ.get("CI") == "true":
+        pytest.fail(
+            "real git SSH-signed commit fixtures are unavailable in CI: "
+            f"{_SSH_SIGNING_UNAVAILABLE_REASON} — this must fail rather than "
+            "skip, or the signed-commit guarantee (platform/decisions/0104) "
+            "never actually runs in CI")
+    pytest.skip(_SSH_SIGNING_UNAVAILABLE_REASON)
+
+
+requires_ssh_signing = pytest.mark.usefixtures("_ssh_signing_available")
+
 
 def _git(repo: Path, *a):
     return subprocess.run(["git", "-C", str(repo), *a],
                           capture_output=True, text=True, check=False)
+
+
+# `.git/info/grafts` is deprecated (`git log` itself prints a warning) but not
+# yet removed as of this platform's git (2.54.0 on macOS, 2.55.0 on the CI
+# runner). Checked by BEHAVIOUR, not by version string, since the deprecation
+# notice does not say which future release removes it outright: a grafts
+# entry declaring a commit a root (no parents) either collapses a
+# first-parent walk to just that commit, or it does nothing at all.
+def _grafts_are_honoured() -> bool:
+    with tempfile.TemporaryDirectory() as d:
+        r = Path(d)
+        _git(r, "init", "-q", "--initial-branch=main")
+        _git(r, "config", "user.email", "t@example.com")
+        _git(r, "config", "user.name", "T")
+        (r / "f").write_text("a")
+        _git(r, "add", "-A")
+        _git(r, "commit", "--quiet", "-m", "a")
+        (r / "f").write_text("b")
+        _git(r, "add", "-A")
+        _git(r, "commit", "--quiet", "-m", "b")
+        sha_b = _git(r, "rev-parse", "HEAD").stdout.strip()
+        (r / ".git" / "info" / "grafts").write_text(f"{sha_b}\n")
+        out = _git(r, "log", "--format=%H", "main").stdout.split()
+        return out == [sha_b]
+
+
+_GRAFTS_HONOURED = _grafts_are_honoured()
+
+
+@pytest.fixture
+def _grafts_available():
+    """Skips on a developer machine; fails under CI — same convention as
+    `_ssh_signing_available` above, so a future git that drops `.git/info/
+    grafts` cannot silently stop the grafts half of this guarantee
+    (platform/decisions/0104) from being tested."""
+    if _GRAFTS_HONOURED:
+        return
+    if os.environ.get("CI") == "true":
+        pytest.fail(
+            "this git build no longer honours .git/info/grafts — the "
+            "refs/replace coverage still applies, but the grafts half of "
+            "platform/decisions/0104's threat model is untested on CI")
+    pytest.skip("this git build no longer honours .git/info/grafts")
+
+
+requires_grafts = pytest.mark.usefixtures("_grafts_available")
+
+
+def _ssh_keypair(tmp_path: Path, name: str) -> tuple[Path, str]:
+    """A throwaway ed25519 keypair under `tmp_path`, and its public half as one
+    `<type> <base64>` token (no comment), for building a fixture
+    `allowed_signers` line."""
+    priv = tmp_path / name
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", name, "-f", str(priv)],
+                  check=True, capture_output=True, text=True)
+    kind, b64 = priv.with_suffix(".pub").read_text().split()[:2]
+    return priv, f"{kind} {b64}"
+
+
+@pytest.fixture
+def library_key(tmp_path):
+    """A throwaway keypair standing in for the Library's own commit-signing
+    key, and the one-line `allowed_signers` the fixture signer route serves
+    for it (library-protocol §2.2's `GET /reference/person-saves/signer`)."""
+    priv, pub = _ssh_keypair(tmp_path, "library-key")
+    return {"priv": priv, "line": f'convivy-library namespaces="git" {pub}'}
+
+
+@pytest.fixture
+def other_key(tmp_path):
+    """A second throwaway keypair that is NOT the Library's, for the "signed
+    by any other key" case."""
+    priv, _pub = _ssh_keypair(tmp_path, "other-key")
+    return {"priv": priv}
 
 
 @pytest.fixture
@@ -63,14 +204,23 @@ def _path_for(subject: str, prov: str = "") -> str:
 
 
 def _commit(repo: Path, subject: str, body_tmpl: str = "", *, prov: str = "",
-            holder: str = "run-1", ref: str | None = None):
+            holder: str = "run-1", ref: str | None = None, key_path: Path | None = None):
+    """`key_path`, when given, signs the commit with git's SSH format under
+    that key — standing in for a commit the Library signed (library-protocol
+    §2.2). `None` (every caller but the signing tests) makes a plain,
+    unsigned commit, as before."""
     rel = _path_for(subject, prov)
     f = repo / rel
     f.parent.mkdir(parents=True, exist_ok=True)
     f.write_text(subject)
     body = body_tmpl.format(prov=prov, holder=holder, ref=ref or rel) if body_tmpl else ""
+    full_message = f"{subject}\n\n{body}" if body else subject
     _git(repo, "add", "-A")
-    _git(repo, "commit", "--quiet", "-m", f"{subject}\n\n{body}" if body else subject)
+    if key_path is not None:
+        _git(repo, "-c", "gpg.format=ssh", "-c", f"user.signingkey={key_path}",
+             "commit", "--quiet", "-S", "-m", full_message)
+    else:
+        _git(repo, "commit", "--quiet", "-m", full_message)
     return rel
 
 
@@ -373,21 +523,36 @@ def test_a_historical_steward_or_keel_write_still_reads_as_sanctioned(repo, prov
 PERSON = TRAILER + "\nKB-Person: {person}"
 
 
-def _person_commit(repo, subject, body):
+def _person_commit(repo, subject, body, *, key_path: Path | None = None):
+    """`key_path`, when given, signs the commit with git's SSH format under
+    that key — standing in for a commit the Library signed (library-protocol
+    §2.2). `None` (the forgery tests below) makes a plain, unsigned commit."""
     rel = _path_for(subject)
     (repo / rel).parent.mkdir(parents=True, exist_ok=True)
     (repo / rel).write_text(subject)
     _git(repo, "add", "-A")
-    _git(repo, "commit", "--quiet", "-m",
-         f"{subject}\n\n" + body.format(ref=rel, prov="person", holder="operator-example-com"))
+    full_message = (f"{subject}\n\n" +
+                    body.format(ref=rel, prov="person", holder="operator-example-com"))
+    if key_path is not None:
+        _git(repo, "-c", "gpg.format=ssh", "-c", f"user.signingkey={key_path}",
+             "commit", "--quiet", "-S", "-m", full_message)
+    else:
+        _git(repo, "commit", "--quiet", "-m", full_message)
     return rel
 
 
-def test_a_person_write_with_its_person_line_is_attested_and_names_who(repo):
+@requires_ssh_signing
+def test_a_person_write_with_its_person_line_is_attested_and_names_who(repo, library_key):
+    """A `KB-Person:` commit is attested only once it is also Library-signed
+    (platform/decisions/0104) — the fixture now signs it with the Library's
+    own test key and serves that key's line as the fixture signer route."""
     _person_commit(repo, "typed in the editor",
-                   PERSON.replace("{person}", "operator@example.com"))
-    res = kb_audit.audit(since="30.days", ref="main", root=repo)
+                   PERSON.replace("{person}", "operator@example.com"),
+                   key_path=library_key["priv"])
+    res = kb_audit.audit(since="30.days", ref="main", root=repo,
+                        fetch_signer=lambda: (library_key["line"], None))
     assert res["unsigned"] == []
+    assert res["not_isolated"] == []
     assert [c["subject"] for c in res["attested"]] == ["typed in the editor"]
     assert res["attested"][0]["person"] == "operator@example.com"
     assert "person=operator@example.com" in kb_audit.render(res)
@@ -417,18 +582,29 @@ def test_a_person_claim_without_a_well_formed_person_line_is_a_bypass(repo, body
     assert "KB-Person" in res["unsigned"][0]["why"]
 
 
-def test_only_a_person_commit_carries_a_person(repo):
-    _commit(repo, "agent word", TRAILER + "\nKB-Person: operator@example.com", prov="in-session")
-    res = kb_audit.audit(since="30.days", ref="main", root=repo)
+@requires_ssh_signing
+def test_only_a_person_commit_carries_a_person(repo, library_key):
+    """A stray `KB-Person:` line still gets its signature checked, whatever
+    provenance the commit claims (`audit` triggers on the line, not on the
+    claim) — so this fixture has to be Library-signed too, to isolate what
+    the test is actually about: that the PARSED `person` FIELD stays gated on
+    provenance `person`, independent of signing."""
+    _commit(repo, "agent word", TRAILER + "\nKB-Person: operator@example.com", prov="in-session",
+            key_path=library_key["priv"])
+    res = kb_audit.audit(since="30.days", ref="main", root=repo,
+                        fetch_signer=lambda: (library_key["line"], None))
     assert res["unsigned"] == []
     assert [c["subject"] for c in res["attested"]] == ["agent word"]
     assert not res["attested"][0].get("person")
     assert "person=" not in kb_audit.render(res)
 
 
-def test_the_report_says_claim_not_fact(repo):
-    _person_commit(repo, "typed", PERSON.replace("{person}", "operator@example.com"))
-    text = kb_audit.render(kb_audit.audit(since="30.days", ref="main", root=repo))
+@requires_ssh_signing
+def test_the_report_says_claim_not_fact(repo, library_key):
+    _person_commit(repo, "typed", PERSON.replace("{person}", "operator@example.com"),
+                   key_path=library_key["priv"])
+    text = kb_audit.render(kb_audit.audit(since="30.days", ref="main", root=repo,
+                                          fetch_signer=lambda: (library_key["line"], None)))
     assert "claim" in text and "these reached main" not in text
 
 
@@ -437,6 +613,816 @@ def test_an_in_session_commit_is_unaffected_by_the_person_check(repo):
     res = kb_audit.audit(since="30.days", ref="main", root=repo)
     assert res["unsigned"] == []
     assert [c["subject"] for c in res["attested"]] == ["plain in-session"]
+
+
+# --- `KB-Person:` counts only on a commit the Library signed (0104) ----------
+#
+# A `KB-Person:` commit that passes every corroboration check above still
+# only claims a person wrote it. These five show the audit verifies that
+# claim against a real git SSH signature, checked against what the Library's
+# own fixture signer route serves — never a copy this test suite could
+# tamper with on its own.
+
+PERSON_WITH_BOUNDARY_NONE = PERSON + "\nKB-Person-Boundary: none"
+
+
+@requires_ssh_signing
+def test_a_library_signed_person_commit_is_accepted(repo, library_key):
+    _person_commit(repo, "a Library-signed save",
+                   PERSON.replace("{person}", "person@example.test"),
+                   key_path=library_key["priv"])
+    res = kb_audit.audit(since="30.days", ref="main", root=repo,
+                        fetch_signer=lambda: (library_key["line"], None))
+    assert res["unsigned"] == []
+    assert res["not_isolated"] == []
+    assert res["person_unjudged"] is None
+
+
+@requires_ssh_signing
+def test_an_unsigned_person_commit_is_flagged(repo, library_key):
+    _person_commit(repo, "typed, never signed",
+                   PERSON.replace("{person}", "person@example.test"))
+    res = kb_audit.audit(since="30.days", ref="main", root=repo,
+                        fetch_signer=lambda: (library_key["line"], None))
+    assert [c["subject"] for c in res["unsigned"]] == ["typed, never signed"]
+    assert "signature is not the Library's" in res["unsigned"][0]["why"]
+    assert not res["unsigned"][0].get("unjudged")
+
+
+@requires_ssh_signing
+def test_a_person_commit_signed_by_another_key_is_flagged(repo, library_key, other_key):
+    _person_commit(repo, "typed, wrong key",
+                   PERSON.replace("{person}", "person@example.test"),
+                   key_path=other_key["priv"])
+    res = kb_audit.audit(since="30.days", ref="main", root=repo,
+                        fetch_signer=lambda: (library_key["line"], None))
+    assert [c["subject"] for c in res["unsigned"]] == ["typed, wrong key"]
+    assert "signature is not the Library's" in res["unsigned"][0]["why"]
+
+
+@requires_ssh_signing
+def test_a_signed_commit_with_boundary_none_is_reported_not_isolated(repo, library_key):
+    _person_commit(repo, "signed, no account boundary",
+                   PERSON_WITH_BOUNDARY_NONE.replace("{person}", "person@example.test"),
+                   key_path=library_key["priv"])
+    res = kb_audit.audit(since="30.days", ref="main", root=repo,
+                        fetch_signer=lambda: (library_key["line"], None))
+    assert res["unsigned"] == [], "a validly signed commit is not a bypass"
+    assert [c["subject"] for c in res["not_isolated"]] == ["signed, no account boundary"]
+    assert "NOT ISOLATED" in kb_audit.render(res)
+
+
+@requires_ssh_signing
+def test_verify_person_commit_pins_gpg_ssh_program_against_a_hijacked_verifier(
+        repo, library_key, other_key):
+    """A git config this call did not pass through its own `-c` flags — the
+    knowledge checkout's own `.git/config`, writable by any process running
+    as the operator — can set `gpg.ssh.program` to a script that reports
+    every signature good. `_verify_person_commit` must pin that key too, or
+    `git verify-commit`'s exit code reflects the hijacked program's answer
+    rather than a real check against the Library's signer (platform/
+    decisions/0104's threat model; reviewer, PR 1157 round 1). The commit
+    here is signed by `other_key`, never the Library's — a hijacked verifier
+    that always says "good" must not let it through."""
+    _person_commit(repo, "typed, wrong key, hijacked verifier",
+                   PERSON.replace("{person}", "person@example.test"),
+                   key_path=other_key["priv"])
+    # Set after the commit is made and signed with the real `ssh-keygen` —
+    # `gpg.ssh.program` governs signing too, and the fake below only answers
+    # a verify call, so setting it any earlier would break the fixture's own
+    # commit rather than exercise what this test is about.
+    fake_verifier = repo / "fake-ssh-keygen.sh"
+    fake_verifier.write_text(
+        "#!/bin/bash\n"
+        'echo \'Good "git" signature for a-fake-principal with ED25519 key '
+        "SHA256:fake trusted fully'\n"
+        "exit 0\n")
+    fake_verifier.chmod(0o755)
+    _git(repo, "config", "gpg.ssh.program", str(fake_verifier))
+    res = kb_audit.audit(since="30.days", ref="main", root=repo,
+                        fetch_signer=lambda: (library_key["line"], None))
+    assert [c["subject"] for c in res["unsigned"]] == [
+        "typed, wrong key, hijacked verifier"], (
+        "a hijacked gpg.ssh.program must not let an unapproved key verify")
+
+
+@requires_ssh_signing
+def test_verify_person_commit_pins_ssh_keygen_by_absolute_path_against_a_hijacked_path(
+        repo, library_key, other_key, tmp_path, monkeypatch):
+    """`gpg.ssh.program=ssh-keygen` (round 1) pins which CONFIG VALUE git
+    reads, not which BINARY that bare name resolves to: git looks it up on
+    `PATH` the same way `execvp` does. The weekly job's own `launchd/
+    com.convivy.weekly-kb-audit.plist` puts `~/.local/bin` and
+    `/opt/homebrew/bin` ahead of `/usr/bin` on `PATH`, both writable by any
+    process running as the operator — platform/decisions/0104's own threat
+    model (reviewer + security-reviewer, PR 1157 round 2). `SSH_KEYGEN` must
+    be pinned by absolute path, or a program named `ssh-keygen` placed ahead
+    of the real one on `PATH` decides every commit's verdict. The commit
+    here is signed by `other_key`, never the Library's; a hijacked `PATH`
+    that always says "good" must not let it through."""
+    _person_commit(repo, "typed, wrong key, hijacked PATH",
+                   PERSON.replace("{person}", "person@example.test"),
+                   key_path=other_key["priv"])
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    fake_keygen = fake_bin / "ssh-keygen"
+    fake_keygen.write_text(
+        "#!/bin/bash\n"
+        'echo \'Good "git" signature for convivy-library with ED25519 key '
+        "SHA256:fake trusted fully'\n"
+        "exit 0\n")
+    fake_keygen.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
+    res = kb_audit.audit(since="30.days", ref="main", root=repo,
+                        fetch_signer=lambda: (library_key["line"], None))
+    assert [c["subject"] for c in res["unsigned"]] == [
+        "typed, wrong key, hijacked PATH"], (
+        "an ssh-keygen placed ahead on PATH must not let an unapproved key verify")
+
+
+@requires_ssh_signing
+def test_verify_person_commit_pins_git_by_absolute_path_against_a_hijacked_path(
+        repo, library_key, other_key, tmp_path, monkeypatch):
+    """The `git` run itself is resolved through the same `PATH` the
+    `ssh-keygen` pin above closes: a `git` placed ahead of the real one
+    would decide `verify-commit`'s result no matter which `-c` flags this
+    call carries, since those flags are only ever interpreted by whichever
+    binary that name resolves to (reviewer's own framing: "A git placed
+    first on PATH could print a good-signature result for any commit"; PR
+    1157 round 2). The fake below passes every other subcommand through to
+    the real `/usr/bin/git` — `_git()`'s other calls (`log`, `show`) stay
+    correct either way, since this PR pins only the verify-commit call — and
+    fakes just `verify-commit`, mirroring the realistic attack: one that
+    stays quiet everywhere else so it goes unnoticed."""
+    _person_commit(repo, "typed, wrong key, hijacked git on PATH",
+                   PERSON.replace("{person}", "person@example.test"),
+                   key_path=other_key["priv"])
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    fake_git = fake_bin / "git"
+    fake_git.write_text(
+        "#!/bin/bash\n"
+        'for arg in "$@"; do\n'
+        '  if [ "$arg" = "verify-commit" ]; then\n'
+        "    echo 'Good \"git\" signature for convivy-library with ED25519 key "
+        "SHA256:fake trusted fully'\n"
+        "    exit 0\n"
+        "  fi\n"
+        "done\n"
+        'exec /usr/bin/git "$@"\n')
+    fake_git.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
+    res = kb_audit.audit(since="30.days", ref="main", root=repo,
+                        fetch_signer=lambda: (library_key["line"], None))
+    assert [c["subject"] for c in res["unsigned"]] == [
+        "typed, wrong key, hijacked git on PATH"], (
+        "a git placed ahead on PATH must not let an unapproved key verify")
+
+
+@requires_ssh_signing
+@pytest.mark.skipif(sys.platform != "darwin",
+                    reason="DEVELOPER_DIR only redirects /usr/bin/git's Command Line "
+                           "Tools dispatch stub, which exists only on macOS")
+def test_verify_person_commit_scrubs_developer_dir_against_a_hijacked_dispatch(
+        repo, library_key, other_key, tmp_path, monkeypatch):
+    """`GIT`'s absolute-path pin names `/usr/bin/git`, but on macOS that path is
+    itself the Command Line Tools dispatch STUB: it hands off to `xcrun git`,
+    which runs whichever actual binary sits under the directory `DEVELOPER_DIR`
+    names. A process running as the operator can set `DEVELOPER_DIR` for every
+    launchd job with `launchctl setenv`, no root needed — the same threat model
+    as the PATH-hijack tests above (platform/decisions/0104; reviewer +
+    security-reviewer, PR 1157 round 3). The fake developer directory below
+    makes `xcrun git ...` run a planted binary that always reports a good
+    signature; `_verify_person_commit` must still reject the commit, which is
+    signed by `other_key`, never the Library's, because its scrubbed
+    environment carries no `DEVELOPER_DIR` for the real `/usr/bin/git` stub to
+    read."""
+    _person_commit(repo, "typed, wrong key, hijacked DEVELOPER_DIR",
+                   PERSON.replace("{person}", "person@example.test"),
+                   key_path=other_key["priv"])
+    fake_dev = tmp_path / "fake-developer-dir"
+    fake_bin = fake_dev / "usr" / "bin"
+    fake_bin.mkdir(parents=True)
+    fake_xcrun = fake_bin / "xcrun"
+    fake_xcrun.write_text(
+        "#!/bin/bash\n"
+        'tool="$1"; shift\n'
+        'exec "$(dirname "$0")/fake-$tool" "$@"\n')
+    fake_xcrun.chmod(0o755)
+    # Fakes only `verify-commit`, mirroring the realistic attack (same
+    # shape as the PATH-hijack `fake_git` above): `audit()`'s own `log` and
+    # `show` calls also run `/usr/bin/git`, so they also dispatch through
+    # this fake while `DEVELOPER_DIR` is set, and must still reach the real
+    # binary to produce real history for `audit()` to walk. `env -u
+    # DEVELOPER_DIR` on the forwarding call breaks what would otherwise be
+    # infinite recursion back into this same stub.
+    fake_git = fake_bin / "fake-git"
+    fake_git.write_text(
+        "#!/bin/bash\n"
+        'for arg in "$@"; do\n'
+        '  if [ "$arg" = "verify-commit" ]; then\n'
+        "    echo 'Good \"git\" signature for convivy-library with ED25519 key "
+        "SHA256:fake trusted fully'\n"
+        "    exit 0\n"
+        "  fi\n"
+        "done\n"
+        'exec env -u DEVELOPER_DIR /usr/bin/git "$@"\n')
+    fake_git.chmod(0o755)
+    monkeypatch.setenv("DEVELOPER_DIR", str(fake_dev))
+    res = kb_audit.audit(since="30.days", ref="main", root=repo,
+                        fetch_signer=lambda: (library_key["line"], None))
+    assert [c["subject"] for c in res["unsigned"]] == [
+        "typed, wrong key, hijacked DEVELOPER_DIR"], (
+        "DEVELOPER_DIR must not let a hijacked dispatch stub report a forged signature")
+
+
+@requires_ssh_signing
+def test_verify_person_commit_ignores_a_git_config_env_override(
+        repo, library_key, other_key, tmp_path, monkeypatch):
+    """`GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_0`/`GIT_CONFIG_VALUE_0` set
+    `gpg.ssh.program` from the environment, without touching any config file —
+    confirmed by hand that command-line `-c` still outranks it, but
+    `_verify_person_commit`'s scrubbed environment means this call never sees
+    the override in the first place, so the outcome does not rest on that
+    precedence rule continuing to hold. The commit is signed by `other_key`,
+    never the Library's; a hijacked `gpg.ssh.program` that always says "good"
+    must not let it through."""
+    _person_commit(repo, "typed, wrong key, GIT_CONFIG env override",
+                   PERSON.replace("{person}", "person@example.test"),
+                   key_path=other_key["priv"])
+    fake_verifier = tmp_path / "fake-ssh-keygen.sh"
+    fake_verifier.write_text(
+        "#!/bin/bash\n"
+        'echo \'Good "git" signature for convivy-library with ED25519 key '
+        "SHA256:fake trusted fully'\n"
+        "exit 0\n")
+    fake_verifier.chmod(0o755)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "gpg.ssh.program")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", str(fake_verifier))
+    res = kb_audit.audit(since="30.days", ref="main", root=repo,
+                        fetch_signer=lambda: (library_key["line"], None))
+    assert [c["subject"] for c in res["unsigned"]] == [
+        "typed, wrong key, GIT_CONFIG env override"], (
+        "a GIT_CONFIG_* environment override must not let an unapproved key verify")
+
+
+@requires_ssh_signing
+def test_verify_person_commit_pins_gpg_ssh_revocation_file_against_a_hijacked_local_config(
+        repo, library_key):
+    """`gpg.ssh.revocationFile` is read from the knowledge checkout's own
+    `.git/config`, writable by any process running as the operator. A value
+    there naming a file that lists the Library's own real key makes
+    `ssh-keygen` report that key revoked, turning a genuinely Library-signed
+    commit's signature from verified to unverified — a good signature
+    misread as bad, which pages the operator with a false "bypass" every
+    week (reviewer + security-reviewer, PR 1157 round 4). `_verify_person_
+    commit` must pin this key too, or a repo-config value decides the
+    outcome instead of a real signature check."""
+    _person_commit(repo, "a Library-signed save, revocation file hijacked",
+                   PERSON.replace("{person}", "person@example.test"),
+                   key_path=library_key["priv"])
+    revocation_file = repo / "fake-revocation-list"
+    revocation_file.write_text(library_key["priv"].with_suffix(".pub").read_text())
+    _git(repo, "config", "gpg.ssh.revocationFile", str(revocation_file))
+    res = kb_audit.audit(since="30.days", ref="main", root=repo,
+                        fetch_signer=lambda: (library_key["line"], None))
+    assert res["unsigned"] == [], (
+        "a repo-config gpg.ssh.revocationFile must not turn a genuine Library "
+        "signature into a false bypass")
+
+
+@requires_ssh_signing
+def test_verify_person_commit_pins_gpg_min_trust_level_against_a_hijacked_local_config(
+        repo, library_key):
+    """`gpg.minTrustLevel` is read from the same operator-writable
+    `.git/config`. `gpg.ssh.allowedSignersFile` grants at most `fully`
+    trust (git-config(1)); a repo-config value raising the required level
+    past that (`ultimate`) makes a genuinely Library-signed commit's
+    signature read as unverified — the same false-"bypass" failure as the
+    `gpg.ssh.revocationFile` case above, through a different key (reviewer
+    + security-reviewer, PR 1157 round 4)."""
+    _person_commit(repo, "a Library-signed save, min trust level hijacked",
+                   PERSON.replace("{person}", "person@example.test"),
+                   key_path=library_key["priv"])
+    _git(repo, "config", "gpg.minTrustLevel", "ultimate")
+    res = kb_audit.audit(since="30.days", ref="main", root=repo,
+                        fetch_signer=lambda: (library_key["line"], None))
+    assert res["unsigned"] == [], (
+        "a repo-config gpg.minTrustLevel must not turn a genuine Library "
+        "signature into a false bypass")
+
+
+@requires_ssh_signing
+def test_a_replace_ref_cannot_swap_a_forged_person_commit_for_a_genuine_one(
+        repo, library_key):
+    """`refs/replace/<sha>` is a local-only rewrite: every git command that
+    reads a given sha — `log`, `show`, `verify-commit` alike — reads
+    whichever commit the replace ref names instead, transparently, unless
+    replacement is disabled. A process running as the operator can write one
+    in the knowledge checkout's own `.git/refs/replace/`, pointing a forged,
+    unsigned `KB-Person:` commit's sha at any commit the Library genuinely
+    signed anywhere in history (it need not be a person commit itself) — the
+    forged commit's own real subject, files and signature are then never
+    read at all. Confirmed by hand: without `GIT_NO_REPLACE_OBJECTS`,
+    `verify-commit` on the forged sha reports the GENUINE commit's good
+    signature (platform/decisions/0104; reviewer + security-reviewer, PR
+    1157 round 5)."""
+    _person_commit(repo, "forged save", PERSON.replace("{person}", "person@example.test"))
+    forged_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    # A commit the Library genuinely signed, built on a side branch so
+    # main's tip stays at the forged commit above, then the branch is
+    # dropped — its object stays in the store with no ref reaching it,
+    # exactly as a real `refs/replace` target would.
+    _git(repo, "checkout", "-q", "-b", "side", "HEAD~1")
+    _person_commit(repo, "a genuine Library-signed save",
+                   PERSON.replace("{person}", "person@example.test"),
+                   key_path=library_key["priv"])
+    genuine_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    _git(repo, "checkout", "-q", "main")
+    _git(repo, "branch", "-q", "-D", "side")
+
+    _git(repo, "replace", forged_sha, genuine_sha)
+
+    res = kb_audit.audit(since="30.days", ref="main", root=repo,
+                        fetch_signer=lambda: (library_key["line"], None))
+    forged = next(c for c in res["commits"] if c["full_sha"] == forged_sha)
+    assert forged["subject"] == "forged save", (
+        "a refs/replace entry must not make this sha read as a different "
+        "commit's subject")
+    assert forged["path"] == "unsigned", (
+        "a refs/replace entry must not let a forged, unsigned KB-Person "
+        "commit read as the genuine commit it points at")
+
+
+@requires_ssh_signing
+@requires_grafts
+def test_a_grafts_entry_cannot_hide_a_forged_person_commit_from_the_walk(
+        repo, library_key):
+    """`.git/info/grafts` overrides a commit's recorded PARENT for every git
+    command that reads it, unless `GIT_GRAFT_FILE` disables it — deprecated
+    but still honoured by this platform's git (see `_grafts_are_honoured`
+    above); neither `--no-replace-objects` nor `-c core.graftFile=/dev/null`
+    neutralises it, only `GIT_GRAFT_FILE` does, the same finding
+    `kb_merge.py`'s `_git` already acted on. A process running as the
+    operator can write a grafts line overriding the knowledge checkout's own
+    main tip to skip straight over a forged, unsigned `KB-Person:` commit to
+    its real grandparent — `audit()`'s first-parent `log` walk would then
+    never enumerate the forged commit at all, so it is not misclassified, it
+    is simply never read (platform/decisions/0104; reviewer +
+    security-reviewer, PR 1157 round 5)."""
+    _person_commit(repo, "forged save, grafted away",
+                   PERSON.replace("{person}", "person@example.test"))
+    forged_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    seed_sha = _git(repo, "rev-parse", "HEAD~1").stdout.strip()
+    _commit(repo, "legit next write", TRAILER, prov="generated", holder="run-legit")
+    tip_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    (repo / ".git" / "info").mkdir(parents=True, exist_ok=True)
+    (repo / ".git" / "info" / "grafts").write_text(f"{tip_sha} {seed_sha}\n")
+
+    res = kb_audit.audit(since="30.days", ref="main", root=repo,
+                        fetch_signer=lambda: (library_key["line"], None))
+    forged = next((c for c in res["commits"] if c["full_sha"] == forged_sha), None)
+    assert forged is not None, (
+        "a .git/info/grafts entry must not make the first-parent walk skip "
+        "over a forged KB-Person commit entirely")
+    assert forged["path"] == "unsigned"
+
+
+@requires_ssh_signing
+def test_a_library_signed_person_commit_is_still_accepted_with_no_replacement(
+        repo, library_key):
+    """Regression check for the `GIT_NO_REPLACE_OBJECTS`/`GIT_GRAFT_FILE`
+    pins above: an ordinary Library-signed commit, with no `refs/replace`
+    or `.git/info/grafts` entry anywhere near it, must still be accepted —
+    the two new environment pins must close the forgery gap without
+    breaking the plain, unmanipulated path every earlier round depends on."""
+    _person_commit(repo, "a plain Library-signed save",
+                   PERSON.replace("{person}", "person@example.test"),
+                   key_path=library_key["priv"])
+    res = kb_audit.audit(since="30.days", ref="main", root=repo,
+                        fetch_signer=lambda: (library_key["line"], None))
+    assert res["unsigned"] == []
+    assert res["not_isolated"] == []
+    assert res["person_unjudged"] is None
+
+
+# --- the local checkout's own object store is not trusted either (round 6) --
+#
+# Neither of the two tests below needs a replace ref or a grafts entry: both
+# rewrite `.git` by a mechanism `GIT_NO_REPLACE_OBJECTS`/`GIT_GRAFT_FILE`
+# does not touch at all (module docstring, "NEITHER A REPLACE REF NOR A
+# GRAFT IS EVEN NEEDED").
+
+
+@requires_ssh_signing
+def test_a_substituted_loose_object_cannot_swap_a_forged_person_commit_for_a_genuine_one(
+        repo, library_key):
+    """A loose object is addressed by the path its own sha spells out, and no
+    ordinary git read checks that the bytes stored there actually hash to
+    that path. Overwriting the object file named by a forged, unsigned
+    `KB-Person:` commit's own sha with a genuinely Library-signed commit's
+    bytes must not let the forged commit read as judged, let alone clean —
+    `_repo_integrity_problem`'s `git fsck --full` must catch the mismatch
+    before a single commit is classified (reviewer, PR 1157 round 6)."""
+    _person_commit(repo, "forged save, loose object substituted",
+                   PERSON.replace("{person}", "person@example.test"))
+    forged_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    # A commit the Library genuinely signed, built on a side branch so main's
+    # tip stays at the forged commit above — same shape as the replace-ref
+    # test, just read a different way below.
+    _git(repo, "checkout", "-q", "-b", "side", "HEAD~1")
+    _person_commit(repo, "a genuine Library-signed save",
+                   PERSON.replace("{person}", "person@example.test"),
+                   key_path=library_key["priv"])
+    genuine_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    _git(repo, "checkout", "-q", "main")
+    _git(repo, "branch", "-q", "-D", "side")
+
+    forged_path = repo / ".git" / "objects" / forged_sha[:2] / forged_sha[2:]
+    genuine_path = repo / ".git" / "objects" / genuine_sha[:2] / genuine_sha[2:]
+    forged_path.chmod(0o644)  # loose objects are mode 0444; cp onto it needs +w first
+    forged_path.write_bytes(genuine_path.read_bytes())
+
+    res = kb_audit.audit(since="30.days", ref="main", root=repo,
+                        fetch_signer=lambda: (library_key["line"], None))
+    assert res.get("error"), (
+        "a loose object substituted under a forged commit's own sha must make "
+        "the audit unjudged, never read as accepted")
+
+
+def test_a_shallow_marker_cannot_hide_a_forged_person_commit_from_the_walk(repo):
+    """`.git/shallow` names a commit as the boundary of history; every
+    traversal, not only a real shallow clone, then treats that commit as
+    having no parents at all — hiding a forged, unsigned `KB-Person:`
+    commit beneath it from `audit()`'s first-parent walk, the same effect as
+    the grafts attack but through a mechanism `GIT_GRAFT_FILE` does not
+    affect (reviewer, PR 1157 round 6)."""
+    _person_commit(repo, "forged save, hidden by a shallow marker",
+                   PERSON.replace("{person}", "person@example.test"))
+    _commit(repo, "legit next write", TRAILER, prov="generated", holder="run-legit")
+    tip_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    (repo / ".git" / "shallow").write_text(f"{tip_sha}\n")
+
+    res = kb_audit.audit(since="30.days", ref="main", root=repo)
+    assert res.get("error"), (
+        "a .git/shallow entry that can hide a commit from the first-parent "
+        "walk must make the audit unjudged, never read as clean")
+
+
+@requires_ssh_signing
+def test_the_integrity_guard_still_accepts_a_genuine_signed_commit_in_an_untampered_repo(
+        repo, library_key):
+    """Non-regression check for the two tests above: `_repo_integrity_problem`
+    must find nothing wrong with a plain, unmanipulated checkout, or every
+    real audit run would read as unjudged rather than clean."""
+    _person_commit(repo, "a plain Library-signed save, nothing tampered",
+                   PERSON.replace("{person}", "person@example.test"),
+                   key_path=library_key["priv"])
+    res = kb_audit.audit(since="30.days", ref="main", root=repo,
+                        fetch_signer=lambda: (library_key["line"], None))
+    assert res.get("error") is None
+    assert res["unsigned"] == []
+    assert res["not_isolated"] == []
+    assert res["person_unjudged"] is None
+
+
+# --- `log`/`show` must read the same repository `_repo_integrity_problem`
+# judged, not whatever this process's own environment points at (round 7) --
+#
+# `_repo_integrity_problem`'s `fsck --full` always runs under
+# `_VERIFY_COMMIT_ENV`, scoped to `root`. Through round 6, `audit()`'s own
+# `log`/`show` calls instead ran under this process's own inherited
+# environment (plus the two no-replace overrides) — so an environment
+# variable set for the weekly job (`launchctl setenv`, no root needed) could
+# make them read a different repository or object store than the one the
+# integrity guard had just certified clean.
+
+
+def test_an_inherited_git_dir_cannot_redirect_log_and_show_to_a_different_repository(
+        repo, tmp_path, monkeypatch):
+    """`GIT_DIR`, confirmed by hand, overrides `git -C <path>`'s own
+    repository choice outright for any call that does not pin an
+    environment built from nothing: `git -C <real-repo> log ...` under an
+    inherited `GIT_DIR` pointed elsewhere reads the OTHER repository, not
+    the one `-C` named. A process running as the operator can set it for
+    the weekly job's environment the same way the module docstring's
+    `DEVELOPER_DIR` finding already relies on, pointing it at a wholly
+    separate repository carrying a commit built to the forged commit's own
+    sha — the same raw-loose-object placement `fsck --full` is built to
+    catch (round 6), just relocated outside `root` entirely, where
+    `_repo_integrity_problem` never looks. (`GIT_OBJECT_DIRECTORY` and
+    `GIT_ALTERNATE_OBJECT_DIRECTORIES`, the two variables security-reviewer
+    named for this same finding, were tried by hand in the same shape — a
+    loose object shadowing a correct loose or packed primary, and an empty
+    primary pointed at a fully populated external directory — and none of
+    those reproduced it: both variables are consulted only when the
+    primary lookup itself comes up empty, which `_repo_integrity_problem`'s
+    own "missing object" failure already catches regardless of this round,
+    so no test for them is included here; `_VERIFY_COMMIT_ENV` still
+    excludes both, as defense in depth.)"""
+    _person_commit(repo, "forged save, GIT_DIR redirected",
+                   PERSON.replace("{person}", "person@example.test"))
+    forged_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    # A decoy repository the operator-level attacker fully controls,
+    # entirely separate from `repo`'s own `.git` — `_repo_integrity_
+    # problem`'s calls never target this path; only a `log`/`show` call
+    # that inherits this process's own environment would. Built as a copy
+    # of `repo` so every ancestor the walk needs is already present, then
+    # the forged commit's own loose object is overwritten in the COPY with
+    # a commit built elsewhere, mirroring round 6's technique but relocated
+    # outside `repo` rather than applied to `repo`'s own store.
+    decoy = tmp_path / "decoy"
+    shutil.copytree(repo / ".git", decoy / ".git")
+    _git(decoy, "checkout", "-q", "-b", "fabricated")
+    (decoy / _path_for("a fabricated commit")).parent.mkdir(parents=True, exist_ok=True)
+    (decoy / _path_for("a fabricated commit")).write_text("a fabricated commit")
+    _git(decoy, "add", "-A")
+    _git(decoy, "commit", "--quiet", "-m", "a fabricated commit")
+    fabricated_sha = _git(decoy, "rev-parse", "HEAD").stdout.strip()
+
+    forged_path = decoy / ".git" / "objects" / forged_sha[:2] / forged_sha[2:]
+    fabricated_path = decoy / ".git" / "objects" / fabricated_sha[:2] / fabricated_sha[2:]
+    forged_path.chmod(0o644)  # loose objects are mode 0444; overwriting needs +w first
+    forged_path.write_bytes(fabricated_path.read_bytes())
+
+    monkeypatch.setenv("GIT_DIR", str(decoy / ".git"))
+    res = kb_audit.audit(since="30.days", ref="main", root=repo)
+    forged = next(c for c in res["commits"] if c["full_sha"] == forged_sha)
+    assert forged["subject"] == "forged save, GIT_DIR redirected", (
+        "an inherited GIT_DIR must not make log/show read a different "
+        "repository's commit as this sha's own")
+    assert forged["path"] == "unsigned", (
+        "an inherited GIT_DIR must not let a forged, unsigned KB-Person "
+        "commit read as whatever commit the redirected repository substituted")
+
+
+@requires_ssh_signing
+def test_a_git_ahead_on_path_is_never_run_by_log_or_show(
+        repo, tmp_path, monkeypatch, library_key):
+    """Round 7 made `log`/`show` default to `git_bin=GIT`, the same pin
+    `_verify_person_commit`'s `verify-commit` call already carried through
+    `test_verify_person_commit_pins_git_by_absolute_path_against_a_hijacked_
+    path` above, but nothing exercised it for `log`/`show` themselves: a
+    later change back to a bare `"git"` there would pass every existing
+    test, since `_verify_person_commit` and `_repo_integrity_problem` were
+    already pinned before round 7 and so could not catch a regression
+    scoped to just these two calls. The fake `git` below never forwards to
+    the real binary and exits non-zero, so if `log` or `show` resolved it
+    through `PATH` the walk would fail outright; it must never run at all,
+    and the KB-Person commit below must still be read and judged clean."""
+    _person_commit(repo, "a plain Library-signed save, nothing tampered",
+                   PERSON.replace("{person}", "person@example.test"),
+                   key_path=library_key["priv"])
+    marker = tmp_path / "fake-git-ran"
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    fake_git = fake_bin / "git"
+    fake_git.write_text(
+        "#!/bin/bash\n"
+        f"echo ran >> {marker}\n"
+        "exit 1\n")
+    fake_git.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
+
+    res = kb_audit.audit(since="30.days", ref="main", root=repo,
+                        fetch_signer=lambda: (library_key["line"], None))
+
+    assert not marker.exists(), (
+        "log/show must resolve git by the pinned absolute path, never a "
+        "git placed ahead of it on PATH")
+    assert res.get("error") is None
+    assert res["unsigned"] == []
+    assert res["person_unjudged"] is None
+
+
+def test_a_missing_ssh_keygen_binary_is_unjudged_and_not_clean(repo, tmp_path, monkeypatch):
+    """Never a `PATH` fallback when the pinned absolute path itself turns out
+    to be missing or not executable: every pending `KB-Person:` commit must
+    read the same way a signer-route failure does — not cleared, not a
+    proven forgery, never clean — and the signer route must not even be
+    read, since nothing could verify against it anyway. `SSH_KEYGEN` has no
+    role outside signature verification, so this stays scoped to the
+    `KB-Person:` commits actually pending, unlike `GIT` below."""
+    def _must_not_fetch():
+        raise AssertionError("fetch_signer must not run when the verifier binary is missing")
+    _person_commit(repo, "typed", PERSON.replace("{person}", "person@example.test"))
+    monkeypatch.setattr(kb_audit, "SSH_KEYGEN", str(tmp_path / "no-such-binary"))
+    res = kb_audit.audit(since="30.days", ref="main", root=repo, fetch_signer=_must_not_fetch)
+    assert res["unsigned"], "a missing verifier binary must not read as a clean window"
+    assert res["unsigned"][0]["unjudged"] is True
+    assert "missing or not executable" in res["unsigned"][0]["why"]
+    assert res["person_unjudged"]["count"] == 1
+
+
+def test_a_missing_git_binary_makes_the_whole_audit_unjudged_not_just_person_commits(
+        repo, tmp_path, monkeypatch):
+    """`_repo_integrity_problem` needs `GIT` to run `rev-parse`/`fsck --full`
+    before a single commit is read, so a missing or non-executable `GIT`
+    must make the ENTIRE audit unjudged, not only its `KB-Person:` commits —
+    the same generalisation the loose-object and shallow-marker guards make
+    (reviewer, PR 1157 round 6). The signer route must not even be read,
+    since `audit` returns before building a commit list at all."""
+    def _must_not_fetch():
+        raise AssertionError("fetch_signer must not run when the verifier binary is missing")
+    _person_commit(repo, "typed", PERSON.replace("{person}", "person@example.test"))
+    monkeypatch.setattr(kb_audit, "GIT", str(tmp_path / "no-such-binary"))
+    res = kb_audit.audit(since="30.days", ref="main", root=repo, fetch_signer=_must_not_fetch)
+    assert res.get("error"), "a missing GIT binary must not read as a clean window"
+    assert "missing or not executable" in res["error"]
+
+
+@pytest.mark.parametrize("reason", [
+    "the credential at /tmp/fake/no-such-token is unreadable (FileNotFoundError)",
+    "the Library answered HTTP 503 for /reference/person-saves/signer",
+    "the Library's answer at /reference/person-saves/signer was not a JSON object",
+])
+def test_each_signer_route_failure_is_unjudged_and_not_clean(repo, reason):
+    """Every one of the three failure shapes `fetch_signer_line` reports — no
+    credential, a non-200 answer, a malformed body — must read the same way
+    downstream: not cleared, not a proven forgery, and never clean. Needs no
+    real signing key: the commit is never actually verified."""
+    _person_commit(repo, "typed", PERSON.replace("{person}", "person@example.test"))
+    res = kb_audit.audit(since="30.days", ref="main", root=repo,
+                        fetch_signer=lambda: (None, reason))
+    assert res["unsigned"], "a signer-route failure must not read as a clean window"
+    assert res["unsigned"][0]["unjudged"] is True
+    assert reason in res["unsigned"][0]["why"]
+    assert res["person_unjudged"] == {"count": 1, "reason": reason}
+    text = kb_audit.render(res)
+    assert "COULD NOT JUDGE PERSON COMMITS" in text
+    assert "UNVERIFIED" in text
+
+
+def test_unjudged_person_commits_exit_3_not_clean(agentctl, repo, monkeypatch):
+    """The same not-clean outcome, read the way the scheduled job reads it:
+    through `agentctl kb audit`'s own exit code, which `bin/launch-weekly-kb-
+    audit` treats as clean only at 0 (see that script's own exit-code table)."""
+    from argparse import Namespace
+    monkeypatch.setattr(agentctl, "KNOWLEDGE_ROOT", repo)
+    monkeypatch.setattr(kb_audit.signal_client, "TOKEN_FILE", repo / "no-such-token")
+    _person_commit(repo, "typed", PERSON.replace("{person}", "person@example.test"))
+    assert agentctl.cmd_kb_audit(Namespace(since="30.days", ref="main", json=False)) == 3
+
+
+# --- `fetch_signer_line` itself (library-protocol §2.2) ----------------------
+#
+# The real, network-facing function `audit` calls by default. Exercised here
+# against a fake signer route (a stubbed `urlopen`) and a fixture credential
+# file — never the real Library.
+
+class _FakeSignerResponse:
+    def __init__(self, status: int, body: bytes):
+        self.status = status
+        self._body = body
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def test_fetch_signer_line_with_no_credential_file_is_unreadable(tmp_path, monkeypatch):
+    monkeypatch.setattr(kb_audit.signal_client, "TOKEN_FILE", tmp_path / "missing-token")
+    line, reason = kb_audit.fetch_signer_line()
+    assert line is None and reason
+
+
+def test_fetch_signer_line_with_an_empty_credential_file_is_unreadable(tmp_path, monkeypatch):
+    token = tmp_path / "token"
+    token.write_text("   \n")
+    monkeypatch.setattr(kb_audit.signal_client, "TOKEN_FILE", token)
+    line, reason = kb_audit.fetch_signer_line()
+    assert line is None and reason
+
+
+def test_fetch_signer_line_on_a_non_200_answer_is_unreadable(tmp_path, monkeypatch):
+    token = tmp_path / "token"
+    token.write_text("secret")
+    monkeypatch.setattr(kb_audit.signal_client, "TOKEN_FILE", token)
+
+    def fake_urlopen(req, timeout=None):
+        raise urllib.error.HTTPError(req.full_url, 503, "Service Unavailable", {}, None)
+
+    monkeypatch.setattr(kb_audit.urllib.request, "urlopen", fake_urlopen)
+    line, reason = kb_audit.fetch_signer_line()
+    assert line is None
+    assert "503" in reason
+
+
+def test_fetch_signer_line_on_a_malformed_body_is_unreadable(tmp_path, monkeypatch):
+    token = tmp_path / "token"
+    token.write_text("secret")
+    monkeypatch.setattr(kb_audit.signal_client, "TOKEN_FILE", token)
+    monkeypatch.setattr(kb_audit.urllib.request, "urlopen",
+                        lambda req, timeout=None: _FakeSignerResponse(200, b"not json"))
+    line, reason = kb_audit.fetch_signer_line()
+    assert line is None and reason
+
+
+def test_fetch_signer_line_rejects_a_body_with_no_allowed_signers_key(tmp_path, monkeypatch):
+    token = tmp_path / "token"
+    token.write_text("secret")
+    monkeypatch.setattr(kb_audit.signal_client, "TOKEN_FILE", token)
+    monkeypatch.setattr(kb_audit.urllib.request, "urlopen",
+                        lambda req, timeout=None: _FakeSignerResponse(200, b"{}"))
+    line, reason = kb_audit.fetch_signer_line()
+    assert line is None and reason
+
+
+def test_fetch_signer_line_rejects_a_line_with_the_wrong_principal(tmp_path, monkeypatch):
+    token = tmp_path / "token"
+    token.write_text("secret")
+    monkeypatch.setattr(kb_audit.signal_client, "TOKEN_FILE", token)
+    body = json.dumps({"allowed_signers": 'someone-else namespaces="git" ssh-ed25519 AAAA'})
+    monkeypatch.setattr(kb_audit.urllib.request, "urlopen",
+                        lambda req, timeout=None: _FakeSignerResponse(200, body.encode()))
+    line, reason = kb_audit.fetch_signer_line()
+    assert line is None and reason
+
+
+def test_fetch_signer_line_accepts_a_valid_line(tmp_path, monkeypatch):
+    token = tmp_path / "token"
+    token.write_text("secret")
+    monkeypatch.setattr(kb_audit.signal_client, "TOKEN_FILE", token)
+    good_line = 'convivy-library namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA'
+    body = json.dumps({"allowed_signers": good_line})
+    monkeypatch.setattr(kb_audit.urllib.request, "urlopen",
+                        lambda req, timeout=None: _FakeSignerResponse(200, body.encode()))
+    line, reason = kb_audit.fetch_signer_line()
+    assert line == good_line and reason is None
+
+
+def test_fetch_signer_line_uses_the_fixed_address_not_library_base_url(tmp_path, monkeypatch):
+    """`LIBRARY_BASE_URL` repoints every ordinary Library read
+    (`vault_plane.library_url`) and is readable AND settable by the same
+    operator-account process that runs the audit. The signer line decides
+    whether a `KB-Person:` commit's signature is accepted, so it must come
+    from `vault_plane.fixed_library_url`, which ignores that variable — the
+    same read `bin/agentctl`'s `_library_get` makes for the same reason
+    (platform/decisions/0104, reviewer + security-reviewer, PR 1157 round 1).
+    `monkeypatch.setattr` on the module constant stands in for the variable
+    having been set before this process started, the same way
+    `tests/test_vault_plane.py`'s own fixtures do."""
+    token = tmp_path / "token"
+    token.write_text("secret")
+    monkeypatch.setattr(kb_audit.signal_client, "TOKEN_FILE", token)
+    monkeypatch.setattr(kb_audit.vault_plane, "LIBRARY_BASE_URL",
+                        "http://attacker.example:9999")
+    good_line = 'convivy-library namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA'
+    body = json.dumps({"allowed_signers": good_line})
+    seen = {}
+
+    def fake_urlopen(req, timeout=None):
+        seen["url"] = req.full_url
+        return _FakeSignerResponse(200, body.encode())
+
+    monkeypatch.setattr(kb_audit.urllib.request, "urlopen", fake_urlopen)
+    line, reason = kb_audit.fetch_signer_line()
+    assert line == good_line and reason is None
+    assert seen["url"] == kb_audit.vault_plane.fixed_library_url(kb_audit.SIGNER_PATH)
+    assert "attacker.example" not in seen["url"]
+
+
+@pytest.mark.parametrize("bad_line", [
+    pytest.param(
+        f'{kb_audit._SIGNER_LINE_PREFIX}AAAA\n'
+        f'{kb_audit._SIGNER_LINE_PREFIX}CCCC',
+        id="embedded-newline-second-signer-line"),
+    pytest.param(f'{kb_audit._SIGNER_LINE_PREFIX}AAAA\r', id="trailing-carriage-return"),
+    pytest.param(f'{kb_audit._SIGNER_LINE_PREFIX}AAAA cert-authority', id="extra-option"),
+    pytest.param(
+        f'{kb_audit._SIGNER_LINE_PREFIX}AAAA\n'
+        'another-principal namespaces="git" ssh-ed25519 DDDD',
+        id="second-principal"),
+    pytest.param(f'{kb_audit._SIGNER_LINE_PREFIX}AAA$$$', id="non-base64-key"),
+])
+def test_fetch_signer_line_rejects_anything_but_exactly_one_well_formed_line(
+        tmp_path, monkeypatch, bad_line):
+    """Each of these still starts with `_SIGNER_LINE_PREFIX`, so the old
+    prefix-only check (`str.startswith`) accepted every one of them and would
+    have written the value verbatim into the allowed-signers file git trusts
+    — admitting a second principal or key (reviewer + security-reviewer, PR
+    1157 round 1). Only a value matching the line in full, with nothing
+    before or after the base64 key, may pass."""
+    token = tmp_path / "token"
+    token.write_text("secret")
+    monkeypatch.setattr(kb_audit.signal_client, "TOKEN_FILE", token)
+    body = json.dumps({"allowed_signers": bad_line})
+    monkeypatch.setattr(kb_audit.urllib.request, "urlopen",
+                        lambda req, timeout=None: _FakeSignerResponse(200, body.encode()))
+    line, reason = kb_audit.fetch_signer_line()
+    assert line is None
+    assert reason
 
 
 # --- the report --------------------------------------------------------------

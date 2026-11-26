@@ -1,4 +1,4 @@
-#!/usr/bin/env python3.11
+#!/usr/bin/env python3
 """Is every launchd service serving code from `main`, with nothing uncommitted
 that it could actually execute?
 
@@ -148,8 +148,14 @@ import shutil
 import subprocess
 import sys
 from typing import Any
+
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib" / "agent-platform"))
+
+import python_floor  # noqa: E402
+python_floor.ensure_floor("check-serving-checkouts", __file__)
+
 import builder_root as BR  # noqa: E402
+import projects  # noqa: E402
 
 CONVIVY_ROOT = BR.root()
 LAUNCH_AGENTS = pathlib.Path.home() / "Library" / "LaunchAgents"
@@ -892,7 +898,8 @@ def main(argv: list[str] | None = None) -> int:
             f"are running — not what merged, not what `main` says, what is "
             f"literally on disk here.{paths_block}\n\n"
             f"Fix:\n\n"
-            f"```\ncd {repo_dir}\ngit status\ngit switch main && git pull --ff-only\n```\n\n"
+            f"```\ncd {repo_dir}\ngit status\ngit switch main && "
+            f"agentctl git -R {projects.repo_github_slug(repo_dir.name)} pull --ff-only\n```\n\n"
             f"If there is work in progress here, move it to a worktree first — "
             f"a live-serving checkout is not a place for feature work.\n\n"
             f"This check reads git metadata only (branch name, changed paths) "

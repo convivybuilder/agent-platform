@@ -441,15 +441,17 @@ def _read_state(session_name: str) -> str | None:
 #     alternative would treat a message that happened to wrap as never having
 #     landed.
 #
-#   * The box itself is delimited by a bare horizontal rule immediately above
-#     and below it — a captured line that, stripped of styling, is nothing but
-#     `─` — with the status footer directly beneath the lower one. Exactly two
-#     such lines appeared in every capture taken this session; the welcome
-#     banner draws similar rules, but always as part of a longer styled line,
-#     never alone on one. `_parse_input_box` takes the BOTTOM-MOST pair for
-#     the same reason `picker_render`'s scans take the bottom-most match:
-#     the box is the bottom-most thing tmux draws, so anything above it that
-#     looks like a rule is transcript the model wrote.
+#   * The box itself is delimited by a horizontal rule immediately above and
+#     below it — a captured line that, stripped of styling, is nothing but
+#     `─`, OR, on a `co` session, the top one carrying the session's own name
+#     as a single-word label (observed on Claude Code 2.1.322, CQ-683: see
+#     `_BOX_BORDER`) — with the status footer directly beneath the lower one.
+#     Exactly two such lines appeared in every capture taken this session; the
+#     welcome banner draws similar rules, but always as part of a longer
+#     styled line, never alone on one. `_parse_input_box` takes the
+#     BOTTOM-MOST pair for the same reason `picker_render`'s scans take the
+#     bottom-most match: the box is the bottom-most thing tmux draws, so
+#     anything above it that looks like a rule is transcript the model wrote.
 #
 # DEGRADATION MATCHES THE REST OF THE MODULE. A version below the floor, a
 # failed capture, or a screen with no rule-bracketed region are the same answer —
@@ -492,9 +494,22 @@ _GHOST_SGR_PARAM = "2"
 _INPUT_SGR = re.compile(r"\x1b\[[0-9;]*m")
 
 # A captured line that is nothing but the box-drawing rule, once styling is
-# stripped. The welcome banner uses the same glyph but never alone on a line;
-# the input box's own top and bottom rules do, every time observed.
-_BOX_BORDER = re.compile(r"^─+$")
+# stripped — bare dashes, or a run of `─`, a space, ONE label, a space, then a
+# run of `─`, and nothing else on the row. The welcome banner uses the same
+# glyph but never alone on a line; the input box's own top and bottom rules
+# do, every time observed.
+#
+# THE LABEL. Observed live on three `co` panes on Claude Code 2.1.322
+# (CQ-683, issue_01M7672SRP2D2P7NQPC6QWCKJ9): a `co` session's top border
+# carries its own session name — `──────────── Harbor ─` — while the bottom
+# border stayed bare. The bare-only pattern this replaced matched row 5 (the
+# bottom rule) and not row 3 (the labelled top), so every read returned None.
+# The label is RESTRICTED TO A SINGLE TOKEN (`[^\s─]+`, no internal space, no
+# `─`) so this cannot also match the history-recall divider's two-word label
+# (`─── History 1/1 ────…`) — that row must keep failing this match, which is
+# what `_history_recall_drawn` depends on to tell a recall apart from an
+# ordinary box. See `test_a_history_recall_defeats_the_box_parser`.
+_BOX_BORDER = re.compile(r"^─+(?: [^\s─]+ ─+)?$")
 
 # The colours the TUI draws those two rules in, and checking one is a GUARD
 # rather than decoration. The shape alone is forgeable: pane content is partly
@@ -725,7 +740,7 @@ def _log_box_unavailable_once(reason: str) -> None:
         f"verb that checks it is taking its unavailable-box fallback: {reason}.")
 
 
-def _read_input_box(pane_id: str) -> str | None:
+def _read_input_box(pane_id: str, claude_pid: int | None = None) -> str | None:
     """The live input box's non-ghost text, or `None` when unavailable.
 
     Mirrors `picker_render.read`'s shape and its degradation: a version this
@@ -735,11 +750,37 @@ def _read_input_box(pane_id: str) -> str | None:
     one of those three also logs via `_log_box_unavailable_once` — see the
     section note above this function for why that is once per process rather
     than once per read.
+
+    A CO-SHAPED PANE NEEDS A SECOND VERSION SOURCE. `pane_current_command`
+    reports the pane's FOREGROUND process, which is claude's own launching
+    shell rather than claude itself whenever claude shares that shell's
+    process group instead of replacing it — every `co` session, where the
+    launcher starts `zsh` and claude runs as an ordinary child of it.
+    `pane_current_command` there reads `zsh` on every installed build, which
+    is agent-platform issue_01M7672SRP2D2P7NQPC6QWCKJ9: the merge-notice
+    delivery job's first pass read `zsh` for every `co` pane it checked and
+    took the unavailable-box fallback for all of them, delivering nothing.
+    When `pane_current_command` does not itself parse as a version, the
+    version is read instead off the executable of the one claude process
+    serving the pane (`TT.claude_executable_version`), found via
+    `TT.claude_pid_for_pane_id` — the same `claude_pids_for_pane` walk
+    `resolve_pane` already uses, not a second one.
+
+    *claude_pid*, given by a caller that already resolved it (`resolve_pane`,
+    whose `claude_pid` the merge-notice delivery pass already holds), skips
+    that rediscovery. Every other caller leaves it `None` and pays for it.
     """
-    version = TT.run(
+    reported = TT.run(
         ["tmux", "display-message", "-p", "-t", pane_id, "#{pane_current_command}"])
-    version = (version or "").strip()
-    parsed = _version_tuple(version)
+    reported = (reported or "").strip()
+    parsed = _version_tuple(reported)
+    if parsed is None:
+        pid = claude_pid if claude_pid is not None else TT.claude_pid_for_pane_id(pane_id)
+        if pid is None:
+            _log_box_unavailable_once("its claude process could not be identified")
+            return None
+        version = TT.claude_executable_version(pid) or ""
+        parsed = _version_tuple(version)
     if parsed is None or parsed < _version_tuple(INPUT_BOX_VERIFIED_FLOOR):
         _log_box_unavailable_once(
             f"this pane predates the {INPUT_BOX_VERIFIED_FLOOR} floor")
@@ -1039,6 +1080,79 @@ def send_message(session_name: str, text: str, settle: float = PASTE_SETTLE_SECO
     send_key(session_name, "enter", pane_id=pane)
     _await_submitted(session_name, pane, text, settle)
     return pane
+
+
+def deliver_notice(session_name: str, pane_id: str, text: str,
+                   settle: float = PASTE_SETTLE_SECONDS,
+                   claude_pid: int | None = None) -> str:
+    """Paste *text* into *pane_id*'s input line, and submit it only if the
+    line still holds exactly *text* once the paste has settled. Returns
+    `"sent"` or `"collided"`.
+
+    BUILT FOR A CALLER THAT ALREADY CHECKED THE BOX IS EMPTY, A ROUND TRIP
+    AGO — the merge-notice delivery pass reads the line before ever calling
+    this, and skips a session whose line is not empty. That read and this
+    paste are still two separate tmux calls, and a keystroke of the
+    session's own user can land in the gap between them. `send_message`
+    cannot stand in for this: its leading clear (`_clear_input`, `C-u` ×
+    `CLEAR_KEYSTROKES`) would destroy whatever landed in that gap, and its
+    trailing `Enter` is unconditional — it submits the box exactly as
+    `_await_paste_landed` last found it, concatenation and all, which is the
+    one outcome a notice must never cause. This function sends no `C-u` at
+    all, and sends `Enter` only once it has re-read the box and found
+    nothing but the paste.
+
+    THE VERIFYING READ IS THE WHOLE POINT. `_await_paste_landed` polls for
+    the pasted text to settle, exactly as `send_message` does; this then
+    takes one FURTHER read and compares it, through the same soft-wrap-
+    tolerant `_normalize_box_text` every other landed-paste check in this
+    module uses, against *text*. A match sends the one keystroke this
+    function ever sends. Anything else — a keystroke that landed first, or
+    a box this module cannot read at all (an unrecognised Claude Code
+    version, a failed capture) — returns `"collided"` with no `Enter` sent,
+    leaving the box exactly as this read found it for its owner to see and
+    finish. An unreadable box is folded into `"collided"` rather than
+    OBSERVED-ABSENT's usual "send anyway": every other caller of
+    `_read_input_box` degrades that way because the behaviour it falls back
+    to already existed before a reader did (`send_message`'s blind
+    clear-paste-Enter); this verb has no such history to fall back to; the
+    honest answer when it cannot confirm the line is only the notice is to
+    not press Enter.
+
+    THE RESIDUAL WINDOW is the same shape `_check_expectation`'s docstring
+    names for a picker keystroke: a character landing between this read and
+    the `Enter` it is gating is submitted along with the notice. That is one
+    tmux round trip, accepted rather than closed — closing it would need a
+    second verifying read after `Enter` itself, and `Enter` cannot be
+    un-sent.
+
+    `claude_pid`, given by a caller that already resolved it
+    (`deliver_queued_for_crew` holds the one `resolve_pane` returned), is
+    passed straight to this verifying `_read_input_box` so it skips the same
+    rediscovery `_read_input_box`'s own `claude_pid` parameter exists to
+    avoid — left `None`, it is rediscovered once more here instead.
+    """
+    if not text.strip():
+        raise InputError("refusing to deliver an empty notice")
+    _reject_control_characters(text)
+
+    # Same staging as `send_message`/`type_text`: `load-buffer -` takes the
+    # text on stdin so it never becomes an argument, and a named buffer stops
+    # a concurrent paste elsewhere swapping out what is about to land. No
+    # clear beforehand — see the docstring above for why.
+    if TT.run(["tmux", "load-buffer", "-b", _BUFFER, "-"], stdin=text) is None:
+        raise InputError("could not stage the notice in a tmux buffer")
+    _tmux("paste-buffer", "-p", "-b", _BUFFER, "-t", pane_id)
+    _tmux("delete-buffer", "-b", _BUFFER)
+
+    _await_paste_landed(pane_id, text, settle)
+
+    content = _read_input_box(pane_id, claude_pid)
+    if content is None or _normalize_box_text(content) != _normalize_box_text(text):
+        return "collided"
+
+    send_key(session_name, "enter", pane_id=pane_id)
+    return "sent"
 
 
 def focus_free_text(session_name: str, settle: float = ARROW_SETTLE_SECONDS,

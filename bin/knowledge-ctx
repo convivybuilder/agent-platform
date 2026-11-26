@@ -2884,10 +2884,12 @@ def live_claude_processes_in(target_root: Path,
             continue
         if pid in exempt_pids:
             continue
-        # Resolve cwd via lsof.
+        # Resolve cwd via lsof, by absolute path: a launchd job's PATH omits
+        # /usr/sbin, where macOS installs lsof (agent-platform
+        # issue_01M7672SRP2D2P7NQPC6QWCKJ9).
         try:
             ls = subprocess.run(
-                ["lsof", "-a", "-d", "cwd", "-Fn", "-p", str(pid)],
+                ["/usr/sbin/lsof", "-a", "-d", "cwd", "-Fn", "-p", str(pid)],
                 capture_output=True, text=True, check=False, timeout=5,
             )
         except (FileNotFoundError, subprocess.TimeoutExpired):

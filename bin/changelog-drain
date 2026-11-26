@@ -1,4 +1,4 @@
-#!/usr/bin/env python3.11
+#!/usr/bin/env python3
 """Write a changelog entry for every merge that still lacks one.
 
 WHY THIS EXISTS.
@@ -53,12 +53,16 @@ import urllib.parse
 import urllib.request
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib" / "agent-platform"))
+
+import python_floor  # noqa: E402
+python_floor.ensure_floor("changelog-drain", __file__)
+
 import signal_client as SC  # noqa: E402
 import vault_plane  # noqa: E402
 import review_protocol as RP  # noqa: E402
-import projects  # noqa: E402
+import projects as P  # noqa: E402
 
-import builder_root as BR
+import builder_root as BR  # noqa: E402
 RUNS_ROOT = BR.runs_root()
 
 # The sibling agentctl, falling back to the deployed one — same shape as
@@ -79,11 +83,6 @@ AGENTCTL = (_SIBLING_AGENTCTL if _SIBLING_AGENTCTL.is_file()
 _SIBLING_PC = pathlib.Path(__file__).resolve().parent / "post-changelog"
 POST_CHANGELOG = (_SIBLING_PC if _SIBLING_PC.is_file()
                   else pathlib.Path.home() / ".local" / "bin" / "post-changelog")
-
-# The store's list endpoint caps a response at this many rows. Asking for a
-# window that holds more silently returns a prefix, so the drain says so rather
-# than reporting a clean pass over work it never saw.
-_API_PAGE_CAP = 200
 
 # The default window for the scheduled pass. Comfortably wider than the 15-minute
 # interval, because the cursor is derived from the store rather than stored: a
@@ -115,7 +114,7 @@ _DEFAULT_WINDOW_HOURS = 6
 # own declared donor order — projects.explainer_donors(), NOT the alphabetical
 # shared_coverage_products()) because a missing or mid-rebase checkout must not
 # take the drain down; the first that exists wins.
-_EXPLAINER_DONORS = tuple(projects.explainer_donors())
+_EXPLAINER_DONORS = tuple(P.explainer_donors())
 
 
 def _agents_dir() -> pathlib.Path | None:
@@ -135,15 +134,44 @@ def _dispatchable(repo: str) -> bool:
 
 
 def _get(path: str, params: dict) -> list[dict]:
-    """One read against the signal store. Raises on failure — unlike the write
-    path's swallow, a drain that cannot READ must not report a clean pass."""
+    """Every row across every page of the signal store's list route. Raises on
+    failure — unlike the write path's swallow, a drain that cannot READ must
+    not report a clean pass.
+
+    The route serves rows under `signals`, not `items`, and pages at its own
+    size (50, as of 2026-11-06, issue_01M6SAS6VWKM3QQVESYYF4GE2D) rather than
+    the caller's: while a page answers `truncated: true` it also carries a
+    `next_cursor`, sent back as `cursor` on the next request. The original
+    filters are merged in rather than replaced each time (the cursor-pagination
+    skill: a cursor URL/value usually echoes only pagination state, so
+    rebuilding `params` from it alone would silently drop `kind`/`source`/
+    `since` from page 2 on). A response with no `signals` list, or a truncated
+    one with no cursor to follow, raises rather than hand `_pending` a quiet
+    prefix it would mistake for the whole set."""
     tok = SC.token()
     if not tok:
         raise SystemExit("changelog-drain: no ops token; cannot read the store")
-    url = vault_plane.url(f"{path}?{urllib.parse.urlencode(params)}")
-    req = urllib.request.Request(url, headers=vault_plane.headers(token=tok))
-    with urllib.request.urlopen(req, timeout=SC._DELIVERY_TIMEOUT) as resp:
-        return json.loads(resp.read().decode("utf-8")).get("items", [])
+    out: list[dict] = []
+    page_params = dict(params)
+    while True:
+        url = vault_plane.url(f"{path}?{urllib.parse.urlencode(page_params)}")
+        req = urllib.request.Request(url, headers=vault_plane.headers(token=tok))
+        with urllib.request.urlopen(req, timeout=SC._DELIVERY_TIMEOUT) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        rows = payload.get("signals") if isinstance(payload, dict) else None
+        if not isinstance(rows, list):
+            raise SystemExit(
+                f"changelog-drain: {path} returned no 'signals' list "
+                f"(got {payload!r:.200}); cannot read the store")
+        out.extend(rows)
+        if not payload.get("truncated"):
+            return out
+        cursor = payload.get("next_cursor")
+        if not cursor:
+            raise SystemExit(
+                f"changelog-drain: {path} answered truncated with no "
+                f"next_cursor; cannot read the rest of this page")
+        page_params = {**params, "cursor": cursor}
 
 
 def _pr_of(item: dict) -> str | None:
@@ -161,30 +189,18 @@ def _pending(since: str) -> tuple[list[dict], list[str]]:
     """Merges since `since` with no authored entry yet, oldest first, plus any
     warnings worth surfacing.
 
-    The two truncation cases are NOT symmetric, and treating them alike is how
-    this would quietly spend money (code review, #250):
-
-      * A truncated MERGES read is safe. It means this pass sees a prefix of the
-        work; the rest is picked up next pass, oldest first. Warn and continue.
-      * A truncated ENTRIES read is NOT safe. `have` is what suppresses a merge
-        that is already written, so an incomplete `have` makes written merges
-        look unwritten — and the drain re-explains them, producing duplicate
-        entries and duplicate spend. Refuse the pass instead of advising the
-        operator to narrow the window and hoping they do.
+    Both reads go through `_get`, which pages to the route's own end (it
+    follows `next_cursor` while `truncated` is true) or raises — so neither
+    list can come back as a silent prefix the way a capped single-page read
+    could. That matters asymmetrically: a truncated ENTRIES read would have
+    made an already-written merge look unwritten, since `have` (below) is what
+    suppresses it, and the drain would re-explain it — duplicate entries and
+    duplicate spend (code review, #250). `_get` closes that off at the read
+    itself rather than leaving `_pending` to detect it after the fact.
     """
-    warnings = []
+    warnings: list[str] = []
     merges = _get("/api/signals", {"kind": "changelog", "source": "github", "since": since})
     entries = _get("/api/signals", {"kind": "changelog", "source": "co", "since": since})
-    if len(entries) >= _API_PAGE_CAP:
-        raise SystemExit(
-            f"changelog-drain: the entries query returned the {_API_PAGE_CAP}-row cap, "
-            f"so the set of already-written merges is incomplete. Continuing would "
-            f"re-explain merges that already have an entry. Narrow --since and run "
-            f"again.")
-    if len(merges) >= _API_PAGE_CAP:
-        warnings.append(
-            f"the merges query returned the {_API_PAGE_CAP}-row cap — this pass sees "
-            f"a prefix of the window; the rest is picked up next pass, oldest first")
     have = {k for k in (_key(e) for e in entries) if k}
     out, seen = [], set()
     for m in merges:
@@ -300,11 +316,20 @@ def _spawn(repo: str, pr: str, task: str) -> str | None:
     merge, which is already in main, and the task text names the PR number for
     `gh pr view` / `git log`.
 
+    `--label changelog:<owner>/<repo>#<pr>` (the owner/repo from
+    `projects.repo_github_slug`, recorded in meta.json, read by `agentctl
+    spawn --label`) is this dispatch's only trace of the PR it describes —
+    the task text names it in prose, but no field did until this. Without
+    it, `work-item-cost --outcomes` has no way to group these runs apart
+    from every other explainer dispatch (model-fit plan step 3,
+    platform/specs/model-fit-plan).
+
     Foreground on purpose: this command IS the orchestrator, it runs from launchd
     with nothing to notify, and it must have the entry text in hand before it can
     post. The bound on concurrency is the caller's loop, not backgrounding.
     """
-    cmd = [str(AGENTCTL), "spawn", "explainer", "--on", repo]
+    cmd = [str(AGENTCTL), "spawn", "explainer", "--on", repo,
+           "--label", f"changelog:{P.repo_github_slug(repo)}#{pr}"]
     agents_dir = _agents_dir()
     if agents_dir:
         cmd += ["--agents-dir", str(agents_dir)]

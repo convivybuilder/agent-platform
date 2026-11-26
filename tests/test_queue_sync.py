@@ -14,6 +14,8 @@ from pathlib import Path
 
 import pytest
 
+from mint_token_lifecycle import RevocationLedger
+
 SRC = Path(__file__).resolve().parents[1] / "bin" / "queue-sync"
 
 
@@ -220,7 +222,12 @@ def test_main_threads_the_minted_tokens_env_into_every_resolve_call(
     `GA.mint_token` are stubbed — `GA.gh_env` runs for real, and `git remote
     get-url` is stubbed so the test needs no real checkout): the minted
     token lands in `GH_TOKEN`, and `GH_CONFIG_DIR` is an empty, throwaway
-    directory, on the one `gh pr view` call `resolve` makes per bullet."""
+    directory, on the one `gh pr view` call `resolve` makes per bullet.
+
+    The stubbed `mint_token` revokes its token the instant the `with` block
+    that yielded it exits; `fake_run` asserts the token it was handed is
+    still live, catching a `gh` call that ran after that block had already
+    closed (PR #1254's `publish_scan` shape)."""
     queues = tmp_path / "queues"
     queues.mkdir(parents=True)
     (queues / "widget.md").write_text(
@@ -235,20 +242,20 @@ def test_main_threads_the_minted_tokens_env_into_every_resolve_call(
         qs.GA, "installed_app",
         lambda: qs.GA.InstalledApp(app_id="1", key_path=Path("/dev/null"), slug=None))
 
-    @contextmanager
-    def fake_mint_token(repo_slug, verb, *, key_path, app_id,
-                        label="the install's GitHub App", opener=None):
+    ledger = RevocationLedger()
+
+    def _check(repo_slug, verb):
         assert repo_slug == "convivy/widget"
         assert verb == "read"
-        yield "ghs_minted_token"
-
-    monkeypatch.setattr(qs.GA, "mint_token", fake_mint_token)
+    monkeypatch.setattr(qs.GA, "mint_token",
+                        ledger.mint_token_stub(token="ghs_minted_token", check=_check))
 
     captured = []
 
     def fake_run(argv, **kwargs):
         env = kwargs.get("env")
         assert env["GH_TOKEN"] == "ghs_minted_token"
+        ledger.assert_live(env["GH_TOKEN"])
         config_dir = Path(env["GH_CONFIG_DIR"])
         assert config_dir.is_dir()
         assert list(config_dir.iterdir()) == []

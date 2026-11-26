@@ -1,4 +1,4 @@
-#!/usr/bin/env python3.11
+#!/usr/bin/env python3
 """github-activity-capture — GitHub review verdicts, review comments,
 conversation comments and the merged-PR changelog, captured as signals (E25,
 issue_01M4ZB5C5ZX0MV206064MTRAE0), so Orient can retire its own GitHub
@@ -147,6 +147,10 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib" / "agent-platform"))
+
+import python_floor  # noqa: E402
+python_floor.ensure_floor("github-activity-capture", __file__)
+
 
 import github_activity as GACT  # noqa: E402
 import github_app as GA  # noqa: E402

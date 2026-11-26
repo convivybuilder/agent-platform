@@ -1,0 +1,145 @@
+#!/bin/bash
+# bin/pytest-tmp-sweep — hourly: remove pytest-of-<user> numbered temp
+# directories whose owning pytest session is dead. ARCH-082 bash 3.2 safe
+# (no declare -A, mapfile/readarray, ${var,,}, &>>).
+#
+# WHY (issue_01M7GSJ08WWKE7NRFQZN1AV65C). pytest's own cleanup
+# (make_numbered_dir_with_cleanup) keeps the three newest pytest-<n> dirs
+# under each root and deletes any older one whose .lock is more than three
+# days old — a timeout fixed inside pytest, nothing here changes it. A
+# session removes its own .lock on normal exit; a killed session cannot, so
+# its directory survives the full three days regardless of size. A gate run
+# killed by a dispatched run's Bash tool cap is a killed session. This sweep
+# applies pytest's own keep-three / keep-current rule, but keyed on "the
+# owning pid is dead" rather than "younger than three days".
+#
+# ROOTS. pytest's lock file (_pytest/pathlib.py: create_cleanup_lock) holds
+# the bare pid, no trailing newline, at "<dir>/.lock". Its "current" symlink
+# (_force_symlink, called from make_numbered_dir) is "<root>/pytest-current",
+# pointing at the newest pytest-<n> dir in that root — recreated each time a
+# new one is made, so at most one such target exists per root.
+set -u
+
+STATE_DIR="$HOME/.local/state/pytest-tmp-sweep"
+mkdir -p "$STATE_DIR" 2>/dev/null
+LOG="$STATE_DIR/sweep.log"
+
+MIN_AGE_SECONDS=$((2 * 60 * 60))
+KEEP_NEWEST=3
+
+log() {
+    printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S')" "$*" >> "$LOG"
+}
+
+# One override for both default roots, so a test sweeps only its own scratch
+# directory and never this machine's real pytest-of-<user> trees.
+if [ -n "${PYTEST_TMP_SWEEP_ROOT:-}" ]; then
+    roots=("$PYTEST_TMP_SWEEP_ROOT")
+else
+    roots=(
+        "/private/tmp/claude-$(id -u)/pytest-of-$(id -un)"
+        "$(getconf DARWIN_USER_TEMP_DIR)pytest-of-$(id -un)"
+    )
+fi
+
+now=$(date +%s)
+examined=0
+removed=0
+freed_kb=0
+roots_present=0
+
+for root in "${roots[@]}"; do
+    [ -d "$root" ] || continue
+    roots_present=$((roots_present + 1))
+
+    # The current symlink's resolved target, if any — "" when absent, not a
+    # symlink, or dangling.
+    current_target=""
+    if [ -L "$root/pytest-current" ]; then
+        current_target=$(cd -P "$root/pytest-current" 2>/dev/null && pwd)
+    fi
+
+    # Snapshot the numbered dirs present now, and the three highest numbers
+    # among them, before any removal — so a deletion partway through this
+    # pass never changes which dirs count as the newest three.
+    nums=()
+    for d in "$root"/pytest-[0-9]*; do
+        [ -d "$d" ] || continue
+        base=$(basename "$d")
+        suffix=${base#pytest-}
+        case "$suffix" in
+            ''|*[!0-9]*) continue ;;  # "pytest-123abc" etc — not a numbered dir
+        esac
+        nums+=("$suffix")
+    done
+
+    keep=()
+    if [ "${#nums[@]}" -gt 0 ]; then
+        sorted_nums=$(printf '%s\n' "${nums[@]}" | sort -rn)
+        # Word-split on the default IFS (space/tab/newline) — every element is
+        # a bare digit string, so no entry can itself contain a separator.
+        set -- $sorted_nums
+        kept=0
+        for n in "$@"; do
+            [ "$kept" -ge "$KEEP_NEWEST" ] && break
+            keep+=("$n")
+            kept=$((kept + 1))
+        done
+    fi
+
+    # "${nums[@]}" (and "${keep[@]}" below) are unsafe to expand under `set
+    # -u` when the array has zero elements — bash 3.2 raises "unbound
+    # variable" on an empty array's "${arr[@]}" (fixed only in bash 4.4) —
+    # so this loop is skipped outright rather than entered with nums empty.
+    # keep is never empty once this guard passes: it is filled from nums
+    # itself, above.
+    if [ "${#nums[@]}" -gt 0 ]; then
+        for suffix in "${nums[@]}"; do
+            name="pytest-$suffix"
+            target="$root/$name"
+            examined=$((examined + 1))
+
+            is_kept=0
+            for k in "${keep[@]}"; do
+                [ "$k" = "$suffix" ] && { is_kept=1; break; }
+            done
+            [ "$is_kept" -eq 1 ] && continue
+
+            if [ -n "$current_target" ]; then
+                target_real=$(cd -P "$target" 2>/dev/null && pwd)
+                [ "$target_real" = "$current_target" ] && continue
+            fi
+
+            lock="$target/.lock"
+            [ -f "$lock" ] || continue  # no lock: a normal exit, pytest's own cleanup owns it
+
+            # kill -0 itself rejects anything that isn't a live pid — empty,
+            # non-numeric, or simply not running — so no separate format
+            # check is needed before trusting its answer.
+            pid=$(cat "$lock" 2>/dev/null)
+            kill -0 "$pid" 2>/dev/null && continue  # owner still alive
+
+            mtime=$(stat -f '%m' "$target" 2>/dev/null)
+            case "$mtime" in
+                ''|*[!0-9]*) continue ;;  # gone or unreadable mid-pass — next run catches it
+            esac
+            age=$((now - mtime))
+            [ "$age" -gt "$MIN_AGE_SECONDS" ] || continue
+
+            # The only path this ever removes: <root>/<name>, root from the
+            # fixed defaults (or the test-only override) and name just
+            # matched against pytest-[0-9]+ above.
+            size_kb=$(du -sk -- "$target" 2>/dev/null | awk '{print $1}')
+            case "$size_kb" in
+                ''|*[!0-9]*) size_kb=0 ;;
+            esac
+
+            rm -rf -- "$target"
+            removed=$((removed + 1))
+            freed_kb=$((freed_kb + size_kb))
+            log "removed $target (${size_kb}K)"
+        done
+    fi
+done
+
+log "summary: roots_present=$roots_present examined=$examined removed=$removed freed=${freed_kb}K"

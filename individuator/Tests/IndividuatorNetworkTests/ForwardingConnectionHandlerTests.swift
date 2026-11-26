@@ -71,11 +71,12 @@ extension PoolBlockingIntegrationSuites {
     private static func makeHandler(
         admittedUIDs: Set<uid_t> = [getuid()], allowlist: [ForwardingRouteEntry] = allowlist,
         libraryAddress: String? = nil, bosunAddress: String = "127.0.0.1:9", transport: RecordingUpstreamTransport,
-        log: RecordingLogSink, requestReadTimeoutSeconds: TimeInterval = ForwardingHTTPRequestReader.defaultTimeoutSeconds
+        cards: CardTable = CardTable(), log: RecordingLogSink,
+        requestReadTimeoutSeconds: TimeInterval = ForwardingHTTPRequestReader.defaultTimeoutSeconds
     ) -> ForwardingConnectionHandler {
         ForwardingConnectionHandler(
             admittedUIDs: admittedUIDs, allowlist: allowlist, libraryAddress: libraryAddress,
-            bosunAddress: bosunAddress, upstream: transport, logSink: log.capture,
+            bosunAddress: bosunAddress, upstream: transport, cards: cards, logSink: log.capture,
             requestReadTimeoutSeconds: requestReadTimeoutSeconds)
     }
 
@@ -155,15 +156,27 @@ extension PoolBlockingIntegrationSuites {
         let log = RecordingLogSink()
         let handler = Self.makeHandler(transport: transport, log: log, requestReadTimeoutSeconds: 0.2)
 
+        // Signalled once the trickle loop stops touching `clientFD`, whether
+        // by exhausting the string or by `write` failing once the handler's
+        // own timeout closes its end. This test waits on it below, rather
+        // than returning while the thread might still be alive: once this
+        // test's `close(clientFD)` runs, that fd number is free for a later
+        // test's own `socketpair()` to reuse, and a `write` the straggler
+        // thread issues after that reuse lands its byte on whatever
+        // connection the OS handed that number to next — the cause of an
+        // intermittent `pipelinedSecondRequest` refusal on an unrelated test.
+        let threadDone = DispatchSemaphore(value: 0)
         let thread = Thread {
             for byte in Array("GET /v1/widgets/abc HTTP/1.1\r\n".utf8) {
                 var byteValue = byte
                 guard write(clientFD, &byteValue, 1) > 0 else { break }  // the peer closed; stop trickling
                 Thread.sleep(forTimeInterval: 0.05)
             }
+            threadDone.signal()
         }
         thread.start()
         handler.handle(fileDescriptor: serverFD)
+        threadDone.wait()
         close(clientFD)
 
         #expect(transport.calls.isEmpty)
@@ -654,6 +667,250 @@ extension PoolBlockingIntegrationSuites {
         #expect(transport.calls.count == 1)
         #expect(response.hasPrefix("HTTP/1.1 502"))
         #expect(log.entries.first?.result == .upstreamUnreachable(destination: .bosun))
+    }
+
+    // MARK: - a library card (E15·2 slice S4; platform/specs/library-card-client-plan PR 2)
+
+    @Test func forwardsACardAsABearerSecretAndStripsTheCardHeader() {
+        let (serverFD, clientFD) = makeSocketPair()
+        let entry = ForwardingRouteEntry(route: Self.widgetRoute, destination: .library)
+        let transport = RecordingUpstreamTransport()
+        let log = RecordingLogSink()
+        let cards = CardTable()
+        let handle = cards.register(
+            cardSecret: "card.secret-test-value", cardID: "card-test-1", protocolVersion: 1, runID: "run-test-1",
+            registeringUID: getuid())
+        let handler = Self.makeHandler(
+            allowlist: [entry], libraryAddress: "127.0.0.1:7777", transport: transport, cards: cards, log: log)
+
+        let thread = Thread { handler.handle(fileDescriptor: serverFD) }
+        thread.start()
+        sendRaw(clientFD, "GET /v1/widgets/abc HTTP/1.1\r\nHost: test\r\nX-Individuator-Card: \(handle)\r\n\r\n")
+        let response = String(decoding: readAllUntilClose(clientFD), as: UTF8.self)
+        close(clientFD)
+
+        #expect(transport.calls.count == 1)
+        let sentRequest = String(decoding: transport.calls[0].requestBytes, as: UTF8.self)
+        #expect(!sentRequest.lowercased().contains("x-individuator-card"))
+        #expect(sentRequest.contains("Authorization: Bearer card.secret-test-value"))
+        #expect(response.hasPrefix("HTTP/1.1 200"))
+    }
+
+    /// Pinned end to end, against the actual rendered log line and the
+    /// actual response bytes, the same discipline
+    /// `theLogLineForAForwardedRequestHoldsNeitherAuthorizationNorASessionToken`
+    /// already applies to the Bosun's own session token.
+    @Test func theForwardedCardRequestsLogLineAndResponseHoldNeitherTheHandleNorTheSecret() {
+        let (serverFD, clientFD) = makeSocketPair()
+        let entry = ForwardingRouteEntry(route: Self.widgetRoute, destination: .library)
+        let transport = RecordingUpstreamTransport()
+        let log = RecordingLogSink()
+        let cards = CardTable()
+        let handle = cards.register(
+            cardSecret: "card.secret-test-value", cardID: "card-test-1", protocolVersion: 1, runID: "run-test-1",
+            registeringUID: getuid())
+        let handler = Self.makeHandler(
+            allowlist: [entry], libraryAddress: "127.0.0.1:7777", transport: transport, cards: cards, log: log)
+
+        let thread = Thread { handler.handle(fileDescriptor: serverFD) }
+        thread.start()
+        sendRaw(clientFD, "GET /v1/widgets/abc HTTP/1.1\r\nHost: test\r\nX-Individuator-Card: \(handle)\r\n\r\n")
+        let response = String(decoding: readAllUntilClose(clientFD), as: UTF8.self)
+        close(clientFD)
+
+        #expect(log.entries.count == 1)
+        let rendered = ForwardingLog.render(log.entries[0])
+        #expect(!rendered.contains(handle))
+        #expect(!rendered.contains("card.secret-test-value"))
+        #expect(!response.contains(handle))
+        #expect(!response.contains("card.secret-test-value"))
+    }
+
+    @Test func refusesARequestCarryingBothACardAndAuthorization() {
+        let (serverFD, clientFD) = makeSocketPair()
+        let entry = ForwardingRouteEntry(route: Self.widgetRoute, destination: .library)
+        let transport = RecordingUpstreamTransport()
+        let log = RecordingLogSink()
+        let cards = CardTable()
+        let handle = cards.register(
+            cardSecret: "card.secret-test-value", cardID: "card-test-1", protocolVersion: 1, runID: "run-test-1",
+            registeringUID: getuid())
+        let handler = Self.makeHandler(
+            allowlist: [entry], libraryAddress: "127.0.0.1:7777", transport: transport, cards: cards, log: log)
+
+        let thread = Thread { handler.handle(fileDescriptor: serverFD) }
+        thread.start()
+        sendRaw(
+            clientFD,
+            "GET /v1/widgets/abc HTTP/1.1\r\nHost: test\r\nX-Individuator-Card: \(handle)\r\n"
+                + "Authorization: Bearer something\r\n\r\n")
+        let response = String(decoding: readAllUntilClose(clientFD), as: UTF8.self)
+        close(clientFD)
+
+        #expect(transport.calls.isEmpty)
+        #expect(response.hasPrefix("HTTP/1.1 400"))
+        #expect(!response.contains(handle))
+        #expect(!response.contains("card.secret-test-value"))
+        #expect(log.entries.first?.result == .refused(reason: "card_and_authorization_both_present"))
+    }
+
+    @Test func refusesAnUnknownCardHandle() {
+        let (serverFD, clientFD) = makeSocketPair()
+        let entry = ForwardingRouteEntry(route: Self.widgetRoute, destination: .library)
+        let transport = RecordingUpstreamTransport()
+        let log = RecordingLogSink()
+        let handler = Self.makeHandler(
+            allowlist: [entry], libraryAddress: "127.0.0.1:7777", transport: transport, log: log)
+
+        let thread = Thread { handler.handle(fileDescriptor: serverFD) }
+        thread.start()
+        sendRaw(
+            clientFD,
+            "GET /v1/widgets/abc HTTP/1.1\r\nHost: test\r\nX-Individuator-Card: bm90LWEtcmVhbC1oYW5kbGU=\r\n\r\n")
+        let response = String(decoding: readAllUntilClose(clientFD), as: UTF8.self)
+        close(clientFD)
+
+        #expect(transport.calls.isEmpty)
+        #expect(response.hasPrefix("HTTP/1.1 401"))
+        #expect(log.entries.first?.result == .refused(reason: "unknown_card_handle"))
+    }
+
+    /// The handle exists, but was registered for a different peer uid — the
+    /// forwarding socket's own use of the refusal `CardTable.lookup` names
+    /// `.uidMismatch`, never `.unknownHandle`, so a caller this refuses
+    /// learns nothing about who actually holds the handle.
+    @Test func refusesACardHandleRegisteredForAnotherUID() {
+        let (serverFD, clientFD) = makeSocketPair()
+        let entry = ForwardingRouteEntry(route: Self.widgetRoute, destination: .library)
+        let transport = RecordingUpstreamTransport()
+        let log = RecordingLogSink()
+        let cards = CardTable()
+        let handle = cards.register(
+            cardSecret: "card.secret-test-value", cardID: "card-test-1", protocolVersion: 1, runID: "run-test-1",
+            registeringUID: getuid() + 1)
+        let handler = Self.makeHandler(
+            allowlist: [entry], libraryAddress: "127.0.0.1:7777", transport: transport, cards: cards, log: log)
+
+        let thread = Thread { handler.handle(fileDescriptor: serverFD) }
+        thread.start()
+        sendRaw(clientFD, "GET /v1/widgets/abc HTTP/1.1\r\nHost: test\r\nX-Individuator-Card: \(handle)\r\n\r\n")
+        let response = String(decoding: readAllUntilClose(clientFD), as: UTF8.self)
+        close(clientFD)
+
+        #expect(transport.calls.isEmpty)
+        #expect(response.hasPrefix("HTTP/1.1 401"))
+        #expect(!response.contains("card.secret-test-value"))
+        #expect(log.entries.first?.result == .refused(reason: "card_handle_uid_mismatch"))
+    }
+
+    @Test func refusesALibraryProtocolHeaderThatDisagreesWithTheCardsPinnedVersion() {
+        let (serverFD, clientFD) = makeSocketPair()
+        let entry = ForwardingRouteEntry(route: Self.widgetRoute, destination: .library)
+        let transport = RecordingUpstreamTransport()
+        let log = RecordingLogSink()
+        let cards = CardTable()
+        let handle = cards.register(
+            cardSecret: "card.secret-test-value", cardID: "card-test-1", protocolVersion: 1, runID: "run-test-1",
+            registeringUID: getuid())
+        let handler = Self.makeHandler(
+            allowlist: [entry], libraryAddress: "127.0.0.1:7777", transport: transport, cards: cards, log: log)
+
+        let thread = Thread { handler.handle(fileDescriptor: serverFD) }
+        thread.start()
+        sendRaw(
+            clientFD,
+            "GET /v1/widgets/abc HTTP/1.1\r\nHost: test\r\nX-Individuator-Card: \(handle)\r\n"
+                + "Library-Protocol: 2\r\n\r\n")
+        let response = String(decoding: readAllUntilClose(clientFD), as: UTF8.self)
+        close(clientFD)
+
+        #expect(transport.calls.isEmpty)
+        #expect(response.hasPrefix("HTTP/1.1 400"))
+        #expect(!response.contains("card.secret-test-value"))
+        #expect(log.entries.first?.result == .refused(reason: "card_protocol_version_mismatch"))
+    }
+
+    /// The positive control for the test above: the same card, presented
+    /// with the `Library-Protocol` value it was actually redeemed under,
+    /// is forwarded rather than refused.
+    @Test func forwardsACardWhoseLibraryProtocolHeaderMatchesItsPinnedVersion() {
+        let (serverFD, clientFD) = makeSocketPair()
+        let entry = ForwardingRouteEntry(route: Self.widgetRoute, destination: .library)
+        let transport = RecordingUpstreamTransport()
+        let log = RecordingLogSink()
+        let cards = CardTable()
+        let handle = cards.register(
+            cardSecret: "card.secret-test-value", cardID: "card-test-1", protocolVersion: 1, runID: "run-test-1",
+            registeringUID: getuid())
+        let handler = Self.makeHandler(
+            allowlist: [entry], libraryAddress: "127.0.0.1:7777", transport: transport, cards: cards, log: log)
+
+        let thread = Thread { handler.handle(fileDescriptor: serverFD) }
+        thread.start()
+        sendRaw(
+            clientFD,
+            "GET /v1/widgets/abc HTTP/1.1\r\nHost: test\r\nX-Individuator-Card: \(handle)\r\n"
+                + "Library-Protocol: 1\r\n\r\n")
+        let response = String(decoding: readAllUntilClose(clientFD), as: UTF8.self)
+        close(clientFD)
+
+        #expect(transport.calls.count == 1)
+        #expect(response.hasPrefix("HTTP/1.1 200"))
+    }
+
+    /// `Self.allowlist`'s own widget route is destined `.bosun`, standing in
+    /// for the one production `.bosun` entry, `POST /merge-reports`: a
+    /// card's five capabilities (library-protocol contract §2.6) cover only
+    /// Library item and Reference Room routes, so a carded request matched
+    /// to a `.bosun` route is refused here, before the destination is even
+    /// resolved to an address.
+    @Test func refusesABosunRouteOnACardedRequest() {
+        let (serverFD, clientFD) = makeSocketPair()
+        let transport = RecordingUpstreamTransport()
+        let log = RecordingLogSink()
+        let cards = CardTable()
+        let handle = cards.register(
+            cardSecret: "card.secret-test-value", cardID: "card-test-1", protocolVersion: 1, runID: "run-test-1",
+            registeringUID: getuid())
+        let handler = Self.makeHandler(transport: transport, cards: cards, log: log)
+
+        let thread = Thread { handler.handle(fileDescriptor: serverFD) }
+        thread.start()
+        sendRaw(clientFD, "GET /v1/widgets/abc HTTP/1.1\r\nHost: test\r\nX-Individuator-Card: \(handle)\r\n\r\n")
+        let response = String(decoding: readAllUntilClose(clientFD), as: UTF8.self)
+        close(clientFD)
+
+        #expect(transport.calls.isEmpty)
+        #expect(response.hasPrefix("HTTP/1.1 403"))
+        #expect(!response.contains("card.secret-test-value"))
+        #expect(log.entries.first?.result == .refused(reason: "card_on_bosun_route"))
+    }
+
+    /// A request carrying no `X-Individuator-Card` header behaves exactly
+    /// as it does with no card table at all, even once one holds a live
+    /// card — the card table is consulted only when the header is present.
+    @Test func aRequestWithNoCardHeaderIsForwardedUnchangedEvenWhenCardsExist() {
+        let (serverFD, clientFD) = makeSocketPair()
+        let entry = ForwardingRouteEntry(route: Self.widgetRoute, destination: .library)
+        let transport = RecordingUpstreamTransport()
+        let log = RecordingLogSink()
+        let cards = CardTable()
+        cards.register(
+            cardSecret: "card.secret-test-value", cardID: "card-test-1", protocolVersion: 1, runID: "run-test-1",
+            registeringUID: getuid())
+        let handler = Self.makeHandler(
+            allowlist: [entry], libraryAddress: "127.0.0.1:7777", transport: transport, cards: cards, log: log)
+
+        let thread = Thread { handler.handle(fileDescriptor: serverFD) }
+        thread.start()
+        sendRaw(clientFD, "GET /v1/widgets/abc HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer the-real-token\r\n\r\n")
+        let response = String(decoding: readAllUntilClose(clientFD), as: UTF8.self)
+        close(clientFD)
+
+        #expect(transport.calls.count == 1)
+        let sentRequest = String(decoding: transport.calls[0].requestBytes, as: UTF8.self)
+        #expect(sentRequest.contains("Authorization: Bearer the-real-token"))
+        #expect(response.hasPrefix("HTTP/1.1 200"))
     }
 }
 

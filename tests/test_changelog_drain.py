@@ -9,6 +9,9 @@ entry (ARCH-411).
 """
 from __future__ import annotations
 
+import json
+import urllib.parse
+
 import pytest
 
 
@@ -90,26 +93,123 @@ def test_pending_is_oldest_first(cd, monkeypatch):
     assert [p["refs"]["pr"] for p in pending] == [1, 2]
 
 
-def test_a_capped_merges_read_warns_rather_than_reporting_a_clean_pass(cd, monkeypatch):
-    """A truncated MERGES read is safe — this pass sees a prefix and the rest is
-    picked up next pass — but a drain that reported success over it would look
-    like it had covered work it never saw."""
-    _stub_reads(monkeypatch, cd, [_merge(i) for i in range(cd._API_PAGE_CAP)], [])
-    _, warnings = cd._pending("2026-07-01T00:00:00Z")
-    assert warnings and "cap" in warnings[0]
+class _Resp:
+    """Mirrors `test_decision_client.py`'s fake urlopen response: a context
+    manager whose `.read()` returns JSON bytes."""
+
+    def __init__(self, body):
+        self._body = json.dumps(body).encode()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def read(self):
+        return self._body
 
 
-def test_a_capped_entries_read_refuses_the_pass(cd, monkeypatch):
-    """A truncated ENTRIES read is NOT safe, and the asymmetry is the point.
-    `have` is what suppresses an already-written merge, so an incomplete `have`
-    makes written merges look unwritten and the drain re-explains them —
-    duplicate entries and duplicate spend. Refusing beats advising the operator
-    to narrow the window and hoping they do (code review, #250)."""
-    _stub_reads(monkeypatch, cd,
-                [_merge(1)], [_entry(i) for i in range(cd._API_PAGE_CAP)])
-    with pytest.raises(SystemExit) as exc:
-        cd._pending("2026-07-01T00:00:00Z")
-    assert "incomplete" in str(exc.value)
+def _stub_token(monkeypatch, cd):
+    monkeypatch.setattr(cd.SC, "token", lambda: "t")
+
+
+def test_get_reads_the_signals_key_not_items(cd, monkeypatch):
+    """The defect this guards against: the route puts its rows under `signals`,
+    not `items` — reading the wrong key silently returned an empty list and
+    made every pass since 2026-08-16 look clean while finding no work."""
+    _stub_token(monkeypatch, cd)
+    monkeypatch.setattr(
+        cd.urllib.request, "urlopen",
+        lambda req, timeout=None: _Resp(
+            {"signals": [_merge(1)], "count": 1, "total": 1, "truncated": False}))
+    assert cd._get("/api/signals", {"kind": "changelog"}) == [_merge(1)]
+
+
+def test_get_follows_next_cursor_across_truncated_pages(cd, monkeypatch):
+    """A truncated first page and a final page: every row across both comes
+    back, and the second request carries the cursor and the original filters
+    (the cursor-pagination skill — a cursor echoes pagination state only, so
+    replacing `params` wholesale with it would drop `kind`/`source`/`since`)."""
+    _stub_token(monkeypatch, cd)
+    requests = []
+
+    def fake_urlopen(req, timeout=None):
+        qs = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(req.full_url).query))
+        requests.append(qs)
+        if len(requests) == 1:
+            return _Resp({"signals": [_merge(1), _merge(2)], "count": 2, "total": 3,
+                          "truncated": True, "next_cursor": "opaque-tok"})
+        return _Resp({"signals": [_merge(3)], "count": 1, "total": 3,
+                     "truncated": False})
+
+    monkeypatch.setattr(cd.urllib.request, "urlopen", fake_urlopen)
+    rows = cd._get("/api/signals", {"kind": "changelog", "source": "github",
+                                    "since": "2026-07-26T00:00:00Z"})
+    assert [r["refs"]["pr"] for r in rows] == [1, 2, 3]
+    assert len(requests) == 2
+    assert requests[1]["cursor"] == "opaque-tok"
+    # The original filters survive onto the cursor request rather than being
+    # dropped by a wholesale replace.
+    assert requests[1]["kind"] == "changelog"
+    assert requests[1]["source"] == "github"
+    assert requests[1]["since"] == "2026-07-26T00:00:00Z"
+
+
+def test_get_raises_on_a_response_keyed_items(cd, monkeypatch):
+    """The exact shape of the original defect — a response with no `signals`
+    list must never read as a clean empty page."""
+    _stub_token(monkeypatch, cd)
+    monkeypatch.setattr(
+        cd.urllib.request, "urlopen",
+        lambda req, timeout=None: _Resp({"items": [_merge(1)]}))
+    with pytest.raises(SystemExit):
+        cd._get("/api/signals", {"kind": "changelog"})
+
+
+def test_get_raises_when_no_list_is_served_at_all(cd, monkeypatch):
+    _stub_token(monkeypatch, cd)
+    monkeypatch.setattr(
+        cd.urllib.request, "urlopen",
+        lambda req, timeout=None: _Resp({"count": 0, "total": 0, "truncated": False}))
+    with pytest.raises(SystemExit):
+        cd._get("/api/signals", {"kind": "changelog"})
+
+
+def test_get_raises_on_a_truncated_page_with_no_cursor(cd, monkeypatch):
+    """A drain that cannot read the rest of a truncated page must not report a
+    clean pass over the prefix it happened to see."""
+    _stub_token(monkeypatch, cd)
+    monkeypatch.setattr(
+        cd.urllib.request, "urlopen",
+        lambda req, timeout=None: _Resp(
+            {"signals": [_merge(1)], "count": 1, "total": 281, "truncated": True}))
+    with pytest.raises(SystemExit):
+        cd._get("/api/signals", {"kind": "changelog"})
+
+
+def test_pending_finds_a_merge_whose_entry_is_only_on_the_second_page(cd, monkeypatch):
+    """Reading only the first page of the ENTRIES read is exactly the bug that
+    would get this wrong: the merge for pr 9 already has an entry, but that
+    entry sits on page 2, so a drain that stopped at page 1 would see no entry
+    for it and re-explain an already-written merge."""
+    _stub_token(monkeypatch, cd)
+
+    def fake_urlopen(req, timeout=None):
+        qs = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(req.full_url).query))
+        if qs.get("source") == "github":
+            return _Resp({"signals": [_merge(9), _merge(10)], "count": 2, "total": 2,
+                         "truncated": False})
+        # entries: pr 9's entry is on page 2 only
+        if "cursor" not in qs:
+            return _Resp({"signals": [_entry(1)], "count": 1, "total": 2,
+                         "truncated": True, "next_cursor": "page2"})
+        return _Resp({"signals": [_entry(9)], "count": 1, "total": 2, "truncated": False})
+
+    monkeypatch.setattr(cd.urllib.request, "urlopen", fake_urlopen)
+    pending, warnings = cd._pending("2026-07-26T00:00:00Z")
+    assert [p["refs"]["pr"] for p in pending] == [10]
+    assert warnings == []
 
 
 def test_a_stuck_explainer_is_one_failure_not_a_lost_pass(cd, monkeypatch, tmp_path):
@@ -409,6 +509,50 @@ def test_the_spawn_never_passes_pr(cd, monkeypatch, tmp_path):
     assert "--foreground" in seen["cmd"]
 
 
+def test_the_spawn_carries_the_merges_pr_in_its_label(cd, monkeypatch, tmp_path):
+    """Nothing else in the dispatch records which PR an explainer run wrote a
+    changelog entry for; `work-item-cost --outcomes`' no-work-item table
+    groups these runs by this label's prefix."""
+    monkeypatch.setattr(cd.BR, "root", lambda *a, **k: tmp_path / "Convivy")
+    seen = {}
+
+    class _Done:
+        returncode, stdout, stderr = 0, "", "spawned run-abc123 (detached)  agent=explainer"
+
+    def fake_run(cmd, *a, **k):
+        seen["cmd"] = cmd
+        return _Done()
+
+    monkeypatch.setattr(cd.subprocess, "run", fake_run)
+    assert cd._spawn("widget", "1050", "a task") == "run-abc123"
+    assert "--label" in seen["cmd"]
+    i = seen["cmd"].index("--label")
+    assert seen["cmd"][i + 1] == "changelog:convivy/widget#1050"
+
+
+def test_the_spawns_label_carries_a_non_convivy_owner(cd, monkeypatch, tmp_path):
+    """The label's owner comes from `projects.repo_github_slug`, not a
+    hard-coded `convivy/` — the registry gives at least one repo a different
+    owner (e.g. homebrew-tap, under `convivybuilder`), and a hard-coded form
+    would record a wrong slug for it."""
+    monkeypatch.setattr(cd.BR, "root", lambda *a, **k: tmp_path / "Convivy")
+    monkeypatch.setattr(cd.P, "repo_github_slug",
+                        lambda repo: f"example-org/{repo}")
+    seen = {}
+
+    class _Done:
+        returncode, stdout, stderr = 0, "", "spawned run-abc123 (detached)  agent=explainer"
+
+    def fake_run(cmd, *a, **k):
+        seen["cmd"] = cmd
+        return _Done()
+
+    monkeypatch.setattr(cd.subprocess, "run", fake_run)
+    assert cd._spawn("widget", "1050", "a task") == "run-abc123"
+    i = seen["cmd"].index("--label")
+    assert seen["cmd"][i + 1] == "changelog:example-org/widget#1050"
+
+
 def test_final_output_reads_the_last_result_line(cd, monkeypatch, tmp_path):
     run = tmp_path / "2026-07-26" / "run-abc123"
     run.mkdir(parents=True)
@@ -480,6 +624,31 @@ def test_a_dry_run_spawns_nothing(cd, monkeypatch, tmp_path):
 
     monkeypatch.setattr(cd, "_spawn", boom)
     assert cd.main(["--since", "2026-07-26T00:00:00Z", "--dry-run"]) == 0
+
+
+def test_dry_run_lists_the_merges_the_real_get_reads_from_the_store(cd, monkeypatch,
+                                                                     tmp_path, capsys):
+    """End to end through `main`, against a fake serving the route's real shape
+    (`signals`, `truncated`, `next_cursor`) rather than a stubbed `_get` — this
+    is the case that was silently empty since 2026-08-16."""
+    _stub_token(monkeypatch, cd)
+    monkeypatch.setattr(cd.pathlib.Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(cd.BR, "root", lambda *a, **k: tmp_path / "Convivy")
+    (tmp_path / "Convivy" / "widget" / ".git").mkdir(parents=True)
+
+    def fake_urlopen(req, timeout=None):
+        qs = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(req.full_url).query))
+        if qs.get("source") == "github":
+            return _Resp({"signals": [_merge(1), _merge(2)], "count": 2, "total": 2,
+                         "truncated": False})
+        return _Resp({"signals": [], "count": 0, "total": 0, "truncated": False})
+
+    monkeypatch.setattr(cd.urllib.request, "urlopen", fake_urlopen)
+    rc = cd.main(["--since", "2026-07-26T00:00:00Z", "--dry-run"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "widget#1" in out
+    assert "widget#2" in out
 
 
 def test_max_dispatch_bounds_one_pass(cd, monkeypatch, tmp_path):

@@ -1,11 +1,14 @@
 #!/bin/bash
 # scripts/ci/runner-isolation-probe.sh — CQ-417.
 #
-# Runs as a step of ci.yml's `bash` job, on the self-hosted macOS runner
-# (the self-hosted runner on the Mac Studio, label `convivy-macos-bash:custom`),
-# as the unprivileged launchd user ap-runner — the only way
-# to exercise these checks as that user. Bash 3.2 (ARCH-082): no
-# declare -A, no mapfile/readarray, no ${var,,}.
+# Runs as a step of ci.yml's `bash` job, checking that the job's host
+# runner account ap-runner cannot reach the operator's data or other
+# services' unauthenticated data — the only way to exercise these checks as
+# that user. ci.yml runs it only when the bash job lands on a runner whose
+# name does not start with `ci-` (the host runner, on a rollback of the
+# move into the CI VM); it no longer runs in the VM, whose own "CI VM must
+# not reach its host" step is that runner's isolation control instead.
+# Bash 3.2 (ARCH-082): no declare -A, no mapfile/readarray, no ${var,,}.
 #
 # Two things, in order:
 #   a+b+c. Make one unauthenticated GET against every port CQ-417's work item

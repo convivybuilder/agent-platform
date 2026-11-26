@@ -1,0 +1,494 @@
+#!/usr/bin/env python3
+"""keel-goals — one script, one subcommand per Keel goal (E3), measuring whether
+the lease the Keel runs on is doing what it was built for.
+
+`churn` (Goal 1, churn and collisions, E3·1), `efficiency` (Goal 2, context and
+model efficiency, E3·2), `wip` (Goal 4, one thing at a time, E3·4) and
+`transparency` (Goal 3, whether the crew view matches live runs, E3·3) are all
+built.
+
+CLI: `keel-goals churn --entity <slug> [--json]`.
+CLI: `keel-goals efficiency --entity <slug> [--windows N] [--json]`.
+CLI: `keel-goals wip --entity <slug> [--json]`.
+CLI: `keel-goals transparency --entity <slug> [--json]`.
+
+`--entity` is required on every subcommand (platform/decisions/0099 item 10):
+Convivy and Now You're Here both run crews on this Keel, and the Library
+returns every entity's rows to the Bosun's `all_entities` credential, so each
+reading names the one entity it covers and the script's own filter
+(`keel_goals.churn_report`/`keel_goals.efficiency_report`/`keel_goals.wip_report`/
+`keel_goals.transparency_report`) is what keeps the other entity's rows out of
+it. `--entity` is refused, the way `crew_registration` refuses one, when it is
+not one of the install's own entities.
+
+Every reading this prints is recorded by hand, after review, as a dated section
+of the platform project's `keel-goal-readings` reference document (`kb_propose`)
+— this script writes no second cost path and talks to no `kb` tool itself.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import unicodedata
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib" / "agent-platform"))
+
+import python_floor  # noqa: E402
+python_floor.ensure_floor("keel-goals", __file__)
+
+import cost_join as cj  # noqa: E402
+import crew_registration as CR  # noqa: E402
+import issue_client as IC  # noqa: E402
+import keel_goals as KG  # noqa: E402
+import registry as REG  # noqa: E402
+import review_protocol as RP  # noqa: E402
+import session_lifecycle as SL  # noqa: E402
+import session_state as SS  # noqa: E402
+import telemetry as T  # noqa: E402
+
+
+def fetch_queue_ids() -> set[str] | None:
+    """Every corrections queue's id, or None when the lookup failed for a reason
+    other than the route not existing yet — mirrors `bin/work-item-cost`'s own
+    `fetch_queue_ids`, for the same reason: `cost_join` reads `None` as "cannot
+    tell a queue parent from an epic parent" and reports accordingly rather than
+    guessing."""
+    try:
+        return {q["id"] for q in IC.list_corrections_queues()}
+    except IC.IssueQueueUnavailable:
+        return None
+
+
+def _tool_calls_working(run_id: str, now: datetime) -> bool | None:
+    """Whether `run_id`'s own `tool_calls.jsonl` carries an entry inside
+    `session_state.PROGRESS_WINDOW_SECONDS` of `now` — Goal 3's own run-level
+    "working" ground truth (the build plan's "each run's tool_calls.jsonl
+    last-entry age"), judged against the SAME threshold `session_state.py`
+    already judges a co session's own progress by, rather than inventing a
+    second one for a run. `None` when the run's own directory cannot be
+    resolved (`review_protocol.find_run_dir`, which also returns `None` on an
+    ambiguous one rather than guessing between candidates) or carries no
+    `tool_calls.jsonl` entry at all — a run that has not yet done anything is
+    a different fact from a confirmed-idle one, and this reading does not
+    guess which."""
+    try:
+        run_dir = RP.find_run_dir(run_id)
+    except RP.AmbiguousRunDir:
+        return None
+    if run_dir is None:
+        return None
+    last = None
+    try:
+        for entry in T.iter_tool_calls(run_dir):
+            ts = cj.parse_iso(entry.get("timestamp"))
+            if ts is not None:
+                last = ts
+    except (FileNotFoundError, OSError, ValueError):
+        return None
+    if last is None:
+        return None
+    return (now - last).total_seconds() < SS.PROGRESS_WINDOW_SECONDS
+
+
+def sample_runs(now: datetime) -> list[dict]:
+    """Every live run, right now (`registry.list_runs()`, which removes dead
+    pids), each carrying its own ground truth: `working`
+    (`_tool_calls_working`) and `held_root_id` (its OWN live lease, matched by
+    `run_id` from `GET /leases?state=live` — unlike `wip`, which reads
+    `state=all` lease HISTORY, Goal 3 samples only what is held RIGHT NOW,
+    the instant this reading is taken). An unreachable `/leases` leaves every
+    run's `held_root_id` `None` rather than failing the whole sample — the
+    crew-view comparison this feeds already has its own `cannot_be_measured`
+    gate, on the view routes, not on this one."""
+    runs = REG.list_runs()
+    try:
+        live_leases = IC.list_leases(state="live")
+    except IC.IssueQueueUnavailable:
+        live_leases = []
+    held_by_run = {lease["run_id"]: lease["root_id"]
+                  for lease in live_leases if lease.get("run_id")}
+    return [{
+        "run_id": run.get("run_id"), "repo": run.get("repo") or "",
+        "working": _tool_calls_working(run.get("run_id"), now),
+        "held_root_id": held_by_run.get(run.get("run_id")),
+    } for run in runs]
+
+
+def sample_sessions() -> list[dict]:
+    """Every live co session, right now (`session_lifecycle.sessions()` for
+    the tmux roster), each carrying a FRESH `session_state.session_state()`
+    read's own ground truth: `progressing` (computed against
+    `PROGRESS_WINDOW_SECONDS`) and `working_on_text`/`working_on_stale`
+    (`session_state.working_on()`, computed against
+    `WORKING_ON_STALE_SECONDS`) — this sampler invents neither threshold, it
+    reads what `session_state.py` already computes. A session whose state
+    cannot be read at all is left out rather than reported with a guessed
+    state, the same way `bin/run-register-api`'s own `_sessions_payload`
+    skips one bad row rather than sinking the whole batch."""
+    listed = SL.sessions().get("sessions") or []
+    samples = []
+    for entry in listed:
+        name = entry.get("name") if isinstance(entry, dict) else None
+        if not isinstance(name, str) or not name:
+            continue
+        try:
+            state = SS.session_state(name)
+        except Exception:  # noqa: BLE001 — one bad session must not sink the sample
+            continue
+        working_on = state.get("working_on") or {}
+        samples.append({
+            "session": name, "cwd": state.get("cwd"),
+            "progressing": state.get("progressing"),
+            "working_on_text": working_on.get("text"),
+            "working_on_stale": working_on.get("stale"),
+        })
+    return samples
+
+
+def _printable(text: str) -> str:
+    """`text` with every control/format character and line/paragraph separator
+    replaced by a space — titles, lanes and model names come from whoever filed
+    an item or dispatched a run, so none of them may start a line (mirrors
+    `bin/work-item-cost`'s own `_printable`)."""
+    out = []
+    for ch in text:
+        cat = unicodedata.category(ch)
+        out.append(" " if cat[0] == "C" or cat in ("Zl", "Zp") else ch)
+    return "".join(out)
+
+
+def _money(lane: dict) -> str:
+    """lane's `usd` as `$X.XX`, or `None (reason)` when unmeasured — mirrors
+    `bin/work-item-cost`'s own `_money(lane)`. Works on `keel_goals`'
+    headline dict too: both carry `usd`/`cost_missing_runs`/`unpriced_models`."""
+    if lane["usd"] is not None:
+        return f"${lane['usd']:,.2f}"
+    why = []
+    if lane["cost_missing_runs"]:
+        why.append(f"cost missing: {lane['cost_missing_runs']}")
+    if lane["unpriced_models"]:
+        why.append(f"unpriced: {', '.join(_printable(m) for m in lane['unpriced_models'])}")
+    return f"None ({'; '.join(why)})"
+
+
+def _money_value(usd: float | None) -> str:
+    return f"${usd:,.2f}" if usd is not None else "None"
+
+
+def _render_headline(headline: dict) -> list[str]:
+    if not headline:
+        return ["  cost per fixed item, by lane: no lane had an attributed run in this window"]
+    lines = ["  cost per fixed item, by lane (never summed across lanes):"]
+    for lane, h in headline.items():
+        per_item = (f"{_money_value(h['cost_per_fixed_item'])} ({h['fixed_items']} fixed item(s))"
+                   if h["cost_per_fixed_item"] is not None else
+                   "no item fixed in this lane in this window" if h["fixed_items"] == 0 else
+                   "None")
+        lines.append(f"    {_printable(lane)}: {per_item}; lane spend {_money(h)}")
+    return lines
+
+
+def _render_table(rows: list[dict]) -> list[str]:
+    if not rows:
+        return ["  agent x model x class: no row in this window"]
+    lines = ["  agent x model x class:",
+            f"    {'AGENT':<18} {'MODEL':<26} {'CLASS':<12} {'LANE':<22} {'RUNS':>5} "
+            f"{'COST':>12} {'FIXED':>6} {'MEDIAN':>10} {'ABANDONED':>9} {'AB. COST':>10}"]
+    for row in rows:
+        for lane, lb in row["lanes"].items():
+            median = (f"${lb['median_fixed_item_usd']:,.2f}"
+                      if lb["median_fixed_item_usd"] is not None else "—")
+            lines.append(
+                f"    {_printable(row['agent'])[:18]:<18} {_printable(row['model'])[:26]:<26} "
+                f"{_printable(row['class'])[:12]:<12} {_printable(lane)[:22]:<22} "
+                f"{lb['runs']:>5} {_money(lb):>12} {lb['fixed_items']:>6} {median:>10} "
+                f"{lb['abandoned_items']:>9} {_money_value(lb['abandoned_usd']):>10}")
+    return lines
+
+
+def _pct(share: float | None) -> str:
+    return f"{share:.1%}" if share is not None else "None"
+
+
+def render_churn(report: dict) -> str:
+    """The terminal report for `churn`: weekly lease-refusal counts (by
+    product and by `blocks_by`) since the first recorded refusal, and the
+    label duplicate rate per filing-month cohort beside its pre-lease
+    baseline."""
+    lines = [
+        "Goal 1 — churn and collisions.",
+        f"Entity: {report['entity']}.",
+        "Refusals before Phase 2 slice 4 are permanently gone; the series "
+        "below starts at the earliest one the Library still has.",
+    ]
+    if report["cannot_be_measured"]:
+        lines.append(f"cannot be measured: {report['reason']}")
+        return "\n".join(lines)
+    lines.append(f"Series start: {report['series_start']}.")
+    lines.append(f"dropped (no registered crew/entity): {report['dropped_refusals']} "
+                 f"refusal(s), {report['dropped_items']} item(s)")
+    lines.append("")
+    lines.append("Weekly refusals, by product and by blocks_by:")
+    for w in report["weekly"]:
+        lines.append(f"  {w['week']}: {w['count']} total")
+        for product, n in sorted(w["by_product"].items()):
+            lines.append(f"    product {_printable(product)}: {n}")
+        for holder, n in sorted(w["by_blocks_by"].items()):
+            lines.append(f"    blocks_by {_printable(holder)}: {n}")
+    lines.append("")
+    baseline = report["label_rate_baseline"]
+    lines.append(f"Label duplicate rate baseline (floor, {baseline['as_of']}): "
+                 f"{baseline['rate']:.1%} ({baseline['duplicates']} of {baseline['total']})")
+    lines.append("Label duplicate rate by filing-month cohort:")
+    for month, m in sorted(report["label_rate_by_month"].items()):
+        rate = f"{m['rate']:.1%}" if m["rate"] is not None else "None"
+        lines.append(f"  {month}: {rate} ({m['duplicates']} of {m['total']})")
+    lines.append("")
+    lines.append(f"Semantic duplicate rate: {report['semantic_rate']}")
+    return "\n".join(lines)
+
+
+def render_efficiency(report: dict) -> str:
+    """The terminal report for `efficiency`: one block per window, oldest-first
+    facts kept apart lane by lane and window by window — never summed across
+    either."""
+    lines = [
+        "Goal 2 — context and model efficiency.",
+        f"Entity: {report['entity']}.",
+        f"Source: run directories under {cj.RUNS_ROOT}, NOT the Library ledger "
+        "(platform/decisions/0050-live-run-state-travels-by-chain-pull); the E16 "
+        "ledger-match clause is not yet met.",
+        "Recent windows read low: items started in them have not finished yet.",
+    ]
+    for w in report["windows"]:
+        lines.append("")
+        label = " [baseline]" if w["baseline"] else ""
+        lines.append(f"Window {w['start']} .. {w['end']}{label}")
+        if w["cannot_be_measured"]:
+            lines.append(f"  cannot be measured: {w['reason']}")
+            continue
+        lines.append(f"  dropped (no registered crew/entity): {w['dropped_runs']} run(s), "
+                     f"{w['dropped_items']} item(s)")
+        lines += _render_headline(w["headline"])
+        lines.append(f"  runs that carried a work item: {_pct(w['share_runs_with_work_item'])}")
+        lines.append("  attributed items not yet finished: "
+                     f"{_pct(w['share_attributed_items_not_finished'])}")
+        lines += _render_table(w["table"])
+    return "\n".join(lines)
+
+
+def render_wip(report: dict) -> str:
+    """The terminal report for `wip`: one block per product, each a daily
+    mean/max series with Deck's ship date (and its later alternative)
+    marked by the before/after mean each gives."""
+    lines = [
+        "Goal 4 — one thing at a time.",
+        f"Entity: {report['entity']}.",
+        f"Deck ship date: {report['deck_ship_date']} "
+        f"(alternative: {report['deck_ship_date_alternative']}).",
+        f"dropped (root item not found, or its product unregistered/unentitled): "
+        f"{report['dropped_leases']} lease(s); excluded (written): "
+        f"{report['excluded_leases']} lease(s).",
+    ]
+    if report["cannot_be_measured"]:
+        lines.append(f"cannot be measured: {report['reason']}")
+        return "\n".join(lines)
+    for product, p in sorted(report["by_product"].items()):
+        lines.append("")
+        lines.append(f"Product: {product} (history begins {p['history_start']})")
+        before = (f"{p['mean_before_deck_ship']:.2f}" if p["mean_before_deck_ship"] is not None
+                  else f"cannot be measured: {p['reason_before_deck_ship']}")
+        after = (f"{p['mean_after_deck_ship']:.2f}" if p["mean_after_deck_ship"] is not None
+                 else "None")
+        lines.append(f"  mean before/after ship date: {before} / {after}")
+        before_alt = (f"{p['mean_before_deck_ship_alternative']:.2f}"
+                     if p["mean_before_deck_ship_alternative"] is not None
+                     else f"cannot be measured: {p['reason_before_deck_ship_alternative']}")
+        after_alt = (f"{p['mean_after_deck_ship_alternative']:.2f}"
+                    if p["mean_after_deck_ship_alternative"] is not None else "None")
+        lines.append(f"  mean before/after alternative ship date: {before_alt} / {after_alt}")
+        lines.append("  daily mean / max, by date:")
+        for d in p["daily"]:
+            lines.append(f"    {d['date']}: mean {d['mean']:.2f}, max {d['max']}")
+    return "\n".join(lines)
+
+
+def _render_check(label: str, check: dict) -> str:
+    return f"  {label}: {_pct(check['rate'])} ({check['matched']} of {check['total']})"
+
+
+def render_transparency(report: dict) -> str:
+    """The terminal report for `transparency`: the agreement rate for each
+    of the four checks, runs and sessions reported separately plus their
+    pooled `overall` figure — counts and rates only, never the verbatim
+    `working_on` text any sample read (the build plan's own rule)."""
+    lines = [
+        "Goal 3 — transparency (the crew view against live runs).",
+        f"Entity: {report['entity']}.",
+        f"Sampled at: {report['sampled_at']}.",
+    ]
+    if report["cannot_be_measured"]:
+        lines.append(f"cannot be measured: {report['reason']}")
+        return "\n".join(lines)
+    lines.append(f"dropped (no registered crew/entity): {report['dropped_runs']} live "
+                 f"run(s), {report['dropped_sessions']} live session(s), "
+                 f"{report['dropped_view_runs']} viewed run(s), "
+                 f"{report['dropped_view_sessions']} viewed session(s)")
+
+    r = report["runs"]
+    lines.append("")
+    lines.append(f"Runs: {r['live_count']} live, {r['view_count']} in the view "
+                 f"({r['working']} working, {r['idle']} idle per transcript)")
+    lines.append(_render_check("presence", r["presence"]))
+    lines.append(_render_check("no ghosts", r["no_ghosts"]))
+    lines.append(_render_check("state (holds)", r["state"]))
+    if r["missing_run_ids"]:
+        lines.append("  missing from the view: "
+                     + ", ".join(_printable(x) for x in r["missing_run_ids"]))
+    if r["ghost_run_ids"]:
+        lines.append("  ghosts in the view: "
+                     + ", ".join(_printable(x) for x in r["ghost_run_ids"]))
+
+    s = report["sessions"]
+    lines.append("")
+    lines.append(f"Sessions: {s['live_count']} live, {s['view_count']} in the view")
+    lines.append(_render_check("presence", s["presence"]))
+    lines.append(_render_check("no ghosts", s["no_ghosts"]))
+    lines.append(_render_check("state (progressing)", s["state"]))
+    lines.append(_render_check("freshness (working_on)", s["freshness"]))
+    if s["missing_sessions"]:
+        lines.append("  missing from the view: "
+                     + ", ".join(_printable(x) for x in s["missing_sessions"]))
+    if s["ghost_sessions"]:
+        lines.append("  ghosts in the view: "
+                     + ", ".join(_printable(x) for x in s["ghost_sessions"]))
+
+    o = report["overall"]
+    lines.append("")
+    lines.append("Overall (runs + sessions pooled):")
+    lines.append(_render_check("presence", o["presence"]))
+    lines.append(_render_check("no ghosts", o["no_ghosts"]))
+    lines.append(_render_check("state", o["state"]))
+    lines.append(_render_check("freshness", o["freshness"]))
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="keel-goals", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="goal", required=True)
+
+    churn = sub.add_parser("churn", help="Goal 1: churn and collisions")
+    churn.add_argument("--entity", required=True,
+                       help="the entity (account group) this reading is scoped to — "
+                            "refused when it is not one of the install's own entities")
+    churn.add_argument("--json", action="store_true", help="print the report as JSON")
+
+    eff = sub.add_parser("efficiency", help="Goal 2: context and model efficiency")
+    eff.add_argument("--entity", required=True,
+                     help="the entity (account group) this reading is scoped to — "
+                          "refused when it is not one of the install's own entities")
+    eff.add_argument("--windows", type=int, default=3,
+                     help="number of consecutive 30-day windows ending now (default 3)")
+    eff.add_argument("--json", action="store_true", help="print the report as JSON")
+
+    wip = sub.add_parser("wip", help="Goal 4: one thing at a time")
+    wip.add_argument("--entity", required=True,
+                     help="the entity (account group) this reading is scoped to — "
+                          "refused when it is not one of the install's own entities")
+    wip.add_argument("--json", action="store_true", help="print the report as JSON")
+
+    transparency = sub.add_parser(
+        "transparency", help="Goal 3: whether the crew view matches live runs")
+    transparency.add_argument(
+        "--entity", required=True,
+        help="the entity (account group) this reading is scoped to — "
+             "refused when it is not one of the install's own entities")
+    transparency.add_argument("--json", action="store_true", help="print the report as JSON")
+
+    args = ap.parse_args(argv if argv is not None else sys.argv[1:])
+
+    try:
+        install_entities = CR._install_entities()
+    except CR.RegistrationRefused as e:
+        print(f"keel-goals: {e}; no report written", file=sys.stderr)
+        return 1
+    if args.entity not in install_entities:
+        print(f"keel-goals: --entity {args.entity!r} must be one of "
+              f"{install_entities}; no report written", file=sys.stderr)
+        return 1
+
+    if args.goal == "transparency":
+        # Unlike every other goal, this one reads no work item at all — its
+        # two data sources are the live register/co sessions and the
+        # Library's own crew view — so it skips the `list_all_items` read
+        # every other subcommand needs, rather than failing on an
+        # unreachable item queue it has no use for.
+        now = datetime.now(timezone.utc)
+        run_samples = sample_runs(now)
+        session_samples = sample_sessions()
+        try:
+            runs_view = IC.get_runs_view()
+        except IC.IssueQueueUnavailable:
+            runs_view = None
+        try:
+            sessions_view = IC.get_sessions_view()
+        except IC.IssueQueueUnavailable:
+            sessions_view = None
+        report = KG.transparency_report(run_samples, session_samples, runs_view, sessions_view,
+                                        entity=args.entity, now=now)
+        print(json.dumps(report, indent=2, sort_keys=True) if args.json
+              else render_transparency(report))
+        return 0
+
+    try:
+        items = IC.list_all_items()
+    except IC.IssueQueueUnavailable as e:
+        print(f"keel-goals: cannot read the work items from the Library ({e}); "
+              "no report written", file=sys.stderr)
+        return 1
+    if args.goal == "churn":
+        try:
+            refusals = IC.list_lease_refusals()
+        except IC.IssueQueueUnavailable:
+            # Unlike the Library going unreachable for `items` above (a
+            # refusal this script cannot avoid for every subcommand), a
+            # churn reading treats this as its OWN cannot-be-measured case
+            # rather than refusing to print a report at all — the plan's
+            # own done-when names this exact test.
+            refusals = None
+        report = KG.churn_report(refusals, items, entity=args.entity,
+                                 now=datetime.now(timezone.utc))
+        print(json.dumps(report, indent=2, sort_keys=True) if args.json
+              else render_churn(report))
+        return 0
+
+    if args.goal == "efficiency":
+        queue_ids = fetch_queue_ids()
+        report = KG.efficiency_report(items, queue_ids, entity=args.entity,
+                                      now=datetime.now(timezone.utc), num_windows=args.windows)
+        print(json.dumps(report, indent=2, sort_keys=True) if args.json
+              else render_efficiency(report))
+        return 0
+
+    if args.goal == "wip":
+        try:
+            leases = IC.list_leases(state="all")
+        except IC.IssueQueueUnavailable as e:
+            print(f"keel-goals: cannot read the lease history from the Library ({e}); "
+                  "no report written", file=sys.stderr)
+            return 1
+        report = KG.wip_report(leases, items, entity=args.entity,
+                               now=datetime.now(timezone.utc))
+        print(json.dumps(report, indent=2, sort_keys=True) if args.json
+              else render_wip(report))
+        return 0
+
+    return 1  # unreachable: argparse enforces `goal` is one of the subparsers above
+
+
+if __name__ == "__main__":
+    sys.exit(main())

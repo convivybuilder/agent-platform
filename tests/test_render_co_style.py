@@ -33,12 +33,15 @@ def test_render_writes_one_profile_per_styled_unit(render_co_style, tmp_path):
     assert out_dir == tmp_path
 
 
-def test_render_writes_the_deck_theme_seed(render_co_style, tmp_path):
+def test_render_writes_rail_names_but_no_sessions_entry(render_co_style, tmp_path):
+    """CQ-695: a crew's Deck session colour comes from its crews.d `theme`
+    field now, not from `co_deck_theme` — the rendered seed must carry no
+    `sessions` key at all, so the laptop's own picks are never overridden."""
     registry = {"widget": {"co_accent": "#336699", "co_deck_theme": "azure", "co_label": "Widget"}}
     render_co_style.render(registry, {"appearance": "system"}, tmp_path)
     theme = json.loads((tmp_path / "deck" / "theme.json").read_text())
     assert theme["appearance"] == "system"
-    assert theme["sessions"] == {"widget": "azure"}
+    assert "sessions" not in theme
     assert theme["railNames"] == {"widget": "Widget"}
 
 
@@ -216,21 +219,21 @@ def test_a_unit_with_a_non_string_colour_field_is_skipped_with_a_warning(render_
 # the Deck theme's keys to write (`json.dumps(..., sort_keys=True)`) — in
 # both cases nothing is written for ANY unit, not just the malformed one
 # (both reviewers, PR #1066 round 4). Both outputs render from the same
-# filtered registry (`render()`), so widget's iTerm profile and Deck entry
-# both still appear once globex is skipped.
+# filtered registry (`render()`), so widget's iTerm profile and railNames
+# entry both still appear once globex is skipped.
 
 
 def test_a_unit_with_a_list_crew_is_skipped_with_a_warning(render_co_style, tmp_path, capsys):
     registry = {
-        "widget": {"co_accent": "#336699", "co_deck_theme": "azure", "crew": "widget-crew"},
-        "globex": {"co_accent": "#996633", "co_deck_theme": "indigo", "crew": ["not", "hashable"]},
+        "widget": {"co_accent": "#336699", "co_label": "Widget Co", "crew": "widget-crew"},
+        "globex": {"co_accent": "#996633", "co_label": "Globex", "crew": ["not", "hashable"]},
     }
     count, _ = render_co_style.render(registry, {"appearance": "system"}, tmp_path)
     assert count == 1
     assert (tmp_path / "iterm" / "co-widget.json").exists()
     assert not (tmp_path / "iterm" / "co-globex.json").exists()
     theme = json.loads((tmp_path / "deck" / "theme.json").read_text())
-    assert theme["sessions"] == {"widget-crew": "azure"}
+    assert theme["railNames"] == {"widget-crew": "Widget Co"}
     err = capsys.readouterr().err
     assert "globex" in err
     assert "crew" in err
@@ -239,15 +242,15 @@ def test_a_unit_with_a_list_crew_is_skipped_with_a_warning(render_co_style, tmp_
 def test_a_unit_with_an_int_crew_among_string_keys_is_skipped_with_a_warning(
         render_co_style, tmp_path, capsys):
     registry = {
-        "widget": {"co_accent": "#336699", "co_deck_theme": "azure", "crew": "widget-crew"},
-        "globex": {"co_accent": "#996633", "co_deck_theme": "indigo", "crew": 7},
+        "widget": {"co_accent": "#336699", "co_label": "Widget Co", "crew": "widget-crew"},
+        "globex": {"co_accent": "#996633", "co_label": "Globex", "crew": 7},
     }
     count, _ = render_co_style.render(registry, {"appearance": "system"}, tmp_path)
     assert count == 1
     assert (tmp_path / "iterm" / "co-widget.json").exists()
     assert not (tmp_path / "iterm" / "co-globex.json").exists()
     theme = json.loads((tmp_path / "deck" / "theme.json").read_text())
-    assert theme["sessions"] == {"widget-crew": "azure"}
+    assert theme["railNames"] == {"widget-crew": "Widget Co"}
     err = capsys.readouterr().err
     assert "globex" in err
     assert "crew" in err
@@ -260,8 +263,8 @@ def test_a_unit_with_an_int_crew_among_string_keys_is_skipped_with_a_warning(
 def test_a_unit_with_a_list_tmux_session_is_skipped_with_a_warning(
         render_co_style, tmp_path, capsys):
     registry = {
-        "widget": {"co_accent": "#336699", "co_deck_theme": "azure", "crew": "widget"},
-        "globex": {"co_accent": "#996633", "co_deck_theme": "indigo", "crew": "globex",
+        "widget": {"co_accent": "#336699", "co_label": "Widget Co", "crew": "widget"},
+        "globex": {"co_accent": "#996633", "co_label": "Globex", "crew": "globex",
                    "tmux_session": ["not", "hashable"]},
     }
     count, _ = render_co_style.render(registry, {"appearance": "system"}, tmp_path)
@@ -269,17 +272,17 @@ def test_a_unit_with_a_list_tmux_session_is_skipped_with_a_warning(
     assert (tmp_path / "iterm" / "co-widget.json").exists()
     assert not (tmp_path / "iterm" / "co-globex.json").exists()
     theme = json.loads((tmp_path / "deck" / "theme.json").read_text())
-    assert theme["sessions"] == {"widget": "azure"}
+    assert theme["railNames"] == {"widget": "Widget Co"}
     err = capsys.readouterr().err
     assert "globex" in err
     assert "tmux_session" in err
 
 
-# MARK: - sessions and railNames key on tmux_session over crew, end to end
-# through render() (CQ-603 round 1)
+# MARK: - railNames keys on tmux_session over crew, end to end through
+# render() (CQ-603 round 1)
 
 
-def test_render_keys_sessions_and_rail_names_by_tmux_session_over_crew(render_co_style, tmp_path):
+def test_render_keys_rail_names_by_tmux_session_over_crew(render_co_style, tmp_path):
     registry = {
         "widget": {"co_accent": "#336699", "co_deck_theme": "azure",
                    "co_label": "Widget Co", "crew": "widget"},
@@ -289,5 +292,5 @@ def test_render_keys_sessions_and_rail_names_by_tmux_session_over_crew(render_co
     }
     render_co_style.render(registry, {"appearance": "system"}, tmp_path)
     theme = json.loads((tmp_path / "deck" / "theme.json").read_text())
-    assert theme["sessions"] == {"widget": "azure", "widget-secondary": "indigo"}
+    assert "sessions" not in theme
     assert theme["railNames"] == {"widget": "Widget Co", "widget-secondary": "Widget Co Secondary"}

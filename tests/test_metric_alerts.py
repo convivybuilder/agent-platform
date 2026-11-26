@@ -6,6 +6,7 @@ The Slack/IO is excluded; these pin the pure evaluation.
 """
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 
 import pytest
@@ -423,6 +424,158 @@ def test_model_override_malformed_ts_not_counted(metric_alerts, tmp_path):
 # Alerts page depending on a hardcoded Slack channel id, which is what lets it
 # keep working after the Phase 5 Slack retirement. Review of PR #151 flagged
 # that this site had no test while the increment tripwire had two.
+
+
+# --- load_health (CQ·656: the code-health report lives in the Archives) ----
+
+
+class _Resp:
+    """Mirrors `test_changelog_drain.py`'s fake urlopen response: a context
+    manager whose `.read()` returns JSON bytes."""
+
+    def __init__(self, body):
+        self._body = json.dumps(body).encode()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def read(self):
+        return self._body
+
+
+def _health_signal(signal_id="sig_1"):
+    return {"id": signal_id, "kind": "code-health-report", "product": "convivy-orient"}
+
+
+def _health_blob(repos):
+    return {"snapshot": {"asof": "2026-11-07T14:10:12Z", "repos": repos}, "history": []}
+
+
+def _stub_list_and_blob(monkeypatch, ma, *, list_body, blob_body=None, blob_raises=None):
+    """Routes `GET /api/signals...` to *list_body* and `GET /api/signals/{id}/
+    blob` to *blob_body* (or raises *blob_raises* if given), recording both
+    requests' urls for assertions."""
+    calls = []
+
+    def fake_urlopen(req, timeout=None):
+        calls.append(req.full_url)
+        if "/blob" in req.full_url:
+            if blob_raises is not None:
+                raise blob_raises
+            return _Resp(blob_body)
+        return _Resp(list_body)
+
+    monkeypatch.setattr(ma.urllib.request, "urlopen", fake_urlopen)
+    return calls
+
+
+def test_load_health_returns_the_snapshots_repos(metric_alerts, monkeypatch):
+    ma = metric_alerts
+    monkeypatch.setattr(ma.signal_client, "token", lambda: "t")
+    repos = [_repo("widget"), _repo("globex")]
+    _stub_list_and_blob(monkeypatch, ma,
+                        list_body={"signals": [_health_signal("sig_1")]},
+                        blob_body=_health_blob(repos))
+    assert ma.load_health() == repos
+
+
+def test_load_health_feeds_code_health_alerts_the_same_as_the_old_file(metric_alerts, monkeypatch):
+    """The same document, read through the new path, yields the same alerts
+    the old `health.json` read gave for it."""
+    ma = metric_alerts
+    monkeypatch.setattr(ma.signal_client, "token", lambda: "t")
+    repos = [_repo("widget", ci_last_main="failure"),
+             _repo("globex", reverts_recent=3, oldest_open_days=30)]
+    _stub_list_and_blob(monkeypatch, ma,
+                        list_body={"signals": [_health_signal("sig_1")]},
+                        blob_body=_health_blob(repos))
+    from_memory = ma.code_health_alerts(ma.load_health())
+    from_file = ma.code_health_alerts(repos)
+    assert from_memory == from_file
+    assert {a["key"] for a in from_memory} == {"ci-red:widget", "reverts:globex", "stale-pr:globex"}
+
+
+def test_load_health_no_token_is_empty_with_a_stderr_line(metric_alerts, monkeypatch, capsys):
+    ma = metric_alerts
+    monkeypatch.setattr(ma.signal_client, "token", lambda: None)
+    assert ma.load_health() == []
+    assert "metric-alerts" in capsys.readouterr().err
+
+
+def test_load_health_http_error_is_empty_with_a_stderr_line(metric_alerts, monkeypatch, capsys):
+    ma = metric_alerts
+    monkeypatch.setattr(ma.signal_client, "token", lambda: "t")
+
+    def fake_urlopen(req, timeout=None):
+        raise ma.urllib.error.URLError("connection refused")
+
+    monkeypatch.setattr(ma.urllib.request, "urlopen", fake_urlopen)
+    assert ma.load_health() == []
+    assert "metric-alerts" in capsys.readouterr().err
+
+
+def test_load_health_empty_signal_list_is_empty_with_a_stderr_line(metric_alerts, monkeypatch, capsys):
+    ma = metric_alerts
+    monkeypatch.setattr(ma.signal_client, "token", lambda: "t")
+    _stub_list_and_blob(monkeypatch, ma, list_body={"signals": []})
+    assert ma.load_health() == []
+    assert "metric-alerts" in capsys.readouterr().err
+
+
+def test_load_health_signal_without_id_is_empty_with_a_stderr_line(metric_alerts, monkeypatch, capsys):
+    ma = metric_alerts
+    monkeypatch.setattr(ma.signal_client, "token", lambda: "t")
+    signal_no_id = {"kind": "code-health-report", "product": "convivy-orient"}
+    calls = _stub_list_and_blob(monkeypatch, ma, list_body={"signals": [signal_no_id]})
+    assert ma.load_health() == []
+    assert "newest code-health-report signal has no id" in capsys.readouterr().err
+    assert not any("/blob" in c for c in calls), "no id means no blob fetch"
+
+
+def test_load_health_blob_without_snapshot_is_empty_with_a_stderr_line(metric_alerts, monkeypatch, capsys):
+    ma = metric_alerts
+    monkeypatch.setattr(ma.signal_client, "token", lambda: "t")
+    _stub_list_and_blob(monkeypatch, ma,
+                        list_body={"signals": [_health_signal("sig_1")]},
+                        blob_body={"history": []})  # no "snapshot" key
+    assert ma.load_health() == []
+    assert "metric-alerts" in capsys.readouterr().err
+
+
+def test_load_health_blob_fetch_error_is_empty_with_a_stderr_line(metric_alerts, monkeypatch, capsys):
+    ma = metric_alerts
+    monkeypatch.setattr(ma.signal_client, "token", lambda: "t")
+    _stub_list_and_blob(monkeypatch, ma,
+                        list_body={"signals": [_health_signal("sig_1")]},
+                        blob_raises=ma.urllib.error.URLError("connection refused"))
+    assert ma.load_health() == []
+    assert "metric-alerts" in capsys.readouterr().err
+
+
+def test_load_health_list_request_carries_kind_product_and_limit(metric_alerts, monkeypatch):
+    ma = metric_alerts
+    monkeypatch.setattr(ma.signal_client, "token", lambda: "t")
+    calls = _stub_list_and_blob(monkeypatch, ma,
+                                list_body={"signals": [_health_signal("sig_1")]},
+                                blob_body=_health_blob([]))
+    ma.load_health()
+    list_call = next(c for c in calls if "/blob" not in c)
+    query = ma.urllib.parse.parse_qs(ma.urllib.parse.urlsplit(list_call).query)
+    assert query == {"kind": ["code-health-report"], "product": ["convivy-orient"], "limit": ["1"]}
+
+
+def test_load_health_blob_request_names_the_listed_id(metric_alerts, monkeypatch):
+    ma = metric_alerts
+    monkeypatch.setattr(ma.signal_client, "token", lambda: "t")
+    calls = _stub_list_and_blob(monkeypatch, ma,
+                                list_body={"signals": [_health_signal("sig_42")]},
+                                blob_body=_health_blob([]))
+    ma.load_health()
+    blob_call = next(c for c in calls if "/blob" in c)
+    assert blob_call.endswith("/signals/sig_42/blob")
 
 
 def test_post_emits_a_structured_alert(metric_alerts, monkeypatch):

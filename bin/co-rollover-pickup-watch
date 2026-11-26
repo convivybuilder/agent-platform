@@ -1,4 +1,4 @@
-#!/usr/bin/env python3.11
+#!/usr/bin/env python3
 """co-rollover-pickup-watch — record a rollover successor's pickup, detached.
 
 `bin/co` starts this, detached, for every rollover-successor launch, right
@@ -35,6 +35,10 @@ from pathlib import Path
 _SELF = Path(__file__).resolve()
 _LIB_DIR = _SELF.parent.parent / "lib" / "agent-platform"
 sys.path.insert(0, str(_LIB_DIR))
+
+import python_floor  # noqa: E402
+python_floor.ensure_floor("co-rollover-pickup-watch", __file__)
+
 import co_rollover as CR  # noqa: E402
 
 # Beside THIS file, the same reasoning as `bin/co-rollover`'s own

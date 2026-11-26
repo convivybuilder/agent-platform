@@ -179,6 +179,26 @@ def test_propose_opens_a_pr_and_returns_its_url(cage, agentctl, monkeypatch, cap
     assert "https://example/pr/7" in capsys.readouterr().out
 
 
+def test_propose_records_the_proposers_crew(cage, agentctl, monkeypatch):
+    """Merge-notice plan slice S1 (convivy/knowledge#1269): the knowledge-base
+    proposal path's own `gh pr create` records the proposing process's crew
+    directly (`_dispatching_crew()`), source `"caller_cwd"` — `kb propose` has
+    no `--run`/dispatched-run concept of its own to resolve a RECORDED crew
+    through, unlike `pr-open`."""
+    monkeypatch.setattr(agentctl.subprocess, "run", _fake_gh(0, "https://example/pr/1269\n"))
+    monkeypatch.setattr(agentctl, "_dispatching_crew", lambda: "crew-aurora")
+
+    rc = agentctl.cmd_kb_propose(_args(
+        SEEDED, edits='[{"old": "Original body.", "new": "Proposed."}]'))
+
+    assert rc == 0
+    rec = agentctl.PRC.read_pr_crew("convivy/knowledge", 1269)
+    assert rec is not None
+    assert rec["crew"] == "crew-aurora"
+    assert rec["source"] == "caller_cwd"
+    assert rec["run_id"] is None
+
+
 @pytest.mark.rich_registry
 def test_propose_is_the_route_for_roster_paths(cage, agentctl, monkeypatch):
     """kb apply refuses these under every provenance; propose is where they go,

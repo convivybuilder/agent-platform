@@ -8,11 +8,37 @@ record. The gh-calling IO is excluded; these pin the pure logic.
 """
 from __future__ import annotations
 
+import json
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
 import review_protocol as RP
+from mint_token_lifecycle import RevocationLedger
+
+
+class _CreatedResp:
+    status = 201
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+
+
+@contextmanager
+def _fake_read_token_env(repo_slug):
+    yield {}
+
+
+def _one_fresh_row():
+    return [{
+        "repo": "widget", "pr": 1, "round": 1, "reviewed_commit": "abc123",
+        "verdict": "APPROVE", "blocking": 0, "non_blocking": 0, "findings": 0,
+        "additions": 1, "deletions": 1, "changed_loc": 2,
+        "producer_agent": "bug-fixer", "producer_model": "m",
+        "pr_state": "MERGED", "pr_created_at": "2026-10-01T00:00:00Z",
+        "comment_at": "2026-10-01T01:00:00Z", "escaped_to_prod": None,
+        "harvested_at": "2026-10-01T02:00:00Z",
+    }]
 
 
 # --- _count_findings ---------------------------------------------------------
@@ -297,8 +323,12 @@ def test_main_threads_the_minted_tokens_env_into_every_gh_call(
     """Drives `main`'s real `GA.read_token_env` (only `GA.installed_app` and
     `GA.mint_token` are stubbed — `GA.gh_env` runs for real): the minted
     token lands in `GH_TOKEN`, and `GH_CONFIG_DIR` is an empty, throwaway
-    directory, on every `gh` call `harvest_pr` makes for the repo."""
-    from contextlib import contextmanager
+    directory, on every `gh` call `harvest_pr` makes for the repo.
+
+    The stubbed `mint_token` revokes its token the instant the `with` block
+    that yielded it exits; `fake_run` asserts the token it was handed is
+    still live, catching a `gh` call that ran after that block had already
+    closed (PR #1254's `publish_scan` shape)."""
     from pathlib import Path
 
     monkeypatch.setattr(security_scorecard, "agent_prs",
@@ -311,20 +341,20 @@ def test_main_threads_the_minted_tokens_env_into_every_gh_call(
         security_scorecard.GA, "installed_app",
         lambda: security_scorecard.GA.InstalledApp(app_id="1", key_path=Path("/dev/null"), slug=None))
 
-    @contextmanager
-    def fake_mint_token(repo_slug, verb, *, key_path, app_id,
-                        label="the install's GitHub App", opener=None):
+    ledger = RevocationLedger()
+
+    def _check(repo_slug, verb):
         assert repo_slug == "convivy/widget"
         assert verb == "read"
-        yield "ghs_minted_token"
-
-    monkeypatch.setattr(security_scorecard.GA, "mint_token", fake_mint_token)
+    monkeypatch.setattr(security_scorecard.GA, "mint_token",
+                        ledger.mint_token_stub(token="ghs_minted_token", check=_check))
 
     captured = []
 
     def fake_run(argv, **kwargs):
         env = kwargs.get("env")
         assert env["GH_TOKEN"] == "ghs_minted_token"
+        ledger.assert_live(env["GH_TOKEN"])
         config_dir = Path(env["GH_CONFIG_DIR"])
         assert config_dir.is_dir()
         assert list(config_dir.iterdir()) == []
@@ -368,3 +398,65 @@ def test_a_mint_failure_runs_no_gh_process_for_that_repo(
     err = capsys.readouterr().err
     assert "cannot mint a GitHub token for widget" in err
     assert "no App key configured" in err
+
+
+# --- main() records security-report.json in the Archives (E39, CQ·641) ------
+
+
+def _main_with_one_fresh_row(security_scorecard, monkeypatch, tmp_path, argv):
+    ss = security_scorecard
+    monkeypatch.setattr(ss, "agent_prs",
+                        lambda days: {"widget": {1: {"producer_agent": "bug-fixer",
+                                                      "producer_model": "m"}}})
+    monkeypatch.setattr(ss, "harvest_pr", lambda repo, pr, ctx, env: _one_fresh_row())
+    monkeypatch.setattr(ss.GA, "read_token_env", _fake_read_token_env)
+    monkeypatch.setattr(ss, "LEDGER_PATH", tmp_path / "security.jsonl")
+    monkeypatch.setattr(ss, "REPORT_PATH", tmp_path / "security-report.json")
+    monkeypatch.setattr(ss.sys, "argv", argv)
+    return ss
+
+
+def test_main_posts_the_security_report_to_the_archives(security_scorecard, monkeypatch, tmp_path):
+    ss = _main_with_one_fresh_row(security_scorecard, monkeypatch, tmp_path,
+                                  ["security-scorecard"])
+    monkeypatch.setenv(ss.signal_client.TOKEN_ENV, "t")
+
+    seen = {}
+
+    def fake_urlopen(req, timeout=None):
+        seen["body"] = json.loads(req.data)
+        return _CreatedResp()
+
+    monkeypatch.setattr(ss.signal_client.urllib.request, "urlopen", fake_urlopen)
+
+    assert ss.main() == 0
+    on_disk = (tmp_path / "security-report.json").read_text()
+    body = seen["body"]
+    assert body["kind"] == "security-report"
+    assert body["product"] == "platform"
+    assert body["stream"] == "security-scorecard"
+    assert body["content"] == on_disk
+    assert body["meta"]["job"] == "security-scorecard"
+    assert body["meta"]["generated_at"] == json.loads(on_disk)["generated_at"]
+
+
+def test_no_write_mode_posts_nothing(security_scorecard, monkeypatch, tmp_path):
+    """`--no-write` produced no report, so nothing is recorded either."""
+    ss = _main_with_one_fresh_row(security_scorecard, monkeypatch, tmp_path,
+                                  ["security-scorecard", "--no-write"])
+    posted = []
+    monkeypatch.setattr(ss.signal_client, "post_report_snapshot",
+                        lambda *a, **k: posted.append(a) or "created")
+
+    assert ss.main() == 0
+    assert posted == []
+    assert not (tmp_path / "security-report.json").exists()
+
+
+def test_report_file_still_written_when_the_post_fails(security_scorecard, monkeypatch, tmp_path):
+    ss = _main_with_one_fresh_row(security_scorecard, monkeypatch, tmp_path,
+                                  ["security-scorecard"])
+    monkeypatch.setattr(ss.signal_client, "post_report_snapshot", lambda *a, **k: "error:boom")
+
+    assert ss.main() == 0
+    assert (tmp_path / "security-report.json").exists()

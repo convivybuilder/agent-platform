@@ -111,6 +111,30 @@ def _correlation_from_kwargs(kwargs: dict) -> dict:
     }
 
 
+def _consumer_from_kwargs(kwargs: dict) -> str | None:
+    """Extract the calling virtual key's consumer tag, or None when absent.
+
+    gateway-mint-keys (E17·1) mints each consumer's key with
+    POST /key/generate {"metadata": {"consumer": <name>}}. LiteLLM echoes a
+    key's own metadata dict back on every call it authenticates, written into
+    the request's metadata container as user_api_key_metadata
+    (litellm/proxy/litellm_pre_call_utils.py line ~1611, verified against the
+    gateway venv's installed litellm). That container is "metadata" or
+    "litellm_metadata" depending on endpoint shape — the same split
+    _correlation_from_kwargs resolves for headers — so check both and use
+    whichever actually carries a "consumer" key.
+    """
+    litellm_params = kwargs.get("litellm_params") or {}
+    for container in (litellm_params.get("metadata"),
+                      litellm_params.get("litellm_metadata")):
+        if not isinstance(container, dict):
+            continue
+        key_meta = container.get("user_api_key_metadata")
+        if isinstance(key_meta, dict) and "consumer" in key_meta:
+            return key_meta["consumer"]
+    return None
+
+
 def _cache_tokens(usage, tokens_in: int) -> tuple[int | None, int | None]:
     """Return (cache_read_tokens, cache_miss_tokens), or (None, None) when the
     provider reports no cache split.
@@ -274,6 +298,7 @@ class SpendCallback(_BASE):
                                       cache_read, cache_miss)
 
             corr = _correlation_from_kwargs(kwargs)
+            consumer = _consumer_from_kwargs(kwargs)
             record = {
                 "ts": ts,
                 "model": model,
@@ -281,6 +306,7 @@ class SpendCallback(_BASE):
                 "tokens_out": int(tokens_out),
                 "usd": round(float(cost), 6),
                 "request_id": request_id,
+                "consumer": consumer,
             }
             # Cache split (when the provider reports it) — the lever behind real
             # cost on prompt-caching models; lets the spend log be reconciled

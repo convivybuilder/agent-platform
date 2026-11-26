@@ -49,6 +49,16 @@ def _guards_from_this_checkout(CB, monkeypatch):
     monkeypatch.setattr(CB, "default_tools_dir", lambda: TOOLS)
 
 
+@pytest.fixture(autouse=True)
+def _no_real_xcode_select(CP, monkeypatch):
+    """`probe_env` resolves `RS.codex_git_path_prefix()` on every call (CQ·728);
+    stubbed to None by default so no test here shells out to a real
+    `xcode-select` — the same determinism rule `_codex_version` already gives
+    `codex --version`. The PATH-prepend tests override this stub back to a
+    fixed path to exercise the real behaviour."""
+    monkeypatch.setattr(CP.RS, "codex_git_path_prefix", lambda: None)
+
+
 VERSION = "codex-cli 0.153.2"
 
 
@@ -477,6 +487,59 @@ def test_the_probe_env_marks_only_an_explicit_probe_launch(CP, tmp_path):
     base = {"PATH": "/bin", "AGENTCTL_CODEX_PROBE": "1"}  # even if ambient, filtered out
     assert CP.PROBE_ROLE_ENV not in CP.probe_env(base, tmp_path)
     assert CP.probe_env(base, tmp_path, is_probe=True)[CP.PROBE_ROLE_ENV] == "1"
+
+
+def test_the_probe_env_prepends_the_resolved_developer_dirs_usr_bin_to_path(
+        CP, tmp_path, monkeypatch):
+    """CQ·728: with no `git_path_dir` given (`cmd_codex_probe`'s own call shape),
+    `RS.codex_git_path_prefix()`'s resolution goes first on PATH — ahead of
+    everything `base` already carried — so `git` resolves to the real binary
+    there, never the `/usr/bin` xcrun dispatch stub."""
+    dev_usr_bin = tmp_path / "DeveloperDir" / "usr" / "bin"
+    monkeypatch.setattr(CP.RS, "codex_git_path_prefix", lambda: str(dev_usr_bin))
+    env = CP.probe_env({"PATH": "/bin:/usr/bin"}, tmp_path)
+    assert env["PATH"] == f"{dev_usr_bin}{os.pathsep}/bin:/usr/bin"
+
+
+def test_the_probe_env_leaves_path_unchanged_and_logs_once_on_a_failed_resolution(
+        CP, tmp_path, monkeypatch, capsys):
+    """CQ·728: a failed resolution (`None`) must never refuse the launch — PATH
+    stays exactly what `base` gave it, and the dispatcher logs one line saying
+    why."""
+    monkeypatch.setattr(CP.RS, "codex_git_path_prefix", lambda: None)
+    env = CP.probe_env({"PATH": "/bin:/usr/bin"}, tmp_path)
+    assert env["PATH"] == "/bin:/usr/bin"
+    err = capsys.readouterr().err
+    assert "could not resolve" in err
+
+
+def test_the_probe_env_prepends_an_explicit_git_path_dir_as_is(CP, tmp_path, monkeypatch):
+    """CQ·728 round 1: a caller that gives `git_path_dir` explicitly (the
+    dispatched-reviewer launch) gets it prepended verbatim, never
+    `RS.codex_git_path_prefix()`'s own whole-`usr/bin` fallback — so a reviewer
+    launch's PATH gains only what that directory holds."""
+    git_path_dir = tmp_path / "git-path-dir"
+    monkeypatch.setattr(CP.RS, "codex_git_path_prefix",
+                        lambda: (_ for _ in ()).throw(AssertionError(
+                            "codex_git_path_prefix must not be called when "
+                            "git_path_dir is given explicitly")))
+    env = CP.probe_env({"PATH": "/bin:/usr/bin"}, tmp_path, git_path_dir=git_path_dir)
+    assert env["PATH"] == f"{git_path_dir}{os.pathsep}/bin:/usr/bin"
+
+
+def test_the_probe_env_leaves_path_unchanged_on_an_explicit_none_git_path_dir(
+        CP, tmp_path, monkeypatch, capsys):
+    """CQ·728 round 1: a caller that gives `git_path_dir=None` explicitly — its
+    own resolution having failed — gets PATH left unchanged and one log line,
+    never `RS.codex_git_path_prefix()`'s own broader fallback resolution."""
+    monkeypatch.setattr(CP.RS, "codex_git_path_prefix",
+                        lambda: (_ for _ in ()).throw(AssertionError(
+                            "codex_git_path_prefix must not be called when "
+                            "git_path_dir is given explicitly, even as None")))
+    env = CP.probe_env({"PATH": "/bin:/usr/bin"}, tmp_path, git_path_dir=None)
+    assert env["PATH"] == "/bin:/usr/bin"
+    err = capsys.readouterr().err
+    assert "could not resolve" in err
 
 
 def _spawn_args(**kw):

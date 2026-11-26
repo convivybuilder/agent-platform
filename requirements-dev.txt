@@ -7,7 +7,7 @@ ruff>=0.5
 # knowledge-ctx imports PyYAML at module load; the test harness loads that CLI
 # via importlib, so the dep must be present to exercise detect_project.
 pyyaml>=6.0
-# tests/test_deck_signature.py and tests/test_kb_apply.py import
-# lib/agent-platform/deck_signature.py, which needs cryptography (see
-# requirements.txt) directly since CI installs only this file, not mcp.
+# tests/test_bosun_registration.py imports lib/agent-platform/
+# bosun_registration.py, which needs cryptography (see requirements.txt)
+# directly since CI installs only this file, not mcp.
 cryptography==50.0.1

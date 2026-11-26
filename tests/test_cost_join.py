@@ -723,6 +723,49 @@ def test_a_co_session_record_never_enters_the_corpus(cj_root):
         "is no longer testing what it claims to test")
 
 
+# --- node_filter: scoping every row before any arithmetic (E3·2) --------------
+
+
+def test_index_nodes_node_filter_excludes_a_node_before_it_is_indexed(cj_root):
+    """A node `node_filter` refuses never reaches the returned dict at all —
+    not merely absent from a later total."""
+    _mk_run(cj_root, "2026-06-10", "run-keep", usd=1.0)
+    _mk_run(cj_root, "2026-06-10", "run-drop", usd=2.0)
+    nodes = cj.index_nodes(WIN_START, WIN_END,
+                           node_filter=lambda n: n["run_id"] == "run-keep")
+    assert set(nodes) == {"run-keep"}
+
+
+def test_build_item_costs_threads_node_filter_through(cj_root):
+    """A run `node_filter` excludes never joins its item, never counts toward
+    `run_count`, and never appears in `unattributed` — the three places a
+    filtered-out run could otherwise still leak into the report."""
+    _mk_attributed_run(cj_root, "2026-06-10", "run-keep", issue="issue_A", usd=1.0)
+    _mk_attributed_run(cj_root, "2026-06-10", "run-drop", issue="issue_A", usd=9.0)
+    report = cj.build_item_costs(WIN_START, WIN_END, [_item("issue_A")],
+                                 node_filter=lambda n: n["run_id"] == "run-keep")
+    assert report["run_count"] == 1
+    [row] = report["items"]
+    assert row["run_ids"] == ["run-keep"]
+    assert row["by_billing_source"]["subscription_credit"]["usd"] == 1.0
+    assert report["unattributed"]["count"] == 0
+
+
+def test_build_outcome_table_threads_node_filter_through(cj_root):
+    """The same filter, threaded into `build_outcome_table`'s own `rows` and
+    `coverage` — both built from `index_nodes`, not only from the item join
+    `build_item_costs` already covers above."""
+    _mk_attributed_run(cj_root, "2026-06-10", "run-keep", issue="issue_A", usd=1.0)
+    _mk_attributed_run(cj_root, "2026-06-10", "run-drop", issue="issue_A", usd=9.0)
+    table = cj.build_outcome_table(WIN_START, WIN_END, [_item("issue_A", state="fixed")], set(),
+                                   node_filter=lambda n: n["run_id"] == "run-keep")
+    [row] = table["rows"]
+    assert row["lanes"]["subscription_credit"]["runs"] == 1
+    assert row["lanes"]["subscription_credit"]["usd"] == 1.0
+    assert table["coverage"]["by_agent"]["coder"] == {
+        "runs_with_work_item": 1, "runs_without_work_item": 0}
+
+
 def test_the_quota_fields_ride_through_to_the_row(cj_root):
     """A spend view cannot answer "were we inside the plan" from the dollar
     figures beside it — those are API-rate estimates on subscription usage

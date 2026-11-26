@@ -62,12 +62,15 @@ def app():
     return GA.installed_app()
 
 
-# `rehearsal` is excluded here: unlike every other verb it refuses
-# REPO_SLUG outright (E10 S11, platform/specs/github-credential-seam — it
-# mints only for `<owner>/builder-merge-rehearsal` with owner listed in the
-# operator's own config), so it needs tools/merge-refusal-rehearsal's own
-# live run against a throwaway repository, not this one.
-@pytest.mark.parametrize("verb", sorted(v for v in GA.VERB_PERMISSIONS if v != "rehearsal"))
+# `rehearsal` and `jcard-merge` are excluded here: unlike every other verb,
+# each refuses REPO_SLUG outright (E10 S11, platform/specs/github-credential-
+# seam, and platform/decisions/0111 item 2 — each mints only for one fixed
+# repository name with owner listed in the operator's own config), and
+# `jcard-merge` mints against a SEPARATE App's key, never `app` (the
+# convivy-bosun App this module resolves). Each needs its own live run
+# against its own repository and App, not this one.
+@pytest.mark.parametrize(
+    "verb", sorted(v for v in GA.VERB_PERMISSIONS if v not in ("rehearsal", "jcard-merge")))
 def test_mint_grants_exactly_the_verbs_requested_permissions_on_one_repo(mint_log, app, verb):
     payload = GA.mint(REPO_SLUG, verb, key_path=app.key_path, app_id=app.app_id)
     try:

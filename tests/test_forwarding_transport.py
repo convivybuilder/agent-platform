@@ -17,6 +17,8 @@ import threading
 import time
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib" / "agent-platform"))
 
 import forwarding_transport as FT  # noqa: E402
@@ -142,6 +144,232 @@ def test_the_request_line_and_headers_sent_are_exactly_what_was_given():
     assert b"Host: keel\r\n" in received["raw"]
     assert b"Authorization: Bearer tok\r\n" in received["raw"]
     assert received["raw"].endswith(b"\r\n\r\nbody")
+
+
+# --- every request carries exactly one Host header --------------------------
+
+def test_a_request_with_no_host_header_gets_exactly_one_host_localhost_line():
+    """The forwarding daemon's upstream runs uvicorn, which answers an
+    HTTP/1.1 request carrying no `Host` with a bare 400 and no JSON body —
+    exactly what every `_card_call` request got, since it never set a `Host`
+    header itself (the live proof behind this fix)."""
+    client_sock, server_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    received = {}
+
+    def capture():
+        server_sock.settimeout(5)
+        data = b""
+        while b"\r\n\r\n" not in data:
+            data += server_sock.recv(4096)
+        received["raw"] = data
+        server_sock.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+        server_sock.close()
+
+    thread = threading.Thread(target=capture)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 5
+        result = FT._exchange(
+            client_sock, method="GET", target="/items",
+            headers=[("X-Individuator-Card", "handle")], body=b"", deadline=deadline)
+    finally:
+        thread.join(timeout=5)
+        client_sock.close()
+
+    assert result.ok
+    host_lines = [line for line in received["raw"].split(b"\r\n") if line.lower().startswith(b"host:")]
+    assert host_lines == [b"Host: localhost"]
+
+
+def test_a_caller_supplied_host_header_is_kept_and_not_duplicated():
+    """A caller's own `Host` (matched case-insensitively, any case) survives
+    unchanged, and the wire still carries exactly one `Host` line."""
+    client_sock, server_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    received = {}
+
+    def capture():
+        server_sock.settimeout(5)
+        data = b""
+        while b"\r\n\r\n" not in data:
+            data += server_sock.recv(4096)
+        received["raw"] = data
+        server_sock.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+        server_sock.close()
+
+    thread = threading.Thread(target=capture)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 5
+        result = FT._exchange(
+            client_sock, method="GET", target="/items",
+            headers=[("host", "example.invalid")], body=b"", deadline=deadline)
+    finally:
+        thread.join(timeout=5)
+        client_sock.close()
+
+    assert result.ok
+    host_lines = [line for line in received["raw"].split(b"\r\n") if line.lower().startswith(b"host:")]
+    assert host_lines == [b"host: example.invalid"]
+
+
+def test_a_post_with_a_body_and_no_content_length_gets_exactly_one_line():
+    """The daemon's own framing check reads a request with no
+    `Content-Length` and no `Transfer-Encoding` as having no body at all, so
+    the body bytes are read as the start of a second, pipelined request and
+    the daemon refuses the whole exchange with 400 "bytes after the first
+    complete request begin a second request" — confirmed live against the
+    forwarding socket on 2026-11-15."""
+    client_sock, server_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    received = {}
+
+    def capture():
+        server_sock.settimeout(5)
+        data = b""
+        while b"\r\n\r\n" not in data:
+            data += server_sock.recv(4096)
+        received["raw"] = data
+        server_sock.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+        server_sock.close()
+
+    thread = threading.Thread(target=capture)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 5
+        result = FT._exchange(
+            client_sock, method="POST", target="/cards/some-handle",
+            headers=[("Host", "localhost")], body=b"card body", deadline=deadline)
+    finally:
+        thread.join(timeout=5)
+        client_sock.close()
+
+    assert result.ok
+    cl_lines = [line for line in received["raw"].split(b"\r\n")
+                if line.lower().startswith(b"content-length:")]
+    assert cl_lines == [b"Content-Length: 9"]
+
+
+def test_a_caller_supplied_content_length_is_kept_and_not_duplicated():
+    client_sock, server_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    received = {}
+
+    def capture():
+        server_sock.settimeout(5)
+        data = b""
+        while b"\r\n\r\n" not in data:
+            data += server_sock.recv(4096)
+        received["raw"] = data
+        server_sock.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+        server_sock.close()
+
+    thread = threading.Thread(target=capture)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 5
+        result = FT._exchange(
+            client_sock, method="POST", target="/cards/some-handle",
+            headers=[("Host", "localhost"), ("Content-Length", "9")],
+            body=b"card body", deadline=deadline)
+    finally:
+        thread.join(timeout=5)
+        client_sock.close()
+
+    assert result.ok
+    cl_lines = [line for line in received["raw"].split(b"\r\n")
+                if line.lower().startswith(b"content-length:")]
+    assert cl_lines == [b"Content-Length: 9"]
+
+
+def test_a_get_with_an_empty_body_carries_no_content_length():
+    client_sock, server_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    received = {}
+
+    def capture():
+        server_sock.settimeout(5)
+        data = b""
+        while b"\r\n\r\n" not in data:
+            data += server_sock.recv(4096)
+        received["raw"] = data
+        server_sock.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+        server_sock.close()
+
+    thread = threading.Thread(target=capture)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 5
+        result = FT._exchange(
+            client_sock, method="GET", target="/items",
+            headers=[("Host", "localhost")], body=b"", deadline=deadline)
+    finally:
+        thread.join(timeout=5)
+        client_sock.close()
+
+    assert result.ok
+    cl_lines = [line for line in received["raw"].split(b"\r\n")
+                if line.lower().startswith(b"content-length:")]
+    assert cl_lines == []
+
+
+def test_a_request_with_transfer_encoding_gets_no_content_length_added():
+    client_sock, server_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    received = {}
+
+    def capture():
+        server_sock.settimeout(5)
+        data = b""
+        while b"\r\n\r\n" not in data:
+            data += server_sock.recv(4096)
+        received["raw"] = data
+        server_sock.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+        server_sock.close()
+
+    thread = threading.Thread(target=capture)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 5
+        result = FT._exchange(
+            client_sock, method="POST", target="/cards/some-handle",
+            headers=[("Host", "localhost"), ("Transfer-Encoding", "chunked")],
+            body=b"9\r\ncard body\r\n0\r\n\r\n", deadline=deadline)
+    finally:
+        thread.join(timeout=5)
+        client_sock.close()
+
+    assert result.ok
+    cl_lines = [line for line in received["raw"].split(b"\r\n")
+                if line.lower().startswith(b"content-length:")]
+    assert cl_lines == []
+
+
+def test_a_request_with_no_host_header_parses_as_a_complete_request_under_h11():
+    h11 = pytest.importorskip("h11")
+    client_sock, server_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    received = {}
+
+    def capture():
+        server_sock.settimeout(5)
+        data = b""
+        while b"\r\n\r\n" not in data:
+            data += server_sock.recv(4096)
+        received["raw"] = data
+        server_sock.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+        server_sock.close()
+
+    thread = threading.Thread(target=capture)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 5
+        result = FT._exchange(
+            client_sock, method="GET", target="/items",
+            headers=[("X-Individuator-Card", "handle")], body=b"", deadline=deadline)
+    finally:
+        thread.join(timeout=5)
+        client_sock.close()
+
+    assert result.ok
+    conn = h11.Connection(h11.SERVER)
+    conn.receive_data(received["raw"])
+    event = conn.next_event()
+    assert isinstance(event, h11.Request)
 
 
 # --- failures, each with a named reason -------------------------------------

@@ -450,6 +450,8 @@ def test_the_outcomes_cli_needs_no_course_argument(work_item_cost, monkeypatch, 
                 "cannot_be_measured": True, "reason": "no attributed runs"}
 
     monkeypatch.setattr(cj, "build_outcome_table", fake_build)
+    monkeypatch.setattr(cj, "build_no_work_item_table",
+                        lambda start, end, items: {"window": {}, "rows": []})
     assert work_item_cost.main(["--outcomes"]) == 0
     out = capsys.readouterr().out
     assert "Cost per outcome" in out
@@ -477,10 +479,17 @@ def test_the_outcomes_cli_renders_rows_and_coverage(work_item_cost, monkeypatch,
         }
 
     monkeypatch.setattr(cj, "build_outcome_table", fake_build)
+    monkeypatch.setattr(
+        cj, "build_no_work_item_table",
+        lambda start, end, items: {"window": {}, "rows": [
+            {"agent": "explainer", "model": "claude-sonnet-4-6", "label": "changelog",
+             "runs": 3, "usd": 0.6, "unpriced_models": [], "cost_missing_runs": 0,
+             "completed_runs": 3, "errored_runs": 0, "median_completed_usd": 0.2}]})
     assert work_item_cost.main(["--outcomes"]) == 0
     out = capsys.readouterr().out
     assert "coder" in out and "epic" in out and "$2.00" in out
     assert "coder: 1 with, 1 without" in out
+    assert "explainer" in out and "changelog" in out and "$0.60" in out
 
 
 def test_the_outcomes_cli_json_mode_prints_the_full_structure(
@@ -508,10 +517,130 @@ def test_the_outcomes_cli_json_mode_prints_the_full_structure(
         assert queue_ids == {"cq_widget"}
         return outcome
 
+    no_work_item = {"window": {}, "rows": []}
     monkeypatch.setattr(cj, "build_outcome_table", fake_build)
+    monkeypatch.setattr(cj, "build_no_work_item_table",
+                        lambda start, end, items: no_work_item)
     assert work_item_cost.main(["--outcomes", "--json", "--days", "14"]) == 0
     payload = json.loads(capsys.readouterr().out)
-    assert payload == outcome
+    assert payload == {**outcome, "no_work_item": no_work_item}
+
+
+# --- cost_join.build_no_work_item_table, end to end (model-fit plan step 3) --
+
+
+WIN_START = datetime(2026, 6, 1, tzinfo=timezone.utc)
+WIN_END = datetime(2026, 6, 30, tzinfo=timezone.utc)
+
+
+def _mk_unlinked_run(runs_root, date, run_id, *, agent="explainer",
+                     model="claude-sonnet-4-6", label=None, usd=1.0,
+                     exit_status="completed", cost_missing=False,
+                     started="2026-06-10T08:00:00Z", repo="widget"):
+    """A run dir with no meta.issue and no PR link, so build_item_costs' own
+    join leaves it unattributed — the explainer/web-researcher shape
+    build_no_work_item_table exists to surface. `cost_missing=True` writes no
+    cost.json at all, the same way a run still in flight has none."""
+    d = runs_root / date / run_id
+    d.mkdir(parents=True)
+    meta = {"run_id": run_id, "agent": agent, "model": model, "repo": repo,
+            "task": "", "parent_run": None, "profile": "", "started_at": started,
+            "billing_source": "subscription_credit"}
+    if label is not None:
+        meta["label"] = label
+    (d / "meta.json").write_text(json.dumps(meta))
+    if not cost_missing:
+        (d / "cost.json").write_text(json.dumps(
+            {"usd": usd, "by_model": {model: {"usd": usd}}}))
+    (d / "outcome.json").write_text(json.dumps({"exit_status": exit_status}))
+    return d
+
+
+def test_no_work_item_table_groups_by_agent_model_and_label_prefix(
+        work_item_cost, monkeypatch, tmp_path):
+    runs = tmp_path / "agent-runs"
+    runs.mkdir()
+    monkeypatch.setattr(cj, "RUNS_ROOT", runs)
+    _mk_unlinked_run(runs, "2026-06-10", "run-a", agent="explainer",
+                     label="changelog:convivy/widget#12", usd=1.0)
+    _mk_unlinked_run(runs, "2026-06-10", "run-b", agent="explainer",
+                     label="changelog:convivy/widget#13", usd=3.0)
+    _mk_unlinked_run(runs, "2026-06-10", "run-c", agent="web-researcher",
+                     model="claude-haiku-5-5", label=None, usd=2.0)
+    table = cj.build_no_work_item_table(WIN_START, WIN_END, [])
+    rows = {(r["agent"], r["model"], r["label"]): r for r in table["rows"]}
+    assert rows[("explainer", "claude-sonnet-4-6", "changelog")]["runs"] == 2
+    assert rows[("explainer", "claude-sonnet-4-6", "changelog")]["usd"] == 4.0
+    assert rows[("web-researcher", "claude-haiku-5-5", None)]["runs"] == 1
+
+
+def test_no_work_item_table_counts_completed_and_errored_runs(
+        work_item_cost, monkeypatch, tmp_path):
+    runs = tmp_path / "agent-runs"
+    runs.mkdir()
+    monkeypatch.setattr(cj, "RUNS_ROOT", runs)
+    _mk_unlinked_run(runs, "2026-06-10", "run-a", exit_status="completed")
+    _mk_unlinked_run(runs, "2026-06-10", "run-b", exit_status="committed_not_pushed")
+    _mk_unlinked_run(runs, "2026-06-10", "run-c", exit_status="errored")
+    [row] = cj.build_no_work_item_table(WIN_START, WIN_END, [])["rows"]
+    assert row["runs"] == 3
+    assert row["completed_runs"] == 2       # completed + committed_not_pushed
+    assert row["errored_runs"] == 1
+
+
+def test_no_work_item_table_median_is_over_completed_runs_own_cost(
+        work_item_cost, monkeypatch, tmp_path):
+    """The errored run's cost must not pull the median: only a completed run's
+    own usd enters it."""
+    runs = tmp_path / "agent-runs"
+    runs.mkdir()
+    monkeypatch.setattr(cj, "RUNS_ROOT", runs)
+    _mk_unlinked_run(runs, "2026-06-10", "run-a", exit_status="completed", usd=1.0)
+    _mk_unlinked_run(runs, "2026-06-10", "run-b", exit_status="completed", usd=5.0)
+    _mk_unlinked_run(runs, "2026-06-10", "run-c", exit_status="completed", usd=2.0)
+    _mk_unlinked_run(runs, "2026-06-10", "run-d", exit_status="errored", usd=99.0)
+    [row] = cj.build_no_work_item_table(WIN_START, WIN_END, [])["rows"]
+    assert row["median_completed_usd"] == 2.0
+
+
+def test_no_work_item_table_a_run_with_missing_cost_is_excluded_from_cost_and_median(
+        work_item_cost, monkeypatch, tmp_path):
+    runs = tmp_path / "agent-runs"
+    runs.mkdir()
+    monkeypatch.setattr(cj, "RUNS_ROOT", runs)
+    _mk_unlinked_run(runs, "2026-06-10", "run-a", exit_status="completed", usd=2.0)
+    _mk_unlinked_run(runs, "2026-06-10", "run-b", exit_status="completed", cost_missing=True)
+    [row] = cj.build_no_work_item_table(WIN_START, WIN_END, [])["rows"]
+    assert row["runs"] == 2
+    assert row["completed_runs"] == 2
+    assert row["cost_missing_runs"] == 1
+    assert row["usd"] is None               # never summed as $0
+    assert row["median_completed_usd"] == 2.0     # run-b's missing cost never enters it
+    assert work_item_cost._money(row) == "None (cost missing: 1)"
+
+
+def test_no_work_item_table_leaves_out_a_run_with_a_work_item(
+        work_item_cost, monkeypatch, tmp_path):
+    """A run build_item_costs joins to an item (meta.issue) never enters this
+    table — it is the table above's to measure, not this one's."""
+    runs = tmp_path / "agent-runs"
+    runs.mkdir()
+    monkeypatch.setattr(cj, "RUNS_ROOT", runs)
+    d = runs / "2026-06-10" / "run-a"
+    d.mkdir(parents=True)
+    meta = {"run_id": "run-a", "agent": "coder", "model": "claude-sonnet-4-6", "repo": "widget",
+            "task": "", "parent_run": None, "profile": "", "started_at": "2026-06-10T08:00:00Z",
+            "billing_source": "subscription_credit", "issue": "issue_A"}
+    (d / "meta.json").write_text(json.dumps(meta))
+    (d / "cost.json").write_text(
+        json.dumps({"usd": 1.0, "by_model": {"claude-sonnet-4-6": {"usd": 1.0}}}))
+    (d / "outcome.json").write_text(json.dumps({"exit_status": "completed"}))
+    _mk_unlinked_run(runs, "2026-06-10", "run-b")
+
+    table = cj.build_no_work_item_table(WIN_START, WIN_END, [_item("issue_A")])
+    [row] = table["rows"]
+    assert row["agent"] == "explainer"
+    assert row["runs"] == 1
 
 
 # --- ledger reconciliation, end to end (E16·5) --------------------------------

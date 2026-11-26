@@ -89,6 +89,7 @@ usage: install-individuator [--ref=<git-ref>] [--repo=<path>] [--allow-non-main]
                              [--bosun-host=<name>] [--bosun-address=<host:port>]
                              [--root-ca=<path>] [--account=<name>]...
                              [--library-address=<host:port>]
+                             [--library-redeemer-token-file=<path>]
                              [--machine-name=<name>]
                              [--key-dir=<path>] [--install-dir=<path>]
                              [--config-path=<path>] [--launch-daemons-dir=<path>]
@@ -105,7 +106,9 @@ Must be run as root (sudo).
                               sudo; pass --repo if SUDO_USER is unset or root).
   --allow-non-main           Required to build anything other than main.
   --force                    Overwrite a live plist that differs from the template.
-  --status                   Print what commit is currently deployed and exit.
+  --status                   Print what commit is currently deployed, which
+                              of the register/forward/keel sockets exist
+                              under --socket-dir, and exit.
   --bosun-host=<name>        The Bosun's machine name (its certificate's URI SAN
                               is convivy://machine/<name>). Required unless
                               --status or a config already exists at --config-path.
@@ -113,15 +116,25 @@ Must be run as root (sudo).
   --root-ca=<path>           The Library's root certificate, PEM. Copied to a
                               root-owned file beside --config-path; the config
                               names that copy, never this path.
-  --account=<name>           A local account this machine's root daemon's
-                              Unix socket accepts a `register` request from.
-                              Repeat for more than one. Must match
-                              ^[A-Za-z_][A-Za-z0-9_.-]*$ and resolve to a uid
-                              via the system account database; a repeated
-                              name, or two names resolving to the same uid,
-                              is refused before anything is written. Required
-                              on a first install (default: the account `sudo`
-                              was run from, i.e. $SUDO_UID).
+  --account=<name>[:<entity>] A local account this machine's root daemon's
+                              Unix socket accepts a `register` request from,
+                              optionally followed by `:<entity>` naming the
+                              entity that account belongs to (platform/
+                              decisions/0099 item 6; library-protocol
+                              contract §2.7 — the Individuator sends
+                              `entity` at redemption from this map, never
+                              from the peer). Repeat for more than one. Both
+                              <name> and <entity> must match
+                              ^[A-Za-z_][A-Za-z0-9_.-]*$; <name> must also
+                              resolve to a uid via the system account
+                              database; a repeated name, or two names
+                              resolving to the same uid, is refused before
+                              anything is written. Required on a first
+                              install (default: the account `sudo` was run
+                              from, i.e. $SUDO_UID). Omitting `:<entity>`
+                              keeps that account's existing entity (if any)
+                              across a reinstall; a newly admitted account
+                              with no `:<entity>` has none.
   --library-address=<host:port> Where to dial the Library for the forwarding
                               endpoint's Library-destined routes (E12·2 slice
                               S5b). Optional, and independent of --bosun-host/
@@ -131,6 +144,19 @@ Must be run as root (sudo).
                               later run that never names it) means the
                               config carries no library_address at all, and
                               the daemon serves no forwarding socket.
+  --library-redeemer-token-file=<path> A file holding the root-held redeemer
+                              credential `POST /tokens/redeem` and
+                              `POST /tokens/revoke` present (E15·2 slice S3,
+                              platform/specs/library-card-client-plan PR 2).
+                              Copied into a 0600 root-owned file under
+                              --key-dir; the token's own bytes never appear
+                              in this script's own argv, only the path to
+                              them does. Optional and independent of every
+                              other flag. Omitted, the daemon's `card_status`
+                              answers `served: false` and it redeems no
+                              slip. Run with no carded run live: a daemon
+                              restart (this script bootstraps one) empties
+                              its in-memory card table.
   --machine-name=<name>      THIS machine's own name for the CSR (default:
                               `hostname -s`) — independent of --bosun-host,
                               which names a different machine.
@@ -166,6 +192,12 @@ library_address alone (preserving every other field already there, or
 freshly written by --bosun-host/--account in this same run); omitted, it
 leaves library_address exactly as it already was (absent, on a first
 install that never names it).
+
+--library-redeemer-token-file is independent of all of the above: given, it
+copies that one file's content into the redeemer credential's own root-owned
+file, touching nothing else this script writes; omitted, it leaves whatever
+redeemer credential is already installed (none, on a first install that
+never names it) untouched.
 EOF
   exit 2
 }
@@ -180,6 +212,7 @@ BOSUN_HOST=""
 BOSUN_ADDRESS=""
 ROOT_CA=""
 LIBRARY_ADDRESS=""
+LIBRARY_REDEEMER_TOKEN_FILE=""
 # Space-separated, one name per `--account`, in the order given — never a
 # bash array: an EMPTY array subscripted as "${arr[@]}" under this script's
 # own `set -u` throws "unbound variable" on bash 3.2 (confirmed against
@@ -195,6 +228,14 @@ LAUNCH_DAEMONS_DIR="/Library/LaunchDaemons"
 SOCKET_DIR="/var/db/individuator-daemon"
 DAEMON_LOG="/var/log/individuator.out.log"
 SELF_TEST_WAIT_SECONDS=5
+# Both env-var-only (no flag): FOR TESTS, so a stub launchctl, and a poll
+# bound short enough to run in a test, can be substituted without touching
+# PATH. LAUNCHCTL_POLL_SECONDS bounds every "wait for launchd to actually
+# remove/accept the job" poll below, not --self-test-wait-seconds, which
+# bounds only the daemon's own self-test line.
+LAUNCHCTL="${INDIVIDUATOR_LAUNCHCTL:-launchctl}"
+LAUNCHCTL_POLL_SECONDS="${INDIVIDUATOR_LAUNCHCTL_POLL_SECONDS:-10}"
+LAUNCHCTL_TARGET="system/com.convivy.individuator"
 # FOR TESTS ONLY: skips the git-archive + `swift build` step entirely and
 # installs whatever is already at --build-dir/individuator{,-daemon} —
 # the bash test suite stubs those two binaries rather than compiling a
@@ -222,6 +263,7 @@ for arg in "$@"; do
     --root-ca=*) ROOT_CA="${arg#--root-ca=}" ;;
     --account=*) ACCOUNT_NAMES="$ACCOUNT_NAMES ${arg#--account=}" ;;
     --library-address=*) LIBRARY_ADDRESS="${arg#--library-address=}" ;;
+    --library-redeemer-token-file=*) LIBRARY_REDEEMER_TOKEN_FILE="${arg#--library-redeemer-token-file=}" ;;
     --machine-name=*) MACHINE_NAME="${arg#--machine-name=}" ;;
     --key-dir=*) KEY_DIR="${arg#--key-dir=}" ;;
     --install-dir=*) INSTALL_DIR="${arg#--install-dir=}" ;;
@@ -259,10 +301,42 @@ build_release_binaries() {
   ( cd "$1" && swift build -c release --product individuator-daemon ) || return 1
 }
 
+# wait_for_absent <target> — polls `launchctl print <target>` until it fails
+# (launchd reports no such service), bounded by $LAUNCHCTL_POLL_SECONDS.
+# `launchctl bootout` returns before launchd has actually finished removing
+# the job (production occurrence, 2026-11-16: a `bootstrap` issued right
+# after `bootout` raced the removal and was refused — "Bootstrap ... failed
+# (37: Operation already in progress)" — leaving no daemon running while the
+# installer only warned and carried on). Returns 1, rather than looping
+# forever, if the bound elapses with the job still reported present.
+wait_for_absent() { # <target>
+  _wfa_waited=0
+  while "$LAUNCHCTL" print "$1" >/dev/null 2>&1; do
+    [ "$_wfa_waited" -ge "$LAUNCHCTL_POLL_SECONDS" ] && return 1
+    sleep 1
+    _wfa_waited=$((_wfa_waited + 1))
+  done
+  return 0
+}
+
 # --- --status: no install side effects --------------------------------------
 if [ "$STATUS_ONLY" -eq 1 ]; then
   if [ -f "$INSTALL_DIR/DEPLOYED_COMMIT" ]; then
     cat "$INSTALL_DIR/DEPLOYED_COMMIT"
+    # The three sockets the daemon serves side by side under $SOCKET_DIR
+    # (register.sock for `register`/`authorize`, forward.sock for the
+    # forwarding endpoint, keel.sock for the Deck-to-Keel wire, CQ·688) —
+    # each created by the daemon itself on its own first bind, never by
+    # this script, so "not present" here means the daemon has not bound it
+    # yet (or never will: forward.sock stays absent with no
+    # --library-address configured), not that something failed.
+    for _sock_file in register.sock forward.sock keel.sock; do
+      if [ -S "$SOCKET_DIR/$_sock_file" ]; then
+        echo "${_sock_file%.sock}_socket: $SOCKET_DIR/$_sock_file (present)"
+      else
+        echo "${_sock_file%.sock}_socket: $SOCKET_DIR/$_sock_file (not present)"
+      fi
+    done
     exit 0
   fi
   echo "install-individuator: nothing deployed yet at $INSTALL_DIR" >&2
@@ -388,14 +462,22 @@ fi
 # the duplicate, rather than reaching IndividuatorRootConfig.load as a
 # config that only fails closed there, or main.swift's admitted-accounts
 # dictionary build trapping on a duplicate key (reviewer's finding, same
-# round). ACCOUNT_PAIRS collects "<uid>:<name>" tokens, one per --account,
-# in order — uid resolved HERE, by this script itself, never carried
+# round). An optional `:<entity>` suffix (E15·2 slice S2) is split off
+# before the name is validated, and checked against the SAME character
+# class — account names already forbid a colon, so splitting on the first
+# one is unambiguous. ACCOUNT_PAIRS collects "<uid>:<name>:<entity>"
+# tokens, one per --account, in order, <entity> empty when this run's flag
+# named none — uid resolved HERE, by this script itself, never carried
 # forward as the operator's own argument text. --------------------------
 ACCOUNT_PAIRS=""
 if [ -n "$ACCOUNT_NAMES" ]; then
   _seen_account_names=""
   _seen_account_uids=""
-  for _name in $ACCOUNT_NAMES; do
+  for _raw in $ACCOUNT_NAMES; do
+    case "$_raw" in
+      *:*) _entity="${_raw#*:}"; _name="${_raw%%:*}" ;;
+      *) _entity=""; _name="$_raw" ;;
+    esac
     case "$_name" in
       [A-Za-z_]*) ;;
       *) echo "install-individuator: invalid --account name: $_name" >&2; exit 2 ;;
@@ -403,6 +485,15 @@ if [ -n "$ACCOUNT_NAMES" ]; then
     case "$_name" in
       *[!A-Za-z0-9_.-]*) echo "install-individuator: invalid --account name: $_name" >&2; exit 2 ;;
     esac
+    if [ -n "$_entity" ]; then
+      case "$_entity" in
+        [A-Za-z_]*) ;;
+        *) echo "install-individuator: invalid --account entity: $_entity" >&2; exit 2 ;;
+      esac
+      case "$_entity" in
+        *[!A-Za-z0-9_.-]*) echo "install-individuator: invalid --account entity: $_entity" >&2; exit 2 ;;
+      esac
+    fi
     case " $_seen_account_names " in
       *" $_name "*) echo "install-individuator: duplicate --account: $_name" >&2; exit 2 ;;
     esac
@@ -418,7 +509,7 @@ if [ -n "$ACCOUNT_NAMES" ]; then
     esac
     _seen_account_names="$_seen_account_names $_name"
     _seen_account_uids="$_seen_account_uids $_uid"
-    ACCOUNT_PAIRS="$ACCOUNT_PAIRS $_uid:$_name"
+    ACCOUNT_PAIRS="$ACCOUNT_PAIRS $_uid:$_name:$_entity"
   done
 fi
 if [ -z "$ACCOUNT_PAIRS" ] && [ ! -f "$CONFIG_PATH" ]; then
@@ -530,10 +621,16 @@ say "Installed: $INSTALL_DIR (commit $SHA)"
 # recreates this itself on every start, since launchd's KeepAlive restarts
 # it after a crash — this step exists so the directory, and its whole
 # ancestor chain, is already correct before the plist is ever bootstrapped
-# below, rather than depending on the daemon's first run to get it right. --
+# below, rather than depending on the daemon's first run to get it right.
+# Shared by all three sockets the daemon binds inside it on its own first
+# start (register.sock, forward.sock, and keel.sock for the Deck-to-Keel
+# wire, CQ·688) — this script prepares the one directory they sit in and
+# never touches a socket file itself; see --status above for how to check
+# which of the three the daemon has actually bound. ------------------------
 mkdir -p "$SOCKET_DIR"
 chown root:wheel "$SOCKET_DIR" 2>/dev/null || true
 chmod 755 "$SOCKET_DIR"
+say "Socket directory ready (register.sock, forward.sock, keel.sock bind here): $SOCKET_DIR"
 
 INDIVIDUATOR_BIN="$INSTALL_DIR/individuator"
 
@@ -582,9 +679,9 @@ else
   # --config-path, when something is, to preserve the half of the config
   # (bosun_host/bosun_address/root_ca_path, or admitted_accounts/
   # operator_uid) this run did not pass new values for. ACCOUNT_PAIRS is
-  # "<uid>:<name>" tokens, already validated and deduplicated above; a uid
-  # was resolved by this script via `id -u`, never passed through as the
-  # operator's own argument text. -------------------------------------------
+  # "<uid>:<name>:<entity>" tokens, already validated and deduplicated
+  # above; a uid was resolved by this script via `id -u`, never passed
+  # through as the operator's own argument text. -----------------------------
   CONFIG_TMP="$CONFIG_PATH.new.$$"
   if ! /usr/bin/python3 - "$CONFIG_PATH" "$BOSUN_HOST" "$BOSUN_ADDRESS" "$ROOT_CA_COPY_FOR_JSON" \
       "$LIBRARY_ADDRESS" $ACCOUNT_PAIRS \
@@ -620,15 +717,29 @@ if pairs:
     accounts = []
     seen_uids = set()
     seen_names = set()
+    # An account this run names with no `:<entity>` of its own keeps
+    # whatever entity it already had in the config on disk (E15·2 slice
+    # S2) — looked up here by uid, the column the account map is read by
+    # to resolve the requesting peer's entity (library-protocol §2.7),
+    # never by account name: a name recreated under a new uid must not
+    # inherit the old uid's entity.
+    existing_entities = {
+        a["uid"]: a.get("entity")
+        for a in existing.get("admitted_accounts", [])
+    }
     for pair in pairs:
-        uid_str, name = pair.split(":", 1)
+        uid_str, name, entity = pair.split(":", 2)
         uid = int(uid_str)
         if uid in seen_uids or name in seen_names:
             sys.exit(
                 "install-individuator: duplicate account in admitted_accounts: " + name)
         seen_uids.add(uid)
         seen_names.add(name)
-        accounts.append({"uid": uid, "account": name})
+        entry = {"uid": uid, "account": name}
+        resolved_entity = entity or existing_entities.get(uid)
+        if resolved_entity:
+            entry["entity"] = resolved_entity
+        accounts.append(entry)
 elif "admitted_accounts" in existing:
     accounts = existing["admitted_accounts"]
 elif "operator_uid" in existing:
@@ -661,6 +772,35 @@ PY
   say "Config written: $CONFIG_PATH"
 fi
 
+# --- the root-held redeemer credential (E15·2 slice S3, platform/specs/
+# library-card-client-plan PR 2): copied from the operator-given path into
+# a 0600 root-owned file under --key-dir, the same directory
+# IndividuatorPaths.redeemerTokenFileName names and the daemon's
+# CertificateGatedCardTransport reads fresh on every redeem/revoke call.
+# Independent of every other flag (see usage() above); --key-dir may not
+# exist yet on a true first install (the daemon itself creates it, via
+# KeyFileStore, the first time it starts), so this creates it with the
+# same mode/owner KeyFileStore requires rather than assuming the daemon
+# already has. Never printed, and never passed as anything but a path on
+# this script's own argv — the token's bytes reach this script only
+# through the file at that path. -------------------------------------------
+if [ -n "$LIBRARY_REDEEMER_TOKEN_FILE" ]; then
+  [ -f "$LIBRARY_REDEEMER_TOKEN_FILE" ] || {
+    echo "install-individuator: --library-redeemer-token-file: no such file: $LIBRARY_REDEEMER_TOKEN_FILE" >&2
+    exit 2
+  }
+  mkdir -p "$KEY_DIR"
+  chmod 700 "$KEY_DIR"
+  chown root:wheel "$KEY_DIR" 2>/dev/null || true
+  REDEEMER_TOKEN_DEST="$KEY_DIR/library-redeemer-token"
+  REDEEMER_TOKEN_TMP="$REDEEMER_TOKEN_DEST.new.$$"
+  cp "$LIBRARY_REDEEMER_TOKEN_FILE" "$REDEEMER_TOKEN_TMP"
+  chmod 600 "$REDEEMER_TOKEN_TMP"
+  chown root:wheel "$REDEEMER_TOKEN_TMP" 2>/dev/null || true
+  mv "$REDEEMER_TOKEN_TMP" "$REDEEMER_TOKEN_DEST"
+  say "Library redeemer credential installed: $REDEEMER_TOKEN_DEST"
+fi
+
 # --- the plist: never clobbering a live one that has drifted from the
 # template (ARCH-342 idiom), same as install.sh phase 4 and
 # install-run-register-api. --------------------------------------------------
@@ -679,35 +819,63 @@ else
   say "Plist installed: $PLIST_LIVE"
 fi
 
-# --- bootstrap the job in the SYSTEM domain. Non-fatal: a job already
-# loaded, or a launchctl this machine refuses for its own reasons, must not
-# abort an otherwise-successful install — the self-test wait and CSR below
-# are worth running regardless. RunAtLoad means this is also what makes the
-# daemon create (or load) and self-test its own key. -------------------------
-launchctl bootout system/com.convivy.individuator >/dev/null 2>&1 || true
+# --- bootstrap the job in the SYSTEM domain. RunAtLoad means this is also
+# what makes the daemon create (or load) and self-test its own key. A
+# bootout that has not finished removing the job races the bootstrap that
+# follows it (see wait_for_absent, above), so this waits for the removal
+# before each bootstrap attempt and retries once on failure before giving
+# up — unlike the old "warn and carry on" shape, a daemon that is not
+# actually running at the end of this block fails the install, since
+# nothing past this point can detect that on its own. ------------------------
+"$LAUNCHCTL" bootout "$LAUNCHCTL_TARGET" >/dev/null 2>&1 || true
+wait_for_absent "$LAUNCHCTL_TARGET" || \
+  warn "$LAUNCHCTL_TARGET still reported after waiting ${LAUNCHCTL_POLL_SECONDS}s for bootout to finish removing it — bootstrapping anyway"
+
+DAEMON_LOG_OFFSET=0
+[ -f "$DAEMON_LOG" ] && DAEMON_LOG_OFFSET=$(wc -c < "$DAEMON_LOG" | tr -d ' ')
+
 BOOTSTRAP_ERR="$(mktemp "${TMPDIR:-/tmp}/individuator-bootstrap-err.XXXXXX")"
-if launchctl bootstrap system "$PLIST_LIVE" 2>"$BOOTSTRAP_ERR"; then
-  say "Bootstrapped: system/com.convivy.individuator"
+if "$LAUNCHCTL" bootstrap system "$PLIST_LIVE" 2>"$BOOTSTRAP_ERR"; then
+  say "Bootstrapped: $LAUNCHCTL_TARGET"
+  rm -f "$BOOTSTRAP_ERR"
 else
-  warn "could not bootstrap the job (see below); the binaries and config are installed regardless"
+  warn "bootstrap failed (see below); waiting for the job to clear and retrying once"
   cat "$BOOTSTRAP_ERR" >&2 || true
+  rm -f "$BOOTSTRAP_ERR"
+  wait_for_absent "$LAUNCHCTL_TARGET" || true
+  BOOTSTRAP_ERR="$(mktemp "${TMPDIR:-/tmp}/individuator-bootstrap-err.XXXXXX")"
+  if "$LAUNCHCTL" bootstrap system "$PLIST_LIVE" 2>"$BOOTSTRAP_ERR"; then
+    say "Bootstrapped on retry: $LAUNCHCTL_TARGET"
+    rm -f "$BOOTSTRAP_ERR"
+  else
+    echo "install-individuator: bootstrap failed twice; the binaries and config are installed but the daemon is not running:" >&2
+    cat "$BOOTSTRAP_ERR" >&2 || true
+    rm -f "$BOOTSTRAP_ERR"
+    exit 1
+  fi
 fi
-rm -f "$BOOTSTRAP_ERR"
 
 # --- wait for the daemon's own self-test line in $DAEMON_LOG, rather than
 # ever running `individuator self-test` or `individuator fingerprint`
 # ourselves (see WHY, above). Bounded: the daemon normally creates and
 # self-tests its key within moments of RunAtLoad starting it, but this
-# script must not hang forever if the job never actually started (the
-# warning above already covers that case; this one is distinct — the job
-# loaded but hasn't logged yet). A timeout here is non-fatal: the CSR below
-# still runs, and fails loudly on its own if the key truly never appeared. -
+# script must not hang forever if the job never actually started (the pid
+# check below catches that case; this one is distinct — the job loaded but
+# hasn't logged yet). Searches only the bytes written past
+# $DAEMON_LOG_OFFSET (recorded above, before this run's own bootstrap), so a
+# line left over from an earlier start cannot satisfy this wait — production
+# occurrence, 2026-11-16: a reinstall whose bootstrap never actually started
+# the daemon still reported the PREVIOUS day's self-test line as this run's
+# own. A timeout here is non-fatal on its own: the CSR below still runs, and
+# fails loudly if the key truly never appeared; the pid check right after
+# this is what actually fails the install. -----------------------------------
 say "Waiting up to ${SELF_TEST_WAIT_SECONDS}s for the daemon's self-test line in $DAEMON_LOG"
 waited=0
 self_test_line=""
 while [ "$waited" -lt "$SELF_TEST_WAIT_SECONDS" ]; do
   if [ -f "$DAEMON_LOG" ]; then
-    self_test_line="$(grep 'machine key self-test' "$DAEMON_LOG" 2>/dev/null | tail -1)"
+    self_test_line="$(tail -c "+$((DAEMON_LOG_OFFSET + 1))" "$DAEMON_LOG" 2>/dev/null \
+      | grep 'machine key self-test' | tail -1)"
     [ -n "$self_test_line" ] && break
   fi
   sleep 1
@@ -717,8 +885,21 @@ if [ -n "$self_test_line" ]; then
   say "Daemon self-test: $self_test_line"
 else
   warn "no self-test line from the daemon in $DAEMON_LOG after ${SELF_TEST_WAIT_SECONDS}s"
-  warn "check 'launchctl print system/com.convivy.individuator' and $DAEMON_LOG by hand before continuing"
 fi
+
+# --- require the daemon to actually be running: a `pid =` line in
+# `launchctl print`'s own report, the same field install-agent-platform-
+# shared's restart check reads. Fatal, unlike the self-test wait above: a
+# loaded-but-unstarted (or already-exited) job is exactly the state the
+# 2026-11-16 occurrence left the machine in, with the install itself
+# reporting success. -----------------------------------------------------
+PRINT_OUT="$("$LAUNCHCTL" print "$LAUNCHCTL_TARGET" 2>/dev/null)" || PRINT_OUT=""
+PID_LINE="$(printf '%s\n' "$PRINT_OUT" | awk '/^\tpid = /{print $3}')"
+if [ -z "$PID_LINE" ]; then
+  echo "install-individuator: $LAUNCHCTL_TARGET has no pid after install — the daemon is not running. Run: sudo launchctl bootstrap system $PLIST_LIVE" >&2
+  exit 1
+fi
+say "Daemon running: $LAUNCHCTL_TARGET (pid $PID_LINE)"
 
 MACHINE_NAME="${MACHINE_NAME:-$(hostname -s 2>/dev/null || hostname)}"
 say "Certificate signing request for '$MACHINE_NAME' (for the operator's enrollment ceremony with the Library, custody \"root-file\"):"

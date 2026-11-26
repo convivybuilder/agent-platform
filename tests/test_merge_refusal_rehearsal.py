@@ -14,6 +14,7 @@ from __future__ import annotations
 import importlib.machinery
 import importlib.util
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -173,6 +174,34 @@ def _run(mod, github, git, rsa_key, tmp_path, *, owner="example-org"):
         owner, key_path=rsa_key, app_id="555555",
         opener=github, run_git=git, wait_for_operator=_wait,
         workdir=tmp_path)
+
+
+# --- _git, the production run_git ---------------------------------------------
+
+def test_git_prefixes_git_and_returns_text_result(mod, tmp_path, monkeypatch):
+    """`_git` is the production `run_git` `main()` wires in. Occurrence 1 on
+    2026-11-07: `main()` passed `subprocess.run` itself, which ran every call
+    site's bare arguments (e.g. `["clone", ...]`) as the executable and
+    crashed with `FileNotFoundError: ... 'clone'` — a defect the stubbed
+    `FakeGit` above cannot catch, since it never runs a real executable. This
+    calls `_git` itself, against a stand-in `git` on `PATH`, never a stub."""
+    log_path = tmp_path / "calls.log"
+    stub_git = tmp_path / "git"
+    stub_git.write_text(
+        "#!/bin/sh\n"
+        f'{{ echo "$0"; for a in "$@"; do echo "$a"; done; }} > {log_path}\n'
+        "exit 0\n")
+    stub_git.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path) + ":" + os.environ["PATH"])
+
+    call_args = ["clone", "--depth", "1", "https://example.invalid/x.git", "dest"]
+    result = mod._git(call_args)
+
+    recorded = log_path.read_text().splitlines()
+    assert recorded[0] == str(stub_git), "argv[0] must be the stand-in git, not the bare verb"
+    assert recorded[1:] == call_args
+    assert isinstance(result.returncode, int)
+    assert isinstance(result.stderr, str)
 
 
 # --- the pure classifiers ----------------------------------------------------
@@ -384,3 +413,82 @@ def test_main_refuses_with_no_owners_configured(mod, monkeypatch, tmp_path, caps
 
     assert rc == 1
     assert "rehearsal_repository_owners" in capsys.readouterr().err
+
+
+# --- main(): the --out directory is made before any GitHub call ---------------
+
+def test_main_creates_the_out_directory_before_the_first_github_call(
+        mod, rsa_key, tmp_path, monkeypatch, capsys):
+    """Occurrence 2 on 2026-11-07: `_write_transcript` wrote to `--out` with
+    no parent directory ever made, and that failed only at the very end —
+    after the operator's two browser merges — losing the transcript. `main()`
+    must create `--out`'s parent directory, and confirm it is writable,
+    before `run_repository` ever mints a token or calls GitHub. Proven two
+    ways: an unwritable path never reaches the opener, and a not-yet-existing
+    one is a real directory before the opener is."""
+    monkeypatch.setattr(mod, "rehearsal_owners", lambda: ["example-org"])
+    monkeypatch.setattr(
+        mod.GA, "installed_app",
+        lambda: mod.GA.InstalledApp(app_id="1234567", key_path=rsa_key, slug="test-app"))
+
+    opener_calls: list[str] = []
+
+    def fake_opener(req, timeout=None):
+        opener_calls.append(req.full_url)
+        raise AssertionError("the opener must never be reached in this test")
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", fake_opener)
+
+    # 1. a path whose directory cannot be created: the opener is never reached.
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory")
+    unwritable_out = blocker / "sub" / "transcript.json"
+
+    rc = mod.main(["--out", str(unwritable_out)])
+
+    assert rc == 1
+    assert opener_calls == [], "the opener must not be called once the path is unwritable"
+    assert str(unwritable_out) in capsys.readouterr().err
+
+    # 2. a path under a directory that does not exist yet: it is created,
+    # and only then does the run reach the opener.
+    writable_out = tmp_path / "newdir" / "sub" / "transcript.json"
+    assert not writable_out.parent.exists()
+
+    with pytest.raises(AssertionError):
+        mod.main(["--out", str(writable_out)])
+
+    assert writable_out.parent.is_dir()
+    assert opener_calls, "the opener must be reached once the directory exists"
+
+
+def test_main_refuses_when_out_names_an_existing_directory(
+        mod, rsa_key, tmp_path, monkeypatch, capsys):
+    """`mkdir(parents=True, exist_ok=True)` succeeds trivially when `--out`'s
+    parent already exists, so the directory-creation half of the guard above
+    passes here too. The failure has to come from the `open(args.out, "a")`
+    probe: `--out` itself names a directory, and opening a directory for
+    writing raises `OSError`. A refactor that dropped this probe and kept
+    only the `mkdir` would pass every other test here and lose the
+    transcript at the end of the run, same as occurrence 2."""
+    monkeypatch.setattr(mod, "rehearsal_owners", lambda: ["example-org"])
+    monkeypatch.setattr(
+        mod.GA, "installed_app",
+        lambda: mod.GA.InstalledApp(app_id="1234567", key_path=rsa_key, slug="test-app"))
+
+    opener_calls: list[str] = []
+
+    def fake_opener(req, timeout=None):
+        opener_calls.append(req.full_url)
+        raise AssertionError("the opener must never be reached in this test")
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", fake_opener)
+
+    out_as_directory = tmp_path / "transcript.json"
+    out_as_directory.mkdir()
+
+    rc = mod.main(["--out", str(out_as_directory)])
+
+    assert rc == 1
+    assert opener_calls == [], "the opener must not be called when --out names a directory"
+    assert str(out_as_directory) in capsys.readouterr().err

@@ -1,0 +1,82 @@
+# DeepSeek model groups (CQ·670 / E34). DeepSeek is disabled on a fresh install
+# (steward ruling, 2026-10-23) — this fragment is merged into the gateway's
+# active configuration by gateway/render_config.py only when the operator has
+# enabled the `deepseek` provider. See gateway/README.md.
+#
+# MODEL STRINGS (coder notes for the operator's review):
+#   deepseek/deepseek-flash  — DeepSeek's current fast model, explicit id.
+#       Repointed from the legacy `deepseek-v4-flash` id: DeepSeek's pricing page
+#       (api-docs.deepseek.com/quick_start/pricing, read 2026-10-20) names
+#       `deepseek-v4-flash` a legacy, still-accepted alias with no stated
+#       retirement date, served by DeepSeek-V4.1-Flash-1017 under the
+#       `deepseek-flash` id — same model, same price, new durable name. Pricing is
+#       pinned in model_info below (LiteLLM's map has no deepseek-flash entry).
+#       Keep this, MODEL_ALIASES, GATEWAY_MODEL_GROUPS, and the model_group_alias
+#       in bin/agentctl (+ bin/metric-alerts' alias map and the test fixtures) in
+#       sync — test_gateway_routing enforces the alias↔deployment match.
+#
+#   deepseek/deepseek-v4-pro  — DeepSeek V4 Pro, the model trial 2 arm (CQ·524).
+#       Pricing is pinned in model_info below — same reason as deepseek-flash
+#       above (LiteLLM's map has no deepseek-v4-pro entry). Keep this,
+#       MODEL_ALIASES, GATEWAY_MODEL_GROUPS, and the model_group_alias in
+#       bin/agentctl (+ bin/metric-alerts' alias map and the test fixtures) in
+#       sync — test_gateway_routing enforces the alias↔deployment match.
+
+model_list:
+  - model_name: deepseek
+    litellm_params:
+      model: deepseek/deepseek-flash
+      api_key: "os.environ/DEEPSEEK_API_KEY"
+    # Repointed from the legacy `deepseek-v4-flash` id to the current
+    # `deepseek-flash` id: DeepSeek's pricing page (api-docs.deepseek.com/
+    # quick_start/pricing, read 2026-10-20) names `deepseek-v4-flash` a legacy,
+    # still-accepted alias with no stated retirement date, served by
+    # DeepSeek-V4.1-Flash-1017 under the `deepseek-flash` id — same model, same
+    # price, so this is a rename rather than a model change. Pin pricing on the
+    # deployment so cost is correct regardless of what the API echoes: LiteLLM
+    # 1.86.2's map has no deepseek-flash entry → completion_cost() would error →
+    # usd:0 in the spend log. These model_info costs feed the cache-aware map
+    # path (cache_read_input_token_cost is honored there, unlike the flat
+    # custom_cost_per_token path).
+    #
+    # DeepSeek's billed PEAK rates for deepseek-flash (CQ·515, steward ruling
+    # 2026-10-19), derived from DeepSeek's per-category billing export for
+    # 2026-10-18/19: off-peak cache-miss $0.15/M, cache-hit $0.003/M, output
+    # $0.60/M; peak (01:00–04:00 and 06:00–10:00 UTC weekdays) doubles each to
+    # $0.30/M, $0.006/M, $1.20/M. The prior pin ($0.14/$0.0028/$0.28/M)
+    # undercounted the real bill by 2 to 4 times. This pins the peak rate, so
+    # the ledger and the model trial's $50-per-arm cap, which reads this
+    # ledger, can overcount a request billed off-peak but never undercount one
+    # billed at peak.
+    model_info:
+      input_cost_per_token: 0.0000003
+      cache_read_input_token_cost: 0.000000006
+      output_cost_per_token: 0.0000012
+
+  - model_name: deepseek-pro
+    litellm_params:
+      model: deepseek/deepseek-v4-pro
+      api_key: "os.environ/DEEPSEEK_API_KEY"
+    # Model trial 2's second arm (CQ·524): DeepSeek V4 Pro. Pin pricing for the
+    # same reason as the deepseek deployment above — LiteLLM 1.86.2's map has
+    # no deepseek-v4-pro entry, so completion_cost() would error and the real
+    # spend would log usd:0, undercounting the trial's $50-per-arm cost cap.
+    #
+    # DeepSeek's billed PEAK rates for deepseek-v4-pro (api-docs.deepseek.com/
+    # quick_start/pricing, read 2026-10-20): input $1.32/M, cache-hit
+    # $0.044/M, output $3.96/M.
+    model_info:
+      input_cost_per_token: 0.00000132
+      cache_read_input_token_cost: 0.000000044
+      output_cost_per_token: 0.00000396
+
+router_settings:
+  # Moved from gateway/config.yaml's router_settings.model_group_alias (CQ·670):
+  # agentctl sends the resolved provider string ("deepseek/deepseek-flash") to
+  # `claude --model`, and LiteLLM needs this alias to route it onto the "deepseek"
+  # GROUP so the fallbacks lookup and model_group_alias semantics apply. render_config.py
+  # merges this into the active configuration only when deepseek is enabled.
+  model_group_alias:
+    "deepseek/deepseek-flash": "deepseek"
+    "deepseek/deepseek-v4-flash": "deepseek"
+    "deepseek/deepseek-v4-pro": "deepseek-pro"

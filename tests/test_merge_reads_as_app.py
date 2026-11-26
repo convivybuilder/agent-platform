@@ -132,6 +132,46 @@ def test_kb_merge_rebuild_phase_reads_under_its_own_mint(
     assert "GH_TOKEN" not in os.environ
 
 
+def test_kb_merge_required_checks_wait_and_the_second_read_use_separate_fresh_mints(
+        agentctl, mints, kb_merge_stubs, monkeypatch):
+    """`_kb_merge_await_required_checks` mints its own read token internally
+    (it has to be able to outlast the hour one token lives); the second full
+    read afterward still opens a SEPARATE, fresh block of its own — even
+    when the wait settles on its very first poll and never needs to re-mint
+    for its own sake. The unfixed code shared ONE block across the rebuild,
+    the catch-up wait, the required-checks wait and the second read, so it
+    would show only 2 mints here (the first read's own block, then that one
+    shared block) rather than the 4 this pins."""
+    rebuilt_head = "b" * 40
+    facts = types.SimpleNamespace(head_sha=rebuilt_head, head_contains_base=True)
+
+    def fake_read(repo, pr, library):
+        return facts, facts.head_sha, {}
+
+    def fake_rebuild(repo, pr, f, config, token):
+        return rebuilt_head, None
+
+    def fake_catchup(repo, pr, old_sha, new_sha, *, timeout, poll=None):
+        return None
+
+    def fake_conclusions(repo, pr, sha, **kw):
+        return {"kb-write-trailer": "success", "md-serial-docs": "success",
+               "validate": "success"}
+
+    monkeypatch.setattr(agentctl, "_kb_merge_read", fake_read)
+    monkeypatch.setattr(KM, "refusals", lambda f, c: ["the branch does not contain main"])
+    monkeypatch.setattr(KM, "rebuild_worth_trying", lambda f: True)
+    monkeypatch.setattr(agentctl, "_kb_merge_write_token", lambda c: ("write-token", None))
+    monkeypatch.setattr(agentctl, "_kb_merge_rebuild", fake_rebuild)
+    monkeypatch.setattr(agentctl, "_kb_merge_await_head_catchup", fake_catchup)
+    monkeypatch.setattr(agentctl, "_kb_merge_required_check_conclusions", fake_conclusions)
+
+    agentctl.cmd_kb_merge(_kb_args())
+
+    assert mints == [(REPO, "read")] * 4
+    assert "GH_TOKEN" not in os.environ
+
+
 def test_docs_merge_reads_with_the_app_token(agentctl, mints, monkeypatch):
     seen = []
 

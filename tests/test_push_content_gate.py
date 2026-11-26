@@ -22,7 +22,6 @@ import json
 import os
 import stat
 import subprocess as sp
-import tempfile
 import textwrap
 from pathlib import Path
 
@@ -32,11 +31,6 @@ from test_publish_scan import _write_fake_engine
 
 REPO = Path(__file__).resolve().parent.parent
 GATE = REPO / "bin" / "push-content-gate"
-
-# An empty, real directory so a subprocess's $HOME finds no real operator
-# config or credential under it — every test below points
-# CONVIVY_OPERATOR_CONFIG at its own fixture file instead.
-_FAKE_HOME = tempfile.mkdtemp(prefix="push-content-gate-test-home-")
 
 
 def _run(*args, cwd=None, env=None, input=None):
@@ -137,15 +131,31 @@ def operator_config(tmp_path, names_files):
 
 
 @pytest.fixture
-def gate_env(operator_config):
+def gate_env(operator_config, tmp_path_factory):
     """The environment every `git push` in this file runs under: this
     process's own environment (so the deployed `git` on PATH — a wrapper on
     a dispatched run, same as `test_publish_scan.py` already relies on —
     resolves and behaves ordinarily against these foreign temp repos), with
-    $HOME repointed at a fake, empty directory and CONVIVY_OPERATOR_CONFIG
-    pointed at this test's own fixture config, never the machine's real one."""
+    $HOME repointed at a fake, empty directory (fresh PER TEST: `publish_scan.
+    shipwright_mirror_dir` lives under $HOME, and each test's own `operator_
+    config` points `shipwright_checkout` at an unrelated, from-scratch
+    Shipwright fixture, so two tests sharing one $HOME would have the second
+    test's fetch into the first test's already-populated mirror rejected as
+    a non-fast-forward) and CONVIVY_OPERATOR_CONFIG pointed at this test's own
+    fixture config, never the machine's real one.
+
+    `AGENTCTL_RUN_ID` is popped rather than inherited: this file exercises
+    `push-content-gate`'s ORDINARY push path, never a dispatched run's own
+    (that is `test_publish_scan.py`'s `test_agentctl_run_id_skips_the_fetch_
+    and_the_engine_still_runs`); left in place, it would leak in from this
+    very test session (running under a dispatched run itself) and make
+    `publish_scan._fetch_shipwright_main` skip its fetch into this fake
+    home's own Shipwright mirror, which — unlike the fixture checkout's own
+    pre-seeded refs the old, checkout-targeted fetch could fall back to —
+    nothing in this file ever seeds."""
     env = dict(os.environ)
-    env["HOME"] = _FAKE_HOME
+    env.pop("AGENTCTL_RUN_ID", None)
+    env["HOME"] = str(tmp_path_factory.mktemp("push-content-gate-test-home"))
     env["CONVIVY_OPERATOR_CONFIG"] = str(operator_config)
     return env
 

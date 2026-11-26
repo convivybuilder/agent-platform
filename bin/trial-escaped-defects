@@ -1,4 +1,4 @@
-#!/usr/bin/env python3.11
+#!/usr/bin/env python3
 """trial-escaped-defects — escaped-defect count per merged pull request of a
 model trial (E32 design question 6; CQ·527).
 
@@ -87,6 +87,10 @@ from collections import defaultdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib" / "agent-platform"))
+
+import python_floor  # noqa: E402
+python_floor.ensure_floor("trial-escaped-defects", __file__)
+
 import builder_root as BR    # noqa: E402
 import git_refs as GR        # noqa: E402
 import projects              # noqa: E402

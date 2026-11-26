@@ -1,11 +1,13 @@
 """Tests for bin/velocity-report (the engineering-velocity rollup) — the pure
 aggregation, derived rates, regexes, and bucketing config."""
 
+import json
 from contextlib import contextmanager
 
 import pytest
 
 import projects
+from mint_token_lifecycle import RevocationLedger
 
 
 @contextmanager
@@ -375,7 +377,12 @@ def test_gh_pr_metrics_threads_the_minted_tokens_env_into_the_gh_call(
     """Drives the real `GA.read_token_env` (only `GA.installed_app` and
     `GA.mint_token` are stubbed — `GA.gh_env` runs for real): the minted
     token lands in `GH_TOKEN`, and `GH_CONFIG_DIR` is an empty, throwaway
-    directory, on the `gh pr list` call `gh_pr_metrics` makes."""
+    directory, on the `gh pr list` call `gh_pr_metrics` makes.
+
+    The stubbed `mint_token` revokes its token the instant the `with` block
+    that yielded it exits; `fake_run` asserts the token it was handed is
+    still live, catching a `gh` call that ran after that block had already
+    closed (PR #1254's `publish_scan` shape)."""
     from pathlib import Path
 
     m = velocity_report
@@ -384,20 +391,21 @@ def test_gh_pr_metrics_threads_the_minted_tokens_env_into_the_gh_call(
         m.GA, "installed_app",
         lambda: m.GA.InstalledApp(app_id="1", key_path=Path("/dev/null"), slug=None))
 
-    @contextmanager
-    def fake_mint_token(repo_slug, verb, *, key_path, app_id,
-                        label="the install's GitHub App", opener=None):
+    ledger = RevocationLedger()
+
+    def _check(repo_slug, verb):
         assert repo_slug == "convivy/widget"
         assert verb == "read"
-        yield "ghs_minted_token"
 
-    monkeypatch.setattr(m.GA, "mint_token", fake_mint_token)
+    monkeypatch.setattr(m.GA, "mint_token",
+                        ledger.mint_token_stub(token="ghs_minted_token", check=_check))
 
     captured = []
 
     def fake_run(argv, **kwargs):
         env = kwargs.get("env")
         assert env["GH_TOKEN"] == "ghs_minted_token"
+        ledger.assert_live(env["GH_TOKEN"])
         config_dir = Path(env["GH_CONFIG_DIR"])
         assert config_dir.is_dir()
         assert list(config_dir.iterdir()) == []
@@ -434,6 +442,206 @@ def test_gh_pr_metrics_a_mint_failure_runs_no_gh_process(velocity_report, monkey
     with pytest.raises(m.FetchError, match="cannot mint a GitHub token"):
         m.gh_pr_metrics("widget", "2026-06-01")
     assert calls == [], "a mint failure must never fall back to running gh"
+
+
+def test_git_fetch_carries_the_minted_tokens_header_in_git_config_not_argv(
+        velocity_report, tmp_path, monkeypatch):
+    """`git_fetch` on a github.com repo authenticates with a minted convivy-
+    bosun read token (E10 S10a, platform/specs/github-credential-seam): the
+    extraHeader and an empty credential.helper land in `GIT_CONFIG_*`, never
+    in argv. Drives the real `GA.run_git_config_pairs` — only
+    `GA.installed_app` and `GA.mint_token` are stubbed. `gh_full` is also
+    stubbed here only as a canary: the slug comes from the `origin remote
+    get-url` probe below (round 2), so this mock must never be read.
+
+    The stubbed `mint_token` revokes its token the instant the `with` block
+    that yielded it exits; `fake_run` asserts the token it was handed is
+    still live, catching a fetch that ran after that block had already
+    closed (PR #1254's `publish_scan` shape)."""
+    import base64
+    from pathlib import Path
+
+    m = velocity_report
+    repo_dir = tmp_path / "widget"
+    (repo_dir / ".git").mkdir(parents=True)
+    monkeypatch.setattr(m, "repo_path", lambda repo: repo_dir)
+    monkeypatch.setattr(m, "_is_on_github", lambda r: True)
+
+    def _unused_gh_full(r):
+        raise AssertionError("gh_full must not be read when the origin URL resolves a slug")
+
+    monkeypatch.setattr(m, "gh_full", _unused_gh_full)
+    monkeypatch.setattr(
+        m.GA, "installed_app",
+        lambda: m.GA.InstalledApp(app_id="1", key_path=Path("/dev/null"), slug=None))
+
+    ledger = RevocationLedger()
+
+    def _check(repo_slug, verb):
+        assert repo_slug == "convivy/widget"
+        assert verb == "read"
+
+    monkeypatch.setattr(m.GA, "mint_token",
+                        ledger.mint_token_stub(token="ghs_minted_token", check=_check))
+
+    captured: dict = {}
+
+    def fake_run(argv, **kwargs):
+        if "remote" in argv and "get-url" in argv:
+            return type("P", (), {"returncode": 0,
+                                   "stdout": "git@github.com:convivy/widget.git\n",
+                                   "stderr": ""})()
+        env = kwargs.get("env") or {}
+        pairs = {
+            env[k]: env[f"GIT_CONFIG_VALUE_{k.rsplit('_', 1)[-1]}"]
+            for k in env if k.startswith("GIT_CONFIG_KEY_")
+        }
+        header_key = "http.https://github.com/convivy/widget.git.extraHeader"
+        basic = pairs[header_key].rsplit(" ", 1)[-1]
+        token = base64.b64decode(basic).decode().split(":", 1)[-1]
+        ledger.assert_live(token)
+        captured["argv"] = list(argv)
+        captured["env"] = env
+        return type("P", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setattr(m.subprocess, "run", fake_run)
+    m.git_fetch("widget")
+
+    assert "ghs_minted_token" not in captured["argv"]
+    env = captured["env"]
+    pairs = {
+        env[k]: env[f"GIT_CONFIG_VALUE_{k.rsplit('_', 1)[-1]}"]
+        for k in env if k.startswith("GIT_CONFIG_KEY_")
+    }
+    assert pairs.get("credential.helper") == ""
+    header_key = "http.https://github.com/convivy/widget.git.extraHeader"
+    assert header_key in pairs
+    basic = pairs[header_key].rsplit(" ", 1)[-1]
+    assert base64.b64decode(basic).decode() == "x-access-token:ghs_minted_token"
+
+
+def test_git_fetch_a_failed_mint_fetches_nothing(velocity_report, tmp_path, monkeypatch, capsys):
+    """A failed mint never falls back to the ambient ssh key or `gh` login:
+    no `git fetch` runs, and the failure is named on stderr."""
+    from pathlib import Path
+
+    m = velocity_report
+    repo_dir = tmp_path / "widget"
+    (repo_dir / ".git").mkdir(parents=True)
+    monkeypatch.setattr(m, "repo_path", lambda repo: repo_dir)
+    monkeypatch.setattr(m, "_is_on_github", lambda r: True)
+    monkeypatch.setattr(
+        m.GA, "installed_app",
+        lambda: m.GA.InstalledApp(app_id="1", key_path=Path("/dev/null"), slug=None))
+
+    @contextmanager
+    def failing_mint_token(repo_slug, verb, *, key_path, app_id,
+                           label="the install's GitHub App", opener=None):
+        raise m.GA.Unreadable("no App key configured at .../app.pem")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(m.GA, "mint_token", failing_mint_token)
+
+    calls: list = []
+
+    def fake_run(argv, **kwargs):
+        if "remote" in argv and "get-url" in argv:
+            return type("P", (), {"returncode": 0,
+                                   "stdout": "git@github.com:convivy/widget.git\n",
+                                   "stderr": ""})()
+        calls.append((argv, kwargs))
+        return None
+
+    monkeypatch.setattr(m.subprocess, "run", fake_run)
+
+    m.git_fetch("widget")
+
+    assert calls == [], "a mint failure must never fall back to running git fetch"
+    assert "cannot mint a read-only GitHub token" in capsys.readouterr().err
+
+
+def test_git_fetch_resolves_the_slug_from_the_clones_own_origin_not_gh_full(
+        velocity_report, tmp_path, monkeypatch):
+    """The slug minted for a cloned repo comes from `_origin_github_slug`'s
+    own parse of that clone's `origin` remote, never from `gh_full`/`GH_OWNER`
+    (the registry) — E10 S10a revise round 2, mirroring `worktrees._github_fetch`
+    and `cmd_publish`. `gh_full` is stubbed to a DIFFERENT owner than the real
+    origin names, so a test that still passed with the registry's answer would
+    prove the regression this guards against."""
+    from pathlib import Path
+
+    m = velocity_report
+    repo_dir = tmp_path / "widget"
+    (repo_dir / ".git").mkdir(parents=True)
+    monkeypatch.setattr(m, "repo_path", lambda repo: repo_dir)
+    monkeypatch.setattr(m, "_is_on_github", lambda r: True)
+    monkeypatch.setattr(m, "gh_full", lambda r: "registry-owner/widget")
+    monkeypatch.setattr(
+        m.GA, "installed_app",
+        lambda: m.GA.InstalledApp(app_id="1", key_path=Path("/dev/null"), slug=None))
+
+    minted_for: list = []
+
+    @contextmanager
+    def fake_mint_token(repo_slug, verb, *, key_path, app_id,
+                        label="the install's GitHub App", opener=None):
+        minted_for.append(repo_slug)
+        yield "ghs_minted_token"
+
+    monkeypatch.setattr(m.GA, "mint_token", fake_mint_token)
+
+    def fake_run(argv, **kwargs):
+        if "remote" in argv and "get-url" in argv:
+            return type("P", (), {"returncode": 0,
+                                   "stdout": "git@github.com:origin-owner/widget.git\n",
+                                   "stderr": ""})()
+        return type("P", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setattr(m.subprocess, "run", fake_run)
+    m.git_fetch("widget")
+
+    assert minted_for == ["origin-owner/widget"], \
+        "the minted slug came from the clone's own origin, not the registry-backed gh_full"
+
+
+def test_git_fetch_falls_back_to_gh_full_when_there_is_no_local_clone(
+        velocity_report, tmp_path, monkeypatch):
+    """A repo with no local clone at all has no checkout URL for
+    `_origin_github_slug` to parse (`_git` short-circuits on the missing
+    `.git` before any subprocess runs) — `git_fetch` falls back to
+    `gh_full`/`GH_OWNER` in that one case, same as before this conversion.
+    `_git`'s own `.git`-existence check also means the fetch itself is a
+    no-op, so this only exercises the slug minted for it."""
+    from pathlib import Path
+
+    m = velocity_report
+    repo_dir = tmp_path / "widget"  # deliberately never created
+    monkeypatch.setattr(m, "repo_path", lambda repo: repo_dir)
+    monkeypatch.setattr(m, "_is_on_github", lambda r: True)
+    monkeypatch.setattr(m, "gh_full", lambda r: "registry-owner/widget")
+    monkeypatch.setattr(
+        m.GA, "installed_app",
+        lambda: m.GA.InstalledApp(app_id="1", key_path=Path("/dev/null"), slug=None))
+
+    minted_for: list = []
+
+    @contextmanager
+    def fake_mint_token(repo_slug, verb, *, key_path, app_id,
+                        label="the install's GitHub App", opener=None):
+        minted_for.append(repo_slug)
+        yield "ghs_minted_token"
+
+    monkeypatch.setattr(m.GA, "mint_token", fake_mint_token)
+
+    calls: list = []
+    monkeypatch.setattr(m.subprocess, "run", lambda *a, **k: calls.append((a, k)) or
+                         type("P", (), {"returncode": 0, "stdout": "", "stderr": ""})())
+
+    m.git_fetch("widget")
+
+    assert minted_for == ["registry-owner/widget"], \
+        "with no local clone to read an origin URL from, the registry's gh_full is the only slug available"
+    assert calls == [], "no local .git means _git is a no-op; no subprocess ever runs"
 
 
 def _stub_window_deps(m, monkeypatch):
@@ -1031,9 +1239,11 @@ def test_out_redirects_the_history_and_baseline_too(velocity_report, monkeypatch
 
     w = {"total": {"velocity_index": {"score": 1.0}, "pr_stale": False}, "buckets": {}}
     monkeypatch.setattr(m, "build", lambda *a, **k: {
+        "generated_at": "2026-09-07T00:00:00",
         "degraded": {"shallow_repos": [], "shallow_buckets": []},
         "windows": {str(m.INDEX_WINDOW): w},
     })
+    monkeypatch.setattr(m.signal_client, "token", lambda: None)
     # Only the expensive computation is stubbed. `_load_baseline` stays real, so it
     # reads the path main() hands it, finds nothing there, and the mint branch fires.
     monkeypatch.setattr(m, "compute_baseline", lambda *a, **k: {
@@ -1051,3 +1261,209 @@ def test_out_redirects_the_history_and_baseline_too(velocity_report, monkeypatch
         "a run redirected with --out must not append to the live trend series")
     assert not (live / "velocity-baseline.json").exists(), (
         "nor re-freeze the live baseline")
+
+
+# --- Archives record (E39, CQ·643) -------------------------------------------
+
+
+class _CreatedResp:
+    status = 201
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+
+
+def _stub_build_for_main(m, monkeypatch, generated_at="2026-11-07T06:45:00"):
+    """Stand in for the expensive `build()` so `main()` can be driven end to
+    end without touching git or gh — the same shape
+    `test_out_redirects_the_history_and_baseline_too` uses."""
+    w = {"total": {"velocity_index": {"score": 1.0}, "pr_stale": False}, "buckets": {}}
+    monkeypatch.setattr(m, "build", lambda *a, **k: {
+        "generated_at": generated_at,
+        "degraded": {"shallow_repos": [], "shallow_buckets": []},
+        "windows": {str(m.INDEX_WINDOW): w},
+    })
+    monkeypatch.setattr(m, "compute_baseline", lambda *a, **k: {
+        "created": "2026-09-07", "window_days": 90, "per_week": {}})
+
+
+def test_main_posts_the_velocity_report_snapshot(velocity_report, monkeypatch, tmp_path):
+    m = velocity_report
+    _stub_build_for_main(m, monkeypatch)
+    monkeypatch.setenv(m.signal_client.TOKEN_ENV, "t")
+
+    posted = []
+
+    def fake_urlopen(req, timeout=None):
+        posted.append(json.loads(req.data))
+        return _CreatedResp()
+
+    monkeypatch.setattr(m.signal_client.urllib.request, "urlopen", fake_urlopen)
+
+    assert m.main(["--out", str(tmp_path / "velocity.json")]) == 0
+
+    on_disk = (tmp_path / "velocity.json").read_text()
+    snapshots = [p for p in posted if p["kind"] == "velocity-report"]
+    assert len(snapshots) == 1
+    body = snapshots[0]
+    assert body["product"] == "platform"
+    assert body["content"] == on_disk
+    assert body["meta"]["job"] == "velocity-report"
+    assert body["meta"]["generated_at"].endswith("+00:00"), (
+        "the naive-local generated_at must be carried as an unambiguous UTC instant")
+
+
+def test_main_posts_history_records_except_the_current_week(
+        velocity_report, monkeypatch, tmp_path):
+    m = velocity_report
+    _stub_build_for_main(m, monkeypatch)
+    monkeypatch.setenv(m.signal_client.TOKEN_ENV, "t")
+
+    history_path = tmp_path / "velocity-history.jsonl"
+    past_week = m._iso_week_start(
+        (m.datetime.now(m.timezone.utc) - m.timedelta(weeks=3)).date())
+    past_record = {"week": past_week, "date": past_week, "total": 10.0,
+                   "buckets": {}, "pr_stale": False}
+    m._write_jsonl([past_record], history_path)
+
+    posted = []
+
+    def fake_urlopen(req, timeout=None):
+        posted.append(json.loads(req.data))
+        return _CreatedResp()
+
+    monkeypatch.setattr(m.signal_client.urllib.request, "urlopen", fake_urlopen)
+
+    assert m.main(["--out", str(tmp_path / "velocity.json")]) == 0
+
+    on_disk_history = [json.loads(ln) for ln in history_path.read_text().splitlines()]
+    assert len(on_disk_history) == 2          # the past week kept, this run's own week added
+    history_posts = [p for p in posted if p["kind"] == "velocity-history-record"]
+    assert len(history_posts) == 1            # the current week is still being refined
+    assert history_posts[0]["product"] == "platform"
+    assert json.loads(history_posts[0]["content"])["week"] == past_week
+
+
+def test_post_history_records_posts_every_record_but_the_current_week(
+        velocity_report, monkeypatch):
+    m = velocity_report
+    monkeypatch.setenv(m.signal_client.TOKEN_ENV, "t")
+
+    posted = []
+
+    def fake_urlopen(req, timeout=None):
+        posted.append(json.loads(req.data))
+        return _CreatedResp()
+
+    monkeypatch.setattr(m.signal_client.urllib.request, "urlopen", fake_urlopen)
+
+    week1 = {"week": "2026-10-19", "date": "2026-10-19", "total": 40.0,
+             "buckets": {}, "pr_stale": False}
+    week2 = {"week": "2026-10-26", "date": "2026-10-26", "total": 45.0,
+             "buckets": {}, "pr_stale": False}
+    current = {"week": "2026-11-02", "date": "2026-11-07", "total": 50.0,
+               "buckets": {}, "pr_stale": False}
+
+    m.post_history_records([week1, week2, current], current_week=current["week"])
+
+    posted_weeks = {p["dedup_key"] for p in posted}
+    assert posted_weeks == {"velocity-history-record:2026-10-19",
+                            "velocity-history-record:2026-10-26"}
+
+
+def test_post_history_records_dedup_key_is_derived_from_the_week(
+        velocity_report, monkeypatch):
+    m = velocity_report
+    monkeypatch.setenv(m.signal_client.TOKEN_ENV, "t")
+
+    posted = []
+
+    def fake_urlopen(req, timeout=None):
+        posted.append(json.loads(req.data))
+        return _CreatedResp()
+
+    monkeypatch.setattr(m.signal_client.urllib.request, "urlopen", fake_urlopen)
+
+    record = {"week": "2026-10-26", "date": "2026-10-26", "total": 50.0,
+              "buckets": {}, "pr_stale": False}
+
+    m.post_history_records([record], current_week="2026-11-02")
+    assert posted[0]["kind"] == "velocity-history-record"
+    assert posted[0]["dedup_key"] == "velocity-history-record:2026-10-26"
+
+
+def test_posting_the_same_history_record_twice_sends_the_same_dedup_key(
+        velocity_report, monkeypatch):
+    m = velocity_report
+    monkeypatch.setenv(m.signal_client.TOKEN_ENV, "t")
+
+    posted = []
+
+    def fake_urlopen(req, timeout=None):
+        posted.append(json.loads(req.data))
+        return _CreatedResp()
+
+    monkeypatch.setattr(m.signal_client.urllib.request, "urlopen", fake_urlopen)
+
+    record = {"week": "2026-10-26", "date": "2026-10-26", "total": 50.0,
+              "buckets": {}, "pr_stale": False}
+
+    m.post_history_records([record], current_week="2026-11-02")
+    m.post_history_records([record], current_week="2026-11-02")
+
+    assert len(posted) == 2
+    assert posted[0]["dedup_key"] == posted[1]["dedup_key"]
+
+
+def test_a_past_weeks_dedup_key_is_unaffected_by_its_content_changing(
+        velocity_report, monkeypatch):
+    m = velocity_report
+    monkeypatch.setenv(m.signal_client.TOKEN_ENV, "t")
+
+    posted = []
+
+    def fake_urlopen(req, timeout=None):
+        posted.append(json.loads(req.data))
+        return _CreatedResp()
+
+    monkeypatch.setattr(m.signal_client.urllib.request, "urlopen", fake_urlopen)
+
+    first_post = {"week": "2026-10-26", "date": "2026-10-26", "total": 50.0,
+                  "buckets": {}, "pr_stale": False}
+    later_post = {"week": "2026-10-26", "date": "2026-10-26", "total": 99.0,
+                  "buckets": {}, "pr_stale": False}
+
+    m.post_history_records([first_post], current_week="2026-11-02")
+    m.post_history_records([later_post], current_week="2026-11-02")
+
+    assert posted[0]["dedup_key"] == posted[1]["dedup_key"]
+
+
+def test_report_file_still_written_when_the_snapshot_post_fails(
+        velocity_report, monkeypatch, tmp_path):
+    m = velocity_report
+    _stub_build_for_main(m, monkeypatch)
+    monkeypatch.setattr(m.signal_client, "post_report_snapshot", lambda *a, **k: "error:boom")
+
+    assert m.main(["--out", str(tmp_path / "velocity.json")]) == 0
+    assert (tmp_path / "velocity.json").exists()
+    assert (tmp_path / "velocity-history.jsonl").exists()
+
+
+def test_history_record_post_failure_logs_the_kind_and_reason_and_keeps_the_record(
+        velocity_report, monkeypatch, tmp_path, capsys):
+    m = velocity_report
+    monkeypatch.setenv(m.signal_client.TOKEN_ENV, "t")
+    monkeypatch.setattr(m.signal_client, "post_signal", lambda *a, **k: "error:boom")
+
+    record = {"week": "2026-10-26", "date": "2026-10-26", "total": 50.0,
+              "buckets": {}, "pr_stale": False}
+    history_path = tmp_path / "velocity-history.jsonl"
+    m._write_jsonl([record], history_path)
+
+    m.post_history_records([record], current_week="2026-11-02")
+
+    err = capsys.readouterr().err
+    assert "velocity-history-record" in err
+    assert "error:boom" in err
+    assert m._load_jsonl(history_path) == [record], (
+        "a failed post must never undo or alter the already-written disk record")

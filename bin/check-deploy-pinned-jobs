@@ -1,4 +1,4 @@
-#!/usr/bin/env python3.11
+#!/usr/bin/env python3
 r"""Is every LOADED launchd job's full argv pointing somewhere real, and
 somewhere that is not the agent-platform working checkout? And is every
 deploy-pinned area's installed commit still what main ships? (platform/decisions/0059)
@@ -150,7 +150,12 @@ import shlex
 import subprocess
 import sys
 from typing import Any
+
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib" / "agent-platform"))
+
+import python_floor  # noqa: E402
+python_floor.ensure_floor("check-deploy-pinned-jobs", __file__)
+
 import builder_root as BR  # noqa: E402
 
 CHECKOUT_ROOT = str(BR.root() / "agent-platform")

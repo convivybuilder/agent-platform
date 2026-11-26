@@ -166,6 +166,16 @@ def _pulls_with_title(number: int, title: str) -> list[dict]:
     return pulls
 
 
+def _pulls_with_labels(number: int, label_names: list[str]) -> list[dict]:
+    """A fixture copy with PR `number`'s labels set to *label_names*, each as
+    a raw GitHub label object (`rows_from_pulls` reads `name` off each)."""
+    pulls = _pulls()
+    for p in pulls:
+        if p["number"] == number:
+            p["labels"] = [{"name": n} for n in label_names]
+    return pulls
+
+
 class _Resp:
     def __init__(self, status, payload):
         self.status = status
@@ -434,6 +444,39 @@ def test_rows_from_pulls_strips_a_bidi_override_before_display(pr_state_capture)
     title = next(r for r in rows if r["number"] == 601)["title"]
     assert "‮" not in title
     assert title == "safetxt.exe"
+
+
+def test_rows_from_pulls_carries_sorted_label_names(pr_state_capture):
+    """CQ·682: Deck's held-PR cockpit reads a row's label names, sorted, so
+    its own identity does not depend on the order GitHub happened to return
+    them in."""
+    pulls = _pulls_with_labels(601, ["hold", "automerge"])
+    row = next(r for r in pr_state_capture.rows_from_pulls("convivy/agent-platform", pulls)
+              if r["number"] == 601)
+    assert row["labels"] == ["automerge", "hold"]
+
+
+def test_rows_from_pulls_reports_no_labels_as_an_empty_list(pr_state_capture):
+    """The fixture's pulls carry no `labels` key at all — the real list
+    endpoint always does, but a row must not crash or read `None` when it's
+    absent or empty."""
+    row = next(r for r in pr_state_capture.rows_from_pulls("convivy/agent-platform", _pulls())
+              if r["number"] == 601)
+    assert row["labels"] == []
+
+
+def test_rows_from_pulls_sanitises_a_hostile_label_name(pr_state_capture):
+    """A label name is set by anyone with triage access to the repo, not by
+    this platform's own code — the same untrusted-output contract as
+    `title`/`author` (see `rows_from_pulls`'s docstring)."""
+    pulls = _pulls_with_labels(601, ["evil\x1b[31m\nlabel" + ("x" * 200)])
+    row = next(r for r in pr_state_capture.rows_from_pulls("convivy/agent-platform", pulls)
+              if r["number"] == 601)
+    assert len(row["labels"]) == 1
+    label = row["labels"][0]
+    assert "\n" not in label
+    assert "\x1b" not in label
+    assert len(label) <= 103  # SC.sanitise's max_len=100 plus "..."
 
 
 def test_a_merged_pr_reads_as_merged_not_closed(pr_state_capture):
@@ -1067,7 +1110,7 @@ def _row(n: int) -> dict:
         "title_hash": f"hash{n}", "author": "someone", "draft": False,
         "head_sha": f"{n:040x}", "state": "OPEN", "updated_at": "",
         "created_at": "", "merged_at": None,
-        "mergeable": None, "review_decision": None,
+        "mergeable": None, "review_decision": None, "labels": [],
     }
 
 
@@ -1627,6 +1670,23 @@ def test_a_title_change_is_emitted_again_on_the_next_pass(pr_state_capture, monk
     assert len(store.calls) == baseline + 1
 
 
+def test_a_label_change_is_emitted_again_on_the_next_pass(pr_state_capture, monkeypatch):
+    """CQ·682: applying (or removing) the `hold` label, with nothing else
+    about the PR different, must re-send its row on the very next pass —
+    the same transition shape as a head sha, state or title change above."""
+    store = _FakeStore()
+    pulls = _pulls()
+    _wire_single_repo_main(pr_state_capture, monkeypatch, store, pulls)
+    assert pr_state_capture.main() == 0
+    baseline = len(store.calls)
+
+    for p in pulls:
+        if p["number"] == 601:
+            p["labels"] = [{"name": "hold"}]
+    assert pr_state_capture.main() == 0
+    assert len(store.calls) == baseline + 1
+
+
 def test_a_row_whose_emit_fails_is_retried_next_pass_and_its_record_not_updated(
         pr_state_capture, monkeypatch):
     """PR 601 always fails to deliver; its neighbours succeed. The second
@@ -2024,6 +2084,65 @@ def test_dedup_key_changes_when_review_decision_moves(pr_state_capture):
     requested = dict(row, review_decision="CHANGES_REQUESTED")
     assert (pr_state_capture.dedup_key_for(approved)
            != pr_state_capture.dedup_key_for(requested))
+
+
+def test_dedup_key_changes_when_a_label_is_added(pr_state_capture):
+    """CQ·682: a held PR's `hold` label must mint a distinct key from the
+    same row with no labels, or the Library would dedup the held row away
+    as a duplicate of the unheld one it already stored."""
+    rows = pr_state_capture.rows_from_pulls("convivy/agent-platform", _pulls())
+    row = next(r for r in rows if r["number"] == 601)
+    assert row["labels"] == []
+    held = dict(row, labels=["hold"])
+    assert pr_state_capture.dedup_key_for(row) != pr_state_capture.dedup_key_for(held)
+
+
+def test_dedup_key_changes_when_a_label_is_removed(pr_state_capture):
+    rows = pr_state_capture.rows_from_pulls("convivy/agent-platform", _pulls())
+    row = next(r for r in rows if r["number"] == 601)
+    held = dict(row, labels=["hold"])
+    released = dict(row, labels=[])
+    assert pr_state_capture.dedup_key_for(held) != pr_state_capture.dedup_key_for(released)
+
+
+def test_dedup_key_is_stable_when_labels_are_unchanged(pr_state_capture):
+    rows = pr_state_capture.rows_from_pulls("convivy/agent-platform", _pulls_with_labels(
+        601, ["hold"]))
+    row = next(r for r in rows if r["number"] == 601)
+    assert (pr_state_capture.dedup_key_for(row)
+            == pr_state_capture.dedup_key_for(dict(row)))
+
+
+def test_label_only_change_is_detected_by_changed_rows(pr_state_capture):
+    """CQ·682: `_changed_rows` is the local gate deciding whether a pass
+    re-sends a row at all — a label added or removed, with nothing else
+    different, must still count as a change. `delivered` carries every
+    row's own identity (not just 601's), so an untouched neighbour reads as
+    unchanged rather than as "nothing delivered yet"."""
+    rows = pr_state_capture.rows_from_pulls("convivy/agent-platform", _pulls())
+    delivered = {str(r["number"]): pr_state_capture._delivered_identity(r) for r in rows}
+    held_rows = pr_state_capture.rows_from_pulls(
+        "convivy/agent-platform", _pulls_with_labels(601, ["hold"]))
+    changed = pr_state_capture._changed_rows(held_rows, delivered)
+    assert [r["number"] for r in changed] == [601]
+
+
+def test_label_only_change_posts_a_new_row_not_a_duplicate(pr_state_capture, monkeypatch):
+    """End to end: a label-only transition both passes `_changed_rows` AND
+    reaches the Library as a genuinely new row — covering the dedup_key half
+    `test_label_only_change_is_detected_by_changed_rows` does not. Fails
+    against the pre-CQ·682 shape, where `labels` is absent from `dedup_key_for`,
+    because the second `emit` would then carry the SAME key as the first and
+    the store would report 'duplicate', never storing the held label."""
+    store = _FakeStore()
+    monkeypatch.setattr(pr_state_capture, "SC", store)
+    rows = pr_state_capture.rows_from_pulls("convivy/agent-platform", _pulls()[:1])
+    first = pr_state_capture.emit(rows[0])
+    assert first == "created"
+    held = dict(rows[0], labels=["hold"])
+    second = pr_state_capture.emit(held)
+    assert second == "created", "a label-only transition must mint a new row, not dedup away"
+    assert len(store.rows) == 2
 
 
 def test_mergeable_resolving_from_none_is_emitted_again_on_the_next_pass(

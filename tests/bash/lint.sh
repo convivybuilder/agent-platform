@@ -28,7 +28,10 @@ fail=0
 # runner's own 3.2.57, so it is under the exact contract this guard exists
 # to check. ci-tree-skip-decide, already in that directory, has a python
 # shebang and the regex below skips it as it always has.
-scripts=$(grep -rlE '^#!.*(bash|/bin/sh)' "$REPO/bin" "$REPO/tools" "$REPO/sbin" "$REPO/gateway" "$REPO/lib" "$REPO/headless" "$REPO/scripts/ci" 2>/dev/null)
+# `ci/macos-vm/` joined with CQ-729's host-isolation-config reader — a
+# bash-shebang script that claims the same bash 3.2.57 contract and was
+# simply in a directory this scan never searched.
+scripts=$(grep -rlE '^#!.*(bash|/bin/sh)' "$REPO/bin" "$REPO/tools" "$REPO/sbin" "$REPO/gateway" "$REPO/lib" "$REPO/headless" "$REPO/scripts/ci" "$REPO/ci/macos-vm" 2>/dev/null)
 
 echo "== syntax (/bin/bash -n) =="
 for s in $scripts; do

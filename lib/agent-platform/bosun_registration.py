@@ -100,6 +100,7 @@ from cryptography import x509
 from cryptography.x509.oid import ExtendedKeyUsageOID
 
 import bosun_authz as AU
+import bosun_merge_reconcile as BMR
 import builder_root as BR
 import vault_plane  # noqa: F401 — imported for its urlopen-hardening side effect
 
@@ -110,10 +111,9 @@ import vault_plane  # noqa: F401 — imported for its urlopen-hardening side eff
 # the same way tests/test_kb_writes.py repoints `kb_writes.DB` — see that
 # file's `store` fixture for the pattern this module's tests copy.
 
-# The Library's root certificate. THE SAME FILE and THE SAME env var
-# `deck_signature.ROOT_CA_PATH` reads — it is the identical trust anchor, and
-# an operator who relocates it need only set the one variable for every
-# reader of it on this machine.
+# The Library's root certificate — the identical trust anchor every reader
+# of it on this machine uses, and an operator who relocates it need only set
+# this one variable for all of them.
 TRUST_ANCHOR_PATH = Path(os.environ.get(
     "LIBRARY_TLS_CA", str(Path.home() / ".library" / "tls" / "ca.crt")))
 
@@ -574,9 +574,9 @@ def register_session(*, machine: str, fingerprint_sha256: str, account: str,
 
     Only `token_sha256` is stored — never the plaintext — the same choice
     this platform already makes for every other bearer credential it stores
-    (`deck_signature`, `kb_writes`'s lease holder tokens are the exception
-    that proves the rule: they are not secrets). The plaintext is returned
-    once, here, and nowhere else.
+    (`kb_writes`'s lease holder tokens are the exception that proves the
+    rule: they are not secrets). The plaintext is returned once, here, and
+    nowhere else.
 
     `custody` records the custody the row was granted under (D2); it
     defaults to `None` rather than `REQUIRED_CUSTODY` because this function
@@ -904,6 +904,49 @@ def _authorization_to_dict(authorization) -> dict | None:
     return None
 
 
+# --- the post-merge route (E5·2; POST /merge-reports) ----------------------
+# (bosun_merge_reconcile.py carries the whole business logic; this is the
+# same thin cert-check-then-delegate shape handle_authorization uses above)
+
+
+def handle_merge_report(peer_cert_der: bytes | None, body: object) -> "BMR.MergeReportOutcome":
+    """Deck's post-merge report, reaching this mTLS listener through the
+    Individuator's forwarding socket exactly as `/sessions`/`/authorize` do
+    (`ForwardingAllowlist.swift`'s `.bosun`-destined entry for this route).
+
+    The only check made HERE is that a client certificate is present at
+    all — the same minimal gate `handle_authorization` applies before its
+    own `check_session_binding` — because the TLS handshake itself already
+    refuses any connection whose certificate does not chain to the
+    Library's root (`build_server_ssl_context`'s `CERT_REQUIRED`). Nothing
+    about WHICH machine presented it is checked, and nothing in the body is
+    trusted either way: library-protocol §6.9's proof comes from the
+    Bosun's own GitHub read, not from the caller's identity (see
+    `bosun_merge_reconcile`'s module docstring)."""
+    if not peer_cert_der:
+        return BMR.MergeReportOutcome(ok=False, reason="bad_certificate")
+    return BMR.process_merge_report(body)
+
+
+# HTTP statuses for `/merge-reports`' outcomes. `already_fixed` and
+# `reconciled` are both `ok=True` and always 200 regardless of reason (see
+# the branch below) — this table is consulted only when `ok` is false.
+_MERGE_REPORT_REFUSAL_HTTP_STATUS = {
+    "bad_certificate": 401,
+    "malformed_body": 400,
+    "credential_missing": 503,
+    "github_unreachable": 503,
+    "not_merged": 409,
+    "commit_mismatch": 409,
+    "no_matching_item": 404,
+    "held": 409,
+    "blocked": 409,
+    "library_error": 502,
+    "library_unreachable": 503,
+    "internal_error": 500,
+}
+
+
 # --- HTTP/TLS plumbing — thin IO glue, not itself the thing under test ----
 
 # HTTP statuses for each refusal reason. 0092/library-protocol pin 401 for
@@ -971,6 +1014,8 @@ class _RegistrationHandler(http.server.BaseHTTPRequestHandler):
             self._do_sessions()
         elif self.path == "/authorize":
             self._do_authorize()
+        elif self.path == "/merge-reports":
+            self._do_merge_report()
         else:
             self.send_response(404)
             self.end_headers()
@@ -1013,6 +1058,16 @@ class _RegistrationHandler(http.server.BaseHTTPRequestHandler):
         decision = outcome.decision
         _write_json(self, 200, {"allow": decision.allow, "reason": decision.reason,
                                  "authorization": _authorization_to_dict(decision.authorization)})
+
+    def _do_merge_report(self):
+        der = self.connection.getpeercert(binary_form=True)
+        body = self._read_json_body()
+        outcome = handle_merge_report(der, body)
+        payload: dict = {"ok": outcome.ok, "reason": outcome.reason, **outcome.detail}
+        if outcome.item_id:
+            payload["item_id"] = outcome.item_id
+        status = 200 if outcome.ok else _MERGE_REPORT_REFUSAL_HTTP_STATUS.get(outcome.reason, 502)
+        _write_json(self, status, payload)
 
 
 class _RequestDeadlineSSLSocket(ssl.SSLSocket):

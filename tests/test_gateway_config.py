@@ -20,6 +20,7 @@ import yaml
 
 REPO = Path(__file__).resolve().parent.parent
 GATEWAY_CONFIG = REPO / "gateway" / "config.yaml"
+PROVIDERS_DIR = REPO / "gateway" / "providers"
 CONSUMERS = REPO / "gateway" / "consumers.json"
 REQUIREMENTS = REPO / "gateway" / "requirements.txt"
 PLIST_EXAMPLE = REPO / "launchd" / "com.convivy.llm-gateway.plist.example"
@@ -53,6 +54,10 @@ def _walk_strings(obj):
             yield from _walk_strings(item)
 
 
+def _provider_fragment(name: str) -> dict:
+    return yaml.safe_load((PROVIDERS_DIR / f"{name}.yaml").read_text())
+
+
 def test_config_yaml_has_no_secret_literals():
     """gateway/config.yaml must not contain any secret-shaped string literals."""
     config = yaml.safe_load(GATEWAY_CONFIG.read_text())
@@ -71,6 +76,48 @@ def test_config_yaml_api_keys_use_env_refs():
         assert api_key.startswith("os.environ/"), (
             f"api_key for model '{entry.get('model_name')}' must use os.environ/ "
             f"reference, got: {api_key!r}"
+        )
+
+
+def test_config_yaml_defines_only_anthropic_and_openai_groups():
+    """Definition-of-done line 1 (E34): on a fresh install, the active gateway
+    configuration lists only Anthropic and OpenAI model groups. This is the
+    SHIPPED half of that guarantee — gateway/config.yaml itself must define no
+    other provider's model group, so a render with nothing enabled carries
+    only what this file lists. (The RENDERED half — that render_config.py
+    actually produces that result — is pinned in tests/test_render_config.py.)
+    """
+    config = yaml.safe_load(GATEWAY_CONFIG.read_text())
+    names = [e["model_name"] for e in config.get("model_list", [])]
+    assert names == ["gpt5"], (
+        f"gateway/config.yaml model_list must define gpt5 only; every other "
+        f"provider's groups belong in gateway/providers/<name>.yaml, got: {names!r}"
+    )
+
+
+@pytest.mark.parametrize("provider", ["deepseek", "moonshot", "xiaomi", "zai"])
+def test_provider_fragment_has_no_secret_literals(provider):
+    """Each gateway/providers/<name>.yaml must not contain any secret-shaped
+    string literals — the same guard config.yaml carries, extended to the
+    fragments the model groups moved into (CQ·670)."""
+    fragment = _provider_fragment(provider)
+    for s in _walk_strings(fragment):
+        assert not SECRET_RE.search(s), (
+            f"secret-shaped literal found in gateway/providers/{provider}.yaml: {s[:20]}..."
+        )
+
+
+@pytest.mark.parametrize("provider", ["deepseek", "moonshot", "xiaomi", "zai"])
+def test_provider_fragment_api_keys_use_env_refs(provider):
+    """Every api_key field in a provider fragment's model_list must reference
+    os.environ/, not a literal — the same guard config.yaml carries."""
+    fragment = _provider_fragment(provider)
+    for entry in fragment.get("model_list", []):
+        api_key = entry.get("litellm_params", {}).get("api_key", "")
+        assert api_key.startswith("os.environ/"), (
+            f"api_key for model '{entry.get('model_name')}' in "
+            f"gateway/providers/{provider}.yaml must use os.environ/ reference, "
+            f"got: {api_key!r}"
         )
 
 
@@ -166,7 +213,8 @@ def test_mimo_routes_via_chat_completions_on_anthropic_bridge():
         "litellm_settings.use_chat_completions_url_for_anthropic_messages must be "
         "true or OpenAI-compatible models (MiMo) 404 on the /v1/messages bridge"
     )
-    mimo = next(e for e in config["model_list"] if e["model_name"] == "mimo")
+    xiaomi = _provider_fragment("xiaomi")
+    mimo = next(e for e in xiaomi["model_list"] if e["model_name"] == "mimo")
     assert mimo["litellm_params"]["model"].startswith("openai/"), (
         "mimo must use the openai/ provider (openai_like is unmapped on the "
         "anthropic /v1/messages bridge)"
@@ -178,8 +226,8 @@ def test_deepseek_has_pinned_pricing():
     price map → completion_cost() errors → usd:0 in the spend log. The deepseek
     deployment must pin model_info pricing (incl. the cache-read tier) so cost is
     computed regardless of the echoed model name."""
-    config = yaml.safe_load(GATEWAY_CONFIG.read_text())
-    deepseek = next(e for e in config["model_list"] if e["model_name"] == "deepseek")
+    deepseek_cfg = _provider_fragment("deepseek")
+    deepseek = next(e for e in deepseek_cfg["model_list"] if e["model_name"] == "deepseek")
     mi = deepseek.get("model_info", {})
     for key in ("input_cost_per_token", "output_cost_per_token", "cache_read_input_token_cost"):
         assert isinstance(mi.get(key), (int, float)) and mi[key] > 0, (
@@ -192,8 +240,8 @@ def test_deepseek_pinned_rates_are_the_peak_billed_rates():
     2026-10-19), derived from the 2026-10-18/19 per-category billing export.
     Pinning at peak means the ledger can overcount a request billed off-peak
     but never undercount one billed at peak."""
-    config = yaml.safe_load(GATEWAY_CONFIG.read_text())
-    deepseek = next(e for e in config["model_list"] if e["model_name"] == "deepseek")
+    deepseek_cfg = _provider_fragment("deepseek")
+    deepseek = next(e for e in deepseek_cfg["model_list"] if e["model_name"] == "deepseek")
     mi = deepseek.get("model_info", {})
     assert mi.get("input_cost_per_token") == pytest.approx(0.0000003)
     assert mi.get("cache_read_input_token_cost") == pytest.approx(0.000000006)
@@ -206,8 +254,8 @@ def test_deepseek_pro_has_pinned_pricing():
     errors → usd:0 in the spend log. The deployment must pin model_info
     pricing (incl. the cache-read tier) so cost is computed regardless of
     the echoed model name."""
-    config = yaml.safe_load(GATEWAY_CONFIG.read_text())
-    deepseek_pro = next(e for e in config["model_list"] if e["model_name"] == "deepseek-pro")
+    deepseek_cfg = _provider_fragment("deepseek")
+    deepseek_pro = next(e for e in deepseek_cfg["model_list"] if e["model_name"] == "deepseek-pro")
     mi = deepseek_pro.get("model_info", {})
     for key in ("input_cost_per_token", "output_cost_per_token", "cache_read_input_token_cost"):
         assert isinstance(mi.get(key), (int, float)) and mi[key] > 0, (
@@ -221,8 +269,8 @@ def test_deepseek_pro_pinned_rates_are_the_peak_billed_rates():
     $1.32/M, cache-hit $0.044/M, output $3.96/M. A wrong or missing pin
     bills Pro at $0 and undercounts the trial's cost-cap check, the same
     failure mode deepseek-flash had before its own pin."""
-    config = yaml.safe_load(GATEWAY_CONFIG.read_text())
-    deepseek_pro = next(e for e in config["model_list"] if e["model_name"] == "deepseek-pro")
+    deepseek_cfg = _provider_fragment("deepseek")
+    deepseek_pro = next(e for e in deepseek_cfg["model_list"] if e["model_name"] == "deepseek-pro")
     mi = deepseek_pro.get("model_info", {})
     assert mi.get("input_cost_per_token") == pytest.approx(0.00000132)
     assert mi.get("cache_read_input_token_cost") == pytest.approx(0.000000044)
@@ -234,8 +282,8 @@ def test_kimi_code_has_pinned_pricing_incl_cache_read():
     or completion_cost() errors → usd:0. The cache-read tier is required (ARCH-181):
     agent loops are cache-read-dominated, so omitting it billed cache hits at the
     full input rate and inflated the model's measured cost."""
-    config = yaml.safe_load(GATEWAY_CONFIG.read_text())
-    kimi = next(e for e in config["model_list"] if e["model_name"] == "kimi-code")
+    moonshot_cfg = _provider_fragment("moonshot")
+    kimi = next(e for e in moonshot_cfg["model_list"] if e["model_name"] == "kimi-code")
     mi = kimi.get("model_info", {})
     for key in ("input_cost_per_token", "output_cost_per_token", "cache_read_input_token_cost"):
         assert isinstance(mi.get(key), (int, float)) and mi[key] > 0, (
@@ -245,16 +293,16 @@ def test_kimi_code_has_pinned_pricing_incl_cache_read():
     assert mi["cache_read_input_token_cost"] < mi["input_cost_per_token"]
 
 
-@pytest.mark.parametrize("model_name", ["mimo", "glm"])
-def test_trial_model_has_pinned_pricing_incl_cache_read(model_name):
+@pytest.mark.parametrize("model_name,provider", [("mimo", "xiaomi"), ("glm", "zai")])
+def test_trial_model_has_pinned_pricing_incl_cache_read(model_name, provider):
     """The ARCH-201 trial models (mimo = MiMo-V2.5-Pro, glm = GLM-5.2) are absent
     from LiteLLM 1.86.2's price map, so their pricing must be pinned or
     completion_cost() errors → usd:0 (the deepseek-flash failure mode). The
     cache-read tier is required (ARCH-181): agent loops are cache-read-dominated,
     so an unset tier bills cache hits at $0 and biases the trial in the model's
     favor against the deepseek baseline it's being measured against."""
-    config = yaml.safe_load(GATEWAY_CONFIG.read_text())
-    entry = next(e for e in config["model_list"] if e["model_name"] == model_name)
+    fragment = _provider_fragment(provider)
+    entry = next(e for e in fragment["model_list"] if e["model_name"] == model_name)
     mi = entry.get("model_info", {})
     for key in ("input_cost_per_token", "output_cost_per_token", "cache_read_input_token_cost"):
         assert isinstance(mi.get(key), (int, float)) and mi[key] > 0, (
@@ -338,6 +386,31 @@ def test_launcher_execs_litellm():
     )
     assert re.search(r'LITELLM=.*litellm', src), (
         f"{LAUNCHER.name} must resolve LITELLM to the venv litellm binary"
+    )
+
+
+def test_launcher_renders_the_active_configuration_before_exec():
+    """CQ·670 / E34: the launcher must render active-config.yaml from the base
+    config plus whatever provider fragments the model-providers record
+    enables, and exec litellm against THAT file, not the base config.yaml
+    directly — or a disabled provider's model groups never leave the base.
+    A render failure must refuse to start (exit 78) rather than fall back to
+    the unrendered base, which would start on a fuller configuration than the
+    record enables.
+    """
+    src = _launcher_code()
+    assert "render_config.py" in src, (
+        f"{LAUNCHER.name} must run gateway/render_config.py before exec'ing litellm"
+    )
+    assert re.search(r"^exec\s+\"?\$LITELLM.*ACTIVE_CONFIG", src, re.M), (
+        f"{LAUNCHER.name} must exec litellm against the rendered ACTIVE_CONFIG, "
+        f"not the base config.yaml"
+    )
+    # The render call and the final exit-78 refusal must be the same guarded block,
+    # not two unrelated mentions of each string elsewhere in the file.
+    render_block = src[src.index("render_config.py"):]
+    assert "exit 78" in render_block.split("exec")[0], (
+        f"{LAUNCHER.name} must exit 78 when the render step fails, before reaching exec"
     )
 
 
@@ -460,11 +533,13 @@ def test_router_has_no_kimi_fallback():
     load-bearing — agentctl sends the resolved "deepseek/deepseek-flash" string,
     which LiteLLM must map onto the real "deepseek" group. The legacy
     "deepseek/deepseek-v4-flash" entry stays too, for any straggler still
-    sending that id.
+    sending that id. The alias now lives in gateway/providers/deepseek.yaml
+    (CQ·670), alongside the deepseek model groups it moved with; checked here
+    across the base and every fragment, since render_config.py merges them all.
     """
     config = yaml.safe_load(GATEWAY_CONFIG.read_text())
-    router = config.get("router_settings", {})
-    alias = router.get("model_group_alias", {})
+    deepseek_cfg = _provider_fragment("deepseek")
+    alias = deepseek_cfg.get("router_settings", {}).get("model_group_alias", {})
     assert alias.get("deepseek/deepseek-flash") == "deepseek", (
         "agentctl's resolved model string must still alias onto the deepseek group"
     )
@@ -472,8 +547,10 @@ def test_router_has_no_kimi_fallback():
         "the legacy id must still alias onto the deepseek group"
     )
     merged: dict = {}
-    for entry in router.get("fallbacks", []):
-        merged.update(entry)
+    for cfg in [config] + [_provider_fragment(p) for p in
+                            ("deepseek", "moonshot", "xiaomi", "zai")]:
+        for entry in cfg.get("router_settings", {}).get("fallbacks", []):
+            merged.update(entry)
     for src, targets in merged.items():
         assert "kimi" not in targets and "kimi-code" not in targets, (
             f"ARCH-186: {src} must not fall back to kimi (kimi is cut)")

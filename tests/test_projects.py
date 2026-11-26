@@ -474,6 +474,52 @@ def test_walled_off_slugs_reads_the_field_not_private(tmp_path, monkeypatch):
     projects._load_raw.cache_clear()
 
 
+def test_a_crew_row_carrying_entity_loads_through_projects_py(tmp_path, monkeypatch):
+    """`entity` (platform/decisions/0099 item 7, E44) is a string or `null` on
+    a crew's row — this registry reader must accept either without refusing
+    an unknown field, since `crew_registration.register` now sends it on
+    every write and `GET /registry` answers it on every row."""
+    raw = {
+        "alpha": _crafted_unit(["alpha-repo"], entity="entity-a"),
+        "beta-studio": _crafted_unit(["beta-repo"], entity=None),
+    }
+    _write_registry(tmp_path, monkeypatch, raw)
+    projects.validate_registry(projects.raw_document())
+    assert projects.get("alpha")["entity"] == "entity-a"
+    assert projects.get("beta-studio")["entity"] is None
+    projects._load_raw.cache_clear()
+
+
+def test_entity_for_repo_reads_the_same_units_row_crew_for_repo_matches(tmp_path, monkeypatch):
+    """`entity_for_repo` (platform/specs/library-card-client-plan PR 5, the
+    gap section) must read the SAME unit `crew_for_repo` would match against
+    `repo` — proven here by a unit whose own `crew` field disagrees with its
+    registry slug, so a second lookup keyed on the crew name would miss it."""
+    raw = {
+        "alpha": _crafted_unit(["alpha-repo"], crew="not-the-slug", entity="entity-a"),
+        "beta-studio": _crafted_unit(["beta-repo"], entity=None),
+    }
+    _write_registry(tmp_path, monkeypatch, raw)
+    assert projects.entity_for_repo("alpha-repo") == "entity-a"
+    assert projects.entity_for_repo("beta-repo") is None
+    projects._load_raw.cache_clear()
+
+
+def test_entity_for_repo_is_none_for_an_unregistered_repo(tmp_path, monkeypatch):
+    raw = {"alpha": _crafted_unit(["alpha-repo"], entity="entity-a")}
+    _write_registry(tmp_path, monkeypatch, raw)
+    assert projects.entity_for_repo("no-such-repo") is None
+    assert projects.entity_for_repo(None) is None
+    projects._load_raw.cache_clear()
+
+
+def test_entity_for_repo_matches_aliases_too(tmp_path, monkeypatch):
+    raw = {"alpha": _crafted_unit(["alpha-repo"], aliases=["alpha-alias"], entity="entity-a")}
+    _write_registry(tmp_path, monkeypatch, raw)
+    assert projects.entity_for_repo("alpha-alias") == "entity-a"
+    projects._load_raw.cache_clear()
+
+
 def test_typecheck_gates_is_only_the_repos_with_a_recorded_gate(tmp_path, monkeypatch):
     """`bin/agentctl`'s `_typecheck_gates()` reads `projects.typecheck_gates()` at
     use rather than a literal table of repos. A crafted registry with one unit
@@ -1063,12 +1109,15 @@ def test_explicit_project_by_name_degrades_when_the_library_is_unavailable(monke
     path raising `RegistryUnavailable`, a `RuntimeError`) propagated straight out
     of `resolve_project`'s callers instead of the "no explicit mapping" degrade
     this function's own docstring promises — new with this PR, since
-    `resolve_project`'s explicit table needed no registry at all before it."""
+    `resolve_project`'s explicit table needed no registry at all before it.
+    The degrade now lives in `_load_units_or_degrade`, shared with the
+    unit-repo route (CQ·680), so the message no longer names
+    `_explicit_project_by_name` itself."""
     def _boom():
         raise projects.RegistryUnavailable("stub: the Library is down")
     monkeypatch.setattr(projects, "_load_raw", _boom)
     assert projects._explicit_project_by_name() == {}
-    assert "_explicit_project_by_name() could not read the registry" in capsys.readouterr().err
+    assert "the registry could not be read" in capsys.readouterr().err
 
 
 def _project_for_repo_in(units, repo):
@@ -2765,6 +2814,54 @@ def test_projects_json_unset_reads_the_registry_from_the_library(registry_stub, 
     assert req["headers"]["Authorization"] == "Bearer tok-under-test"
 
 
+def test_fetch_registry_from_library_protocol_version_overrides_only_the_one_call(
+        monkeypatch):
+    """`_fetch_registry_from_library`'s own `protocol_version` keyword
+    (CQ·714): unset sends the plane's ordinary `1`, same as before this
+    parameter existed; given, it overrides the header for that one call
+    only — `bin/agentctl`'s `cmd_crew_scope_seed_defaults` is the one caller
+    that passes `1.2`, to see each crew's `reference_scope` on the document
+    (the Library's contract, §6.8). A fake `urlopen` (no real socket, unlike
+    `registry_stub` — see `_FakeLibraryResponse`, below) records each
+    request's own header rather than reading it back off a wire."""
+    monkeypatch.setattr(projects, "PROJECTS_JSON", None)
+    monkeypatch.setenv("AGENT_PLATFORM_REGISTRY_TOKEN", "tok")
+    seen_requests = []
+
+    def fake_urlopen(req, timeout=None):
+        seen_requests.append(req)
+        return _FakeLibraryResponse(json.dumps(_SYNTHETIC_LIBRARY_REGISTRY).encode())
+    monkeypatch.setattr(projects.urllib.request, "urlopen", fake_urlopen)
+
+    assert projects._fetch_registry_from_library() == _SYNTHETIC_LIBRARY_REGISTRY
+    assert projects._fetch_registry_from_library(
+        protocol_version="1.2") == _SYNTHETIC_LIBRARY_REGISTRY
+    assert [r.get_header("Library-protocol") for r in seen_requests] == \
+        [vault_plane.PROTOCOL_VERSION, "1.2"]
+
+
+def test_load_raw_and_load_raw_live_still_send_protocol_1(monkeypatch):
+    """`_load_raw` (through `projects.load()`) and `_load_raw_live` both call
+    `_fetch_registry_from_library` with no `protocol_version` of their own —
+    adding that keyword for `bin/agentctl`'s seeder (CQ·714) must not change
+    what either of these two other callers sends."""
+    monkeypatch.setattr(projects, "PROJECTS_JSON", None)
+    projects._load_raw.cache_clear()
+    projects._live_library_cache = None
+    monkeypatch.setenv("AGENT_PLATFORM_REGISTRY_TOKEN", "tok")
+    seen_requests = []
+
+    def fake_urlopen(req, timeout=None):
+        seen_requests.append(req)
+        return _FakeLibraryResponse(json.dumps(_SYNTHETIC_LIBRARY_REGISTRY).encode())
+    monkeypatch.setattr(projects.urllib.request, "urlopen", fake_urlopen)
+
+    projects.load()
+    projects._load_raw_live(clock=lambda: 0.0)
+    assert [r.get_header("Library-protocol") for r in seen_requests] == \
+        [vault_plane.PROTOCOL_VERSION, vault_plane.PROTOCOL_VERSION]
+
+
 def test_an_unreachable_library_raises_and_private_slugs_raises_too(registry_stub, monkeypatch):
     monkeypatch.setenv("AGENT_PLATFORM_REGISTRY_TOKEN", "tok")
     stub = registry_stub()
@@ -2822,6 +2919,108 @@ def test_no_token_anywhere_raises_and_makes_no_request(tmp_path, monkeypatch):
 
     with pytest.raises(projects.RegistryUnavailable):
         projects.private_slugs()
+
+
+# --- CQ·665 follow-up: REGISTRY_TOKEN_PATH_OVERRIDE, the launcher's own seam ---
+
+
+class _FakeLibraryResponse:
+    """A pure-Python stand-in for `urlopen`'s return value — no real socket,
+    unlike `registry_stub` (which binds a real local port that this
+    sandbox's own command restrictions can refuse). Records the `Request`
+    it was called with, so a test can inspect its headers directly rather
+    than reading them back off a wire."""
+
+    def __init__(self, body: bytes):
+        self._body = body
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def test_registry_token_path_override_is_none_by_default_and_env_then_home_wins(
+        monkeypatch):
+    """A non-launcher caller of `projects._registry_token` (`bin/ci-result-
+    capture`'s `fetch_tracked_pairs`, or this module's own `load()`/
+    `private_slugs()`) never touches `REGISTRY_TOKEN_PATH_OVERRIDE` — it
+    stays `None` (the suite's own autouse reset in `tests/conftest.py`
+    matches the module's own default), and `_registry_token()` keeps the
+    plain environment-then-home order CQ·665's launcher seam exists to leave
+    undisturbed for everyone but itself."""
+    assert projects.REGISTRY_TOKEN_PATH_OVERRIDE is None
+    monkeypatch.setattr(projects, "PROJECTS_JSON", None)
+    projects._load_raw.cache_clear()
+    monkeypatch.setenv("AGENT_PLATFORM_REGISTRY_TOKEN", "tok-from-env")
+    seen = []
+
+    def fake_urlopen(req, timeout=None):
+        seen.append(req)
+        return _FakeLibraryResponse(json.dumps(_SYNTHETIC_LIBRARY_REGISTRY).encode())
+    monkeypatch.setattr(projects.urllib.request, "urlopen", fake_urlopen)
+
+    assert projects._registry_token() == "tok-from-env"
+    assert projects.load() == {"widget-crew": _SYNTHETIC_LIBRARY_REGISTRY["widget-crew"]}
+    assert len(seen) == 1
+    assert seen[0].get_header("Authorization") == "Bearer tok-from-env"
+
+
+def test_registry_token_path_override_is_consulted_instead_of_env_or_home(
+        monkeypatch, tmp_path):
+    """CQ·665 follow-up: once `REGISTRY_TOKEN_PATH_OVERRIDE` is set, it is
+    the ONLY source `_registry_token()` consults — never alongside
+    `AGENT_PLATFORM_REGISTRY_TOKEN` or `Path.home()`'s file. Both of those
+    are set here to a WRONG token, so a read that fell back to either would
+    send it, and the fake request recorded below would carry it instead of
+    the override's own token."""
+    monkeypatch.setattr(projects, "PROJECTS_JSON", None)
+    projects._load_raw.cache_clear()
+    monkeypatch.setenv("AGENT_PLATFORM_REGISTRY_TOKEN", "wrong-env-token")
+    fake_home = tmp_path / "wrong-home"
+    (fake_home / ".orient-control").mkdir(parents=True)
+    (fake_home / ".orient-control" / "agent-platform-registry-reader-token").write_text(
+        "wrong-home-token\n")
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+    override_path = tmp_path / "registry-reader-token"
+    override_path.write_text("override-token\n")
+    monkeypatch.setattr(projects, "REGISTRY_TOKEN_PATH_OVERRIDE", override_path)
+    seen = []
+
+    def fake_urlopen(req, timeout=None):
+        seen.append(req)
+        return _FakeLibraryResponse(json.dumps(_SYNTHETIC_LIBRARY_REGISTRY).encode())
+    monkeypatch.setattr(projects.urllib.request, "urlopen", fake_urlopen)
+
+    assert projects._registry_token() == "override-token"
+    assert projects.load() == {"widget-crew": _SYNTHETIC_LIBRARY_REGISTRY["widget-crew"]}
+    assert len(seen) == 1
+    assert seen[0].get_header("Authorization") == "Bearer override-token"
+
+
+def test_registry_token_path_override_missing_refuses_naming_the_path(tmp_path, monkeypatch):
+    """The override is read, never the env var or `Path.home()`, once it is
+    set — a missing or unreadable file at that path refuses with a message
+    naming IT, not the env var or `_registry_token_file()`'s own path, and
+    makes no request."""
+    monkeypatch.setattr(projects, "PROJECTS_JSON", None)
+    projects._load_raw.cache_clear()
+    monkeypatch.setenv("AGENT_PLATFORM_REGISTRY_TOKEN", "wrong-env-token")
+    missing = tmp_path / "registry-reader-token"
+    monkeypatch.setattr(projects, "REGISTRY_TOKEN_PATH_OVERRIDE", missing)
+
+    def _explode(*a, **k):
+        pytest.fail("no request should be made without a token")
+    monkeypatch.setattr(projects.urllib.request, "urlopen", _explode)
+
+    with pytest.raises(projects.RegistryUnavailable) as exc_info:
+        projects.load()
+    assert str(missing) in str(exc_info.value)
+    assert "wrong-env-token" not in str(exc_info.value)
 
 
 # --- CQ·563: _load_raw_live's Library-mode cache -----------------------------

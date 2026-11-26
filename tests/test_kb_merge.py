@@ -23,6 +23,7 @@ import agent_policy as AP
 import builder_root as BR
 import issue_client as IC
 import kb_merge as KM
+import reference_sync as REFSYNC
 import review_protocol as RP
 
 HEAD = "a" * 40
@@ -324,6 +325,17 @@ def test_a_cross_repo_companion_counts_and_an_unreadable_one_refuses():
     assert why == ["the companion convivy/library#110 could not be read"]
 
 
+def test_a_companion_unreadable_for_a_reason_names_it():
+    """`companion_errors` (CQ·649) carries a gh failure's stderr, or a mint
+    failure's own message, onto the refusal line — distinct from the
+    no-reason-given case above, where the caller never looked at all."""
+    body = "Merge-after: convivy/orient#434\n"
+    why = KM.refusals(_facts(
+        body=body, companions={},
+        companion_errors={("convivy/orient", 434): "HTTP 404: Not Found"}))
+    assert why == ["the companion convivy/orient#434 could not be read: HTTP 404: Not Found"]
+
+
 def test_merge_after_lines_are_parsed_exactly():
     body = ("Merge-after: convivy/knowledge#408\n"
             "  Merge-after: convivy/x#1\n"          # indented: not a trailer line
@@ -331,6 +343,199 @@ def test_merge_after_lines_are_parsed_exactly():
             "Merge-after: convivy/knowledge#408\n"  # duplicate
             "mentions Merge-after: convivy/y#2 in prose\n")
     assert KM.merge_after(body) == [("convivy/knowledge", 408), ("convivy/library", 110)]
+
+
+def _wire_companion(agentctl, monkeypatch, kb, *, body, companion_read, mints,
+                    dry_run=True, gh_run_env=None):
+    """Drives `cmd_kb_merge` like `_wire`, but with a `Merge-after` `body` and
+    its own `companion_read(pr, repo, env)` stub for every companion read —
+    kept apart from the main PR's own `_gh_pr_json` read (pr "7" on the
+    knowledge repo, answered inside `_merge_reads_as_app`'s ambient-env swap)
+    so a companion test cannot be satisfied by that read answering in its
+    place.
+
+    `mints` records every `_gh_run_env(repo_slug, verb)` call, in order,
+    including `_merge_reads_as_app`'s own mint for the knowledge repo — a
+    caller that only cares about companion mints filters for its repo.
+
+    `gh_run_env`, when given, replaces the default always-succeeds stub below
+    — for a test that needs a mint to fail for one repo (e.g. a companion's)
+    while still succeeding for `_merge_reads_as_app`'s own knowledge-repo mint."""
+    from contextlib import contextmanager
+    import argparse
+    head = kb.head
+    view = {"number": 7, "state": "OPEN", "headRefName": "kb/docs-x-1234",
+            "baseRefName": "main", "isCrossRepository": False, "body": body}
+    stamps = [_stamp("reviewer", "run-00000001", commit=head),
+             _stamp("security-reviewer", "run-00000002", commit=head)]
+
+    def fake_pr_json(pr, fields, repo=None, env=None):
+        if pr == "7" and repo == "convivy/knowledge":
+            return {**view, "headRefOid": head}
+        return companion_read(pr, repo, env)
+
+    def fake_run(cmd, **kw):
+        if cmd[0] == "git":
+            return _REAL_RUN(cmd, **kw)
+        if cmd[:2] == ["gh", "api"] and "/commits" in cmd[3 if "--paginate" in cmd else 2]:
+            out = json.dumps({"sha": "c" * 40,
+                             "commit": {"message": f"docs: x\n\n{TRAILER}\n"}}) + "\n"
+            return subprocess.CompletedProcess(cmd, 0, out, "")
+        if cmd[:2] == ["gh", "api"] and cmd[2].endswith("/pulls/7"):
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(BOT), "")
+        raise AssertionError(f"unexpected command {cmd}")
+
+    def fake_review(pr_, repo_, required, **kw):
+        return agentctl.ReviewStatusResult(ok=True, head=head, reasons=[], stamps=stamps)
+
+    @contextmanager
+    def fake_gh_run_env(repo_slug, verb):
+        mints.append((repo_slug, verb))
+        yield {"GH_TOKEN": f"tok-{repo_slug}"}
+
+    def never_admit(*a, **k):
+        raise AssertionError("check_merge_admission reached")
+
+    def never_merge(*a, **k):
+        raise AssertionError("merge_pr reached")
+
+    monkeypatch.setattr(agentctl, "_gh_pr_json", fake_pr_json)
+    monkeypatch.setattr(agentctl.subprocess, "run", fake_run)
+    monkeypatch.setattr(agentctl, "_review_status_decision", fake_review)
+    monkeypatch.setattr(agentctl, "_gh_run_env", gh_run_env or fake_gh_run_env)
+    monkeypatch.setattr(IC, "check_merge_admission", never_admit)
+    if dry_run:
+        monkeypatch.setattr(KM, "merge_pr", never_merge)
+    args = argparse.Namespace(pr=7, repo=None, dry_run=dry_run, check_wait=1800.0)
+    return agentctl.cmd_kb_merge(args)
+
+
+def test_a_companion_in_another_repo_is_read_with_a_token_minted_for_that_repo(
+        agentctl, monkeypatch, capsys, kb):
+    """CQ·649 / knowledge#1210: a companion almost always lives in a
+    different repository than the one `_merge_reads_as_app` mints a token
+    for, so it must be read with a token minted for ITS OWN repo, never the
+    ambient one.
+
+    Fails against the unfixed code, which calls `_gh_pr_json` for the
+    companion with no `env` at all (the ambient, knowledge-scoped
+    environment answers instead): the recorded read below gets `env=None`,
+    not the token minted for `convivy/orient`."""
+    body = "Merge-after: convivy/orient#434\n"
+    reads = []
+
+    def companion_read(pr, repo, env):
+        reads.append((pr, repo, env))
+        return {"state": "MERGED"}
+
+    rc = _wire_companion(agentctl, monkeypatch, kb, body=body,
+                         companion_read=companion_read, mints=[])
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert "every condition holds" in out
+    assert reads == [("434", "convivy/orient", {"GH_TOKEN": "tok-convivy/orient"})]
+
+
+def test_two_companions_in_the_same_repo_mint_once(agentctl, monkeypatch, capsys, kb):
+    """Mints once per distinct companion repository in a pass, not once per
+    companion PR — a second `Merge-after` line naming the same repo reuses
+    the first mint.
+
+    Fails against the unfixed code, which mints no token for the companion
+    repo at all (zero, not one): the unfixed reads run in the ambient
+    environment, so `mints` never gains a `convivy/orient` entry."""
+    body = "Merge-after: convivy/orient#434\nMerge-after: convivy/orient#435\n"
+    mints = []
+
+    def companion_read(pr, repo, env):
+        return {"state": "MERGED"}
+
+    rc = _wire_companion(agentctl, monkeypatch, kb, body=body,
+                         companion_read=companion_read, mints=mints)
+    assert rc == 0, capsys.readouterr().out
+    assert [m for m in mints if m[0] == "convivy/orient"] == [("convivy/orient", "read")]
+
+
+def test_a_companion_gh_failure_refuses_with_its_stderr(agentctl, monkeypatch, capsys, kb):
+    """A `gh pr view` failure reading the companion must not collapse to the
+    bare "could not be read" — its stderr belongs on the refusal line, so
+    the operator does not have to go mint a token by hand to find out why
+    (CQ·649).
+
+    Fails against the unfixed code: the refusal there reads "the companion
+    convivy/orient#434 could not be read" with no reason, since nothing
+    upstream of `refusals()` ever recorded one."""
+    body = "Merge-after: convivy/orient#434\n"
+
+    def companion_read(pr, repo, env):
+        raise RuntimeError("HTTP 404: Not Found")
+
+    rc = _wire_companion(agentctl, monkeypatch, kb, body=body,
+                         companion_read=companion_read, mints=[])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "the companion convivy/orient#434 could not be read: HTTP 404: Not Found" in out
+
+
+def test_a_companion_gh_failure_message_is_scrubbed_of_its_minted_token(
+        agentctl, monkeypatch, capsys, kb):
+    """The companion's `gh` stderr is read with a token minted for THAT
+    repository (`_gh_run_env(crepo, "read")`), and `kb_merge.refusals` prints
+    whatever `companion_errors` records verbatim — so that message must be
+    scrubbed of the token before it is stored, the same way the publish
+    push-failure message and the pr-open compare/branch reads scrub theirs
+    (`GA.scrub`).
+
+    Fails against the unfixed code, which stores `str(e)` unscrubbed: the
+    token minted for convivy/orient ("tok-convivy/orient", the same value
+    `_wire_companion`'s stub mints) survives into the printed refusal line."""
+    body = "Merge-after: convivy/orient#434\n"
+    token = "tok-convivy/orient"
+
+    def companion_read(pr, repo, env):
+        raise RuntimeError(f"HTTP 404: Not Found (token {env['GH_TOKEN']} rejected)")
+
+    rc = _wire_companion(agentctl, monkeypatch, kb, body=body,
+                         companion_read=companion_read, mints=[])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "the companion convivy/orient#434 could not be read:" in out
+    assert token not in out, f"the minted token leaked into the refusal: {out!r}"
+
+
+def test_a_companion_mint_failure_refuses_naming_the_companion_and_the_reason(
+        agentctl, monkeypatch, capsys, kb):
+    """When minting a token for a companion's own repository fails
+    (`GA.Unreadable`), the merge refuses and names both the companion and the
+    mint's own reason — it must never fall through to an unauthenticated
+    read of the companion, nor be swallowed and reported as a bare
+    "could not be read".
+
+    Fails against a plausible wrong implementation that, on a failed mint,
+    falls through to reading the companion with no token at all (env=None,
+    the ambient — in production, unauthenticated — environment): here that
+    would reach `companion_read` with `env=None`, which this test's stub
+    rejects by raising `AssertionError`, surfacing as an error rather than
+    the expected refusal."""
+    body = "Merge-after: convivy/orient#434\n"
+    from contextlib import contextmanager
+
+    @contextmanager
+    def failing_for_companion(repo_slug, verb):
+        if repo_slug == "convivy/orient":
+            raise KM.GA.Unreadable("installation: no access to convivy/orient")
+        yield {"GH_TOKEN": f"tok-{repo_slug}"}
+
+    def companion_read(pr, repo, env):
+        raise AssertionError("the companion was read despite a failed mint")
+
+    rc = _wire_companion(agentctl, monkeypatch, kb, body=body,
+                         companion_read=companion_read, mints=[],
+                         gh_run_env=failing_for_companion)
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert ("the companion convivy/orient#434 could not be read: "
+            "installation: no access to convivy/orient") in out
 
 
 def test_every_failing_condition_is_reported_not_just_the_first():
@@ -1353,6 +1558,145 @@ def _stub_merge_token(monkeypatch):
     monkeypatch.setattr(KM, "installation_token", lambda jwt, inst, **k: "ghs_scoped")
 
 
+# --- sending the Library a bundle of the PR's head, before admission (CQ·653) ---
+
+
+def test_the_command_sends_a_bundle_holding_the_head_before_asking_admission(
+        agentctl, monkeypatch, capsys, kb, tmp_path):
+    """A separate-account Library cannot read this PR's head until `kb merge`
+    sends it one (library/specs/reference-room-sync-over-the-listener §2:
+    'A head must be held before the Library is asked about it'). The bundle
+    must reach the Library's `/reference/sync/repository` route BEFORE the
+    `/merge/admission` ask, not merely at some point in the run."""
+    branch = "kb/docs-x-1234"   # the branch name `_wire`'s fake PR view reports
+    subprocess.run(["git", "-C", str(kb.bare), "update-ref", f"refs/heads/{branch}",
+                   kb.head], check=True, capture_output=True, text=True)
+
+    monkeypatch.setenv("BUILDER_ROOT", str(tmp_path / "builder-root"))
+    monkeypatch.setenv("LIBRARY_REFERENCE_SYNC_TOKEN_FILE", str(tmp_path / "token"))
+    (tmp_path / "token").write_text("reference-sync-test-token\n")
+
+    clone = REFSYNC.complete_clone_path()
+    clone.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "--quiet", "--bare", str(clone)], check=True)
+    subprocess.run(["git", "-C", str(clone), "remote", "add", "origin", str(kb.bare)],
+                   check=True)
+
+    order = []
+
+    def fake_get_sync_state(tok):
+        assert tok == "reference-sync-test-token"
+        order.append("state")
+        return {"index_commit": None, "repository_commit": None}
+
+    def fake_post_repository_bundle(tok, raw):
+        order.append("bundle")
+        sent = tmp_path / "sent.bundle"
+        sent.write_bytes(raw)
+        heads = subprocess.run(["git", "bundle", "list-heads", str(sent)],
+                               capture_output=True, text=True, check=True)
+        assert f"refs/remotes/origin/{branch}" in heads.stdout
+        assert "refs/remotes/origin/main" in heads.stdout
+        return 200, {"repository_commit": kb.head}
+
+    monkeypatch.setattr(REFSYNC, "get_sync_state", fake_get_sync_state)
+    monkeypatch.setattr(REFSYNC, "post_repository_bundle", fake_post_repository_bundle)
+
+    def fake_admission(repo_, pr_, head_sha_, requester_, **kw):
+        order.append("admission")
+        return _admitted(head_sha_)
+
+    _stub_merge_token(monkeypatch)
+    monkeypatch.setattr(KM, "merge_pr", lambda n, sha, tok, **k: (True, "merged as abc"))
+    rc, _ = _wire(agentctl, monkeypatch, kb, head=kb.head, dry_run=False,
+                 admission=fake_admission)
+    assert rc == 0, capsys.readouterr()
+    assert order == ["state", "bundle", "admission"]
+
+
+def test_a_failed_bundle_send_still_asks_admission_at_the_same_exit_code(
+        agentctl, monkeypatch, library_identity, tmp_path):
+    """A failed bundle send (a 403, standing in for a Library that refuses
+    reference-sync outright) must not block `/merge/admission`:
+    `_kb_reference_sync_before_admission` swallows every `SyncError`
+    internally. The admission ask must still happen, and the command's own
+    exit code must be unaffected — identical to a baseline run that holds no
+    reference-sync credential at all, so no sync call is attempted."""
+    branch = "kb/docs-x-1234"
+    order = []
+
+    def run_once(*, credentialed: bool) -> int:
+        root = tmp_path / ("credentialed" if credentialed else "bare")
+        root.mkdir()
+        repo = KnowledgeRepo(root)
+        monkeypatch.setattr(agentctl, "KNOWLEDGE_ROOT", repo.path)
+        repo.publish_pr({"projects/x/new.md": "hello\n"})
+        subprocess.run(["git", "-C", str(repo.bare), "update-ref",
+                       f"refs/heads/{branch}", repo.head],
+                       check=True, capture_output=True, text=True)
+
+        if credentialed:
+            monkeypatch.setenv("BUILDER_ROOT", str(tmp_path / "builder-root"))
+            monkeypatch.setenv("LIBRARY_REFERENCE_SYNC_TOKEN_FILE", str(tmp_path / "token"))
+            (tmp_path / "token").write_text("reference-sync-test-token\n")
+            clone = REFSYNC.complete_clone_path()
+            clone.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "init", "--quiet", "--bare", str(clone)], check=True)
+            subprocess.run(["git", "-C", str(clone), "remote", "add", "origin", str(repo.bare)],
+                           check=True)
+            monkeypatch.setattr(REFSYNC, "get_sync_state",
+                                lambda tok: {"index_commit": None, "repository_commit": None})
+
+            def failing_bundle_send(tok, raw):
+                order.append("bundle-attempt")
+                raise REFSYNC.SyncError("403", "refused")
+            monkeypatch.setattr(REFSYNC, "post_repository_bundle", failing_bundle_send)
+        else:
+            monkeypatch.setenv("LIBRARY_REFERENCE_SYNC_TOKEN_FILE", str(tmp_path / "absent-token"))
+
+            def never_called(*a, **k):
+                raise AssertionError("no credential: must make no reference-sync call")
+            monkeypatch.setattr(REFSYNC, "get_sync_state", never_called)
+            monkeypatch.setattr(REFSYNC, "post_repository_bundle", never_called)
+
+        def fake_admission(repo_, pr_, head_sha_, requester_, **kw):
+            order.append("admission")
+            return _admitted(head_sha_)
+
+        _stub_merge_token(monkeypatch)
+        monkeypatch.setattr(KM, "merge_pr", lambda n, sha, tok, **k: (True, "merged as abc"))
+        rc, _ = _wire(agentctl, monkeypatch, repo, head=repo.head, dry_run=False,
+                     admission=fake_admission)
+        return rc
+
+    rc_credentialed = run_once(credentialed=True)
+    assert order == ["bundle-attempt", "admission"]
+
+    order.clear()
+    rc_bare = run_once(credentialed=False)
+    assert order == ["admission"]
+
+    assert rc_credentialed == rc_bare == 0
+
+
+def test_a_dry_run_never_sends_a_bundle_or_asks_admission(
+        agentctl, monkeypatch, capsys, kb, tmp_path):
+    """`--dry-run` merges nothing, so sending the Library a bundle in
+    preparation for a merge this run never makes would be pointless network
+    and git work — `_wire`'s own `dry_run=True` default already asserts
+    admission is never asked; this pins the bundle send alongside it."""
+    monkeypatch.setenv("BUILDER_ROOT", str(tmp_path / "builder-root"))
+    monkeypatch.setenv("LIBRARY_REFERENCE_SYNC_TOKEN_FILE", str(tmp_path / "token"))
+    (tmp_path / "token").write_text("reference-sync-test-token\n")
+
+    def never_called(*a, **k):
+        raise AssertionError("a dry run must never read the Library's sync state")
+    monkeypatch.setattr(REFSYNC, "get_sync_state", never_called)
+
+    rc, _ = _wire(agentctl, monkeypatch, kb, head=kb.head)
+    assert rc == 0, capsys.readouterr().out
+
+
 def test_the_command_sends_the_pinned_head_repo_pr_and_requester_to_admission(
         agentctl, monkeypatch, capsys, kb):
     seen = {}
@@ -2244,15 +2588,24 @@ def test_kb_merge_await_required_checks_never_waits_on_the_absence_of_pending(
         agentctl, monkeypatch):
     """A check that never even started reads identically to one still
     running — the wait must settle only on an ACTUAL conclusion appearing,
-    never merely on nothing reading `pending`."""
+    never merely on nothing reading `pending`.
+
+    Driven by a fake clock advanced only by the poll-sleep seam
+    (`_kb_merge_required_checks_poll_sleep`), not a fixed `time.monotonic`
+    sequence: this function now also tracks a second, token-age deadline
+    (`KB_MERGE_CHECK_TOKEN_MAX_AGE_SECS`) and so calls `time.monotonic()` a
+    different number of times than before — a fixed-length iterator of
+    canned return values would desync against that and read the wrong
+    value at the wrong call."""
     monkeypatch.setattr(agentctl, "_kb_merge_required_check_conclusions",
                         lambda repo, pr, sha, **kw: {"kb-write-trailer": "success",
                                                "md-serial-docs": None, "validate": None})
-    times = iter([0, 0, 50, 101])
-    monkeypatch.setattr(agentctl.time, "monotonic", lambda: next(times))
-    monkeypatch.setattr(agentctl.time, "sleep", lambda s: None)
+    now = [0.0]
+    monkeypatch.setattr(agentctl.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(agentctl, "_kb_merge_required_checks_poll_sleep",
+                        lambda s: now.__setitem__(0, now[0] + s))
     problem = agentctl._kb_merge_await_required_checks(
-        "convivy/knowledge", "7", "c" * 40, timeout=100, poll=5)
+        "convivy/knowledge", "7", "c" * 40, timeout=100, poll=50)
     assert problem is not None and problem.retryable is True
     msg = problem.message
     assert "md-serial-docs" in msg and "validate" in msg and "kb-write-trailer" not in msg
@@ -2319,6 +2672,135 @@ def test_kb_merge_await_required_checks_forwards_old_sha_as_defense_in_depth(
     assert agentctl._kb_merge_await_required_checks(
         "convivy/knowledge", "7", "c" * 40, timeout=100, poll=5, old_sha="a" * 40) is None
     assert seen == ["a" * 40]
+
+
+class _FakeMonotonicClock:
+    """A deterministic `time.monotonic()` driven only by its own `sleep`, used
+    in place of a fixed-length sequence of canned `time.monotonic()` return
+    values: `_kb_merge_await_required_checks` now tracks a second, token-age
+    deadline alongside the overall one, so the exact number of times it calls
+    `time.monotonic()` per iteration is no longer fixed, and a canned-sequence
+    iterator desyncs against that and feeds the wrong value to the wrong
+    check."""
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def _install_fake_clock(agentctl, monkeypatch):
+    """Patch `time.monotonic` to the fake clock, and
+    `_kb_merge_await_required_checks`'s own poll-sleep SEAM (never the
+    module-wide `time.sleep`, which CPython's subprocess machinery also
+    reads) to advance it."""
+    clock = _FakeMonotonicClock()
+    monkeypatch.setattr(agentctl.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(agentctl, "_kb_merge_required_checks_poll_sleep", clock.sleep)
+    return clock
+
+
+@pytest.fixture
+def check_wait_mints(agentctl, monkeypatch):
+    """Replace `_gh_run_env` with one that records each mint's `(repo, verb)`
+    and the fake-clock time it was minted at, so a test can assert that no
+    read `_kb_merge_await_required_checks` makes runs under a token already
+    `KB_MERGE_CHECK_TOKEN_MAX_AGE_SECS` old — or that it mints only once for
+    a wait well under that bound."""
+    from contextlib import contextmanager
+    mints = []
+
+    @contextmanager
+    def fake(repo_slug, verb):
+        mints.append({"repo": repo_slug, "verb": verb,
+                      "minted_at": agentctl.time.monotonic()})
+        yield dict(os.environ)
+
+    monkeypatch.setattr(agentctl, "_gh_run_env", fake)
+    return mints
+
+
+def test_kb_merge_await_required_checks_remints_during_a_check_wait_past_an_hour(
+        agentctl, monkeypatch, check_wait_mints):
+    """issue_01M6SHSYRTN2R3HY9236V3D38S / knowledge#1185: a `--check-wait 5400`
+    wait held its one read token for the whole wait and read HTTP 401 once the
+    token's hour expired, with the branch already rebuilt and left unmerged.
+    A wait this long must open more than one read block, and no read may run
+    under a token already `KB_MERGE_CHECK_TOKEN_MAX_AGE_SECS` old.
+
+    The unfixed code opens no read block of its own here at all (it relies
+    entirely on whatever block its caller already had open) — zero mints — so
+    both the mint-count and the no-stale-read assertions below fail against
+    it."""
+    clock = _install_fake_clock(agentctl, monkeypatch)
+    reads = []
+
+    def fake_conclusions(repo, pr, sha, **kw):
+        reads.append(clock.now)
+        if clock.now >= 4800:
+            return {"kb-write-trailer": "success", "md-serial-docs": "success",
+                    "validate": "success"}
+        return {"kb-write-trailer": None, "md-serial-docs": None, "validate": None}
+
+    monkeypatch.setattr(agentctl, "_kb_merge_required_check_conclusions", fake_conclusions)
+
+    result = agentctl._kb_merge_await_required_checks(
+        "convivy/knowledge", "7", "c" * 40, timeout=5400, poll=300)
+
+    assert result is None, "the late-settling checks must still merge"
+    assert len(check_wait_mints) > 1, "a wait past an hour must open more than one block"
+    for read_time in reads:
+        active = [m for m in check_wait_mints if m["minted_at"] <= read_time]
+        assert active, f"read at {read_time}s happened before any mint"
+        token = active[-1]
+        age = read_time - token["minted_at"]
+        assert age < agentctl.KB_MERGE_CHECK_TOKEN_MAX_AGE_SECS, (
+            f"read at {read_time}s used a token minted at {token['minted_at']}s "
+            f"({age}s old)")
+
+
+def test_kb_merge_await_required_checks_that_never_settles_reports_the_whole_budget(
+        agentctl, monkeypatch, check_wait_mints):
+    """A wait that outlives the whole `--check-wait` budget without the
+    checks ever settling must report the FULL budget, not a 45-minute slice
+    of it — the token-age bound is internal plumbing, invisible in the
+    timeout message. Still retryable: the checks may yet finish.
+
+    The unfixed code opens no read block of its own here either — zero
+    mints — so the mint-count assertion fails against it."""
+    _install_fake_clock(agentctl, monkeypatch)
+    monkeypatch.setattr(agentctl, "_kb_merge_required_check_conclusions",
+                        lambda repo, pr, sha, **kw: {"kb-write-trailer": "success",
+                                              "md-serial-docs": None, "validate": None})
+
+    problem = agentctl._kb_merge_await_required_checks(
+        "convivy/knowledge", "7", "c" * 40, timeout=5400, poll=300)
+
+    assert problem is not None and problem.retryable is True
+    assert "after 5400s" in problem.message
+    assert len(check_wait_mints) > 1
+
+
+def test_kb_merge_await_required_checks_shorter_than_the_bound_opens_one_block(
+        agentctl, monkeypatch, check_wait_mints):
+    """A `--check-wait` well under `KB_MERGE_CHECK_TOKEN_MAX_AGE_SECS` never
+    needs to re-mint, and must mint only ONCE for the whole wait — not once
+    per poll. The unfixed code opens no read block of its own here either —
+    zero mints — so the mint-count assertion fails against it too."""
+    _install_fake_clock(agentctl, monkeypatch)
+    results = iter([
+        {"kb-write-trailer": None, "md-serial-docs": None, "validate": None},
+        {"kb-write-trailer": "success", "md-serial-docs": "success", "validate": "success"},
+    ])
+    monkeypatch.setattr(agentctl, "_kb_merge_required_check_conclusions",
+                        lambda repo, pr, sha, **kw: next(results))
+
+    assert agentctl._kb_merge_await_required_checks(
+        "convivy/knowledge", "7", "c" * 40, timeout=100, poll=5) is None
+    assert len(check_wait_mints) == 1
 
 
 def test_kb_merge_await_head_catchup_returns_once_the_head_reads_the_rebuilt_sha(
@@ -3124,6 +3606,68 @@ def test_a_copied_approve_with_a_flipped_verdict_is_not_counted_and_the_command_
     assert rc == 1
     assert "no carried APPROVE from reviewer" in out
     assert "REQUEST_CHANGES, not APPROVE" in out
+
+
+# --- a held `kb/` PR is refused (CQ·682) ---------------------------------------------
+#
+# Like the forged-stamp test above, `_review_status_decision` runs for real here: the
+# point is that the `hold` label refuses through the SAME gate `cmd_kb_merge` already
+# reads for every other reason, with no separate hold-awareness of its own.
+
+
+def test_a_held_kb_pr_is_refused_by_kb_merge(agentctl, monkeypatch, capsys, kb):
+    """Two fresh APPROVEs and green CI — the label alone is what refuses."""
+    import argparse
+    head = kb.head
+    facts = {"run-00000001": agentctl.RP.RunFacts(found=True, agent="reviewer",
+                                                   repo="convivy/knowledge", review_sha=head,
+                                                   posted_verdict="APPROVE", posted_pr="7"),
+             "run-00000002": agentctl.RP.RunFacts(found=True, agent="security-reviewer",
+                                                   repo="convivy/knowledge", review_sha=head,
+                                                   posted_verdict="APPROVE", posted_pr="7")}
+    monkeypatch.setattr(agentctl, "_resolve_run_facts",
+                        lambda rid: facts.get(rid, agentctl.RP.RunFacts(found=False)))
+    reviewer_stamp = {"body": agentctl.RP.render_header(
+        pr="7", repo="convivy/knowledge", reviewed_commit=head, verdict="APPROVE",
+        agent="reviewer", run_id="run-00000001")}
+    sec_stamp = {"body": agentctl.RP.render_header(
+        pr="7", repo="convivy/knowledge", reviewed_commit=head, verdict="APPROVE",
+        agent="security-reviewer", run_id="run-00000002")}
+    view = {"number": 7, "state": "OPEN", "headRefName": "kb/docs-x-1234",
+            "baseRefName": "main", "isCrossRepository": False, "body": "why\n",
+            "headRefOid": head, "comments": [reviewer_stamp, sec_stamp],
+            "statusCheckRollup": [{"conclusion": "SUCCESS"}], "isDraft": False,
+            "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+            "labels": [{"name": "hold"}]}
+
+    def fake_pr_json(pr, fields, repo=None, env=None):
+        return view
+
+    def fake_run(cmd, **kw):
+        if cmd[0] == "git":
+            return _REAL_RUN(cmd, **kw)
+        if cmd[:2] == ["gh", "api"] and "/commits" in cmd[3 if "--paginate" in cmd else 2]:
+            out = json.dumps({"sha": "c" * 40, "commit": {"message": f"docs: x\n\n{TRAILER}\n"}}) + "\n"
+            return subprocess.CompletedProcess(cmd, 0, out, "")
+        if cmd[:2] == ["gh", "api"] and cmd[2].endswith("/pulls/7"):
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(BOT), "")
+        raise AssertionError(f"unexpected command {cmd}")
+
+    def never_merge(*a, **k):
+        raise AssertionError("merge_pr reached: a held PR must not admit")
+
+    monkeypatch.setattr(agentctl, "_gh_pr_json", fake_pr_json)
+    monkeypatch.setattr(agentctl.subprocess, "run", fake_run)
+    monkeypatch.setattr(agentctl, "_review_launch_path", lambda: None)
+    monkeypatch.setattr(KM, "merge_pr", never_merge)
+
+    rc = agentctl.cmd_kb_merge(argparse.Namespace(pr=7, repo=None, dry_run=True))
+    out = capsys.readouterr().out
+    assert rc == 1
+    # The exact reason text `_review_status_decision` gives for a hold (not a bare
+    # "held" substring: the tmp_path pytest builds for this test's own name already
+    # contains "held", which would make a weaker check pass for the wrong reason).
+    assert "carries the `hold` label" in out
 
 
 # --- the policy and the files, read from git -----------------------------------------
@@ -4309,3 +4853,5 @@ def test_the_suite_cannot_obtain_either_identity(agentctl):
         with pytest.raises(KM.Unreadable) as e:
             agentctl._kb_library(**kwargs)
         assert str(e.value).startswith("App key: no App key at")
+
+

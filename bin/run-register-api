@@ -494,8 +494,9 @@ def _runs_payload(snapshot: "dict | None") -> dict:
 
 # --- /runs/<run_id>/facts: a run's review-authentication facts, for the
 # Library's review-record write route to decide `run-verified` status without
-# trusting the `review-post` caller (issue_01M2K5HRWWVPWTC90NQTFEA8RK). Every
-# agentctl run is dispatched `bypassPermissions`, the exact forgery
+# trusting the `review-post` caller (issue_01M2K5HRWWVPWTC90NQTFEA8RK). A
+# build-class agentctl run's tool policy is unenforced (deny-list only) and
+# `dontAsk` auto-approves anything that list doesn't name, the exact forgery
 # `review_protocol.authenticate`'s docstring describes — taking these facts
 # from the caller's own payload would let it authenticate itself.
 _FACTS_PATH_RE = re.compile(r"^/runs/(.+)/facts$")
@@ -803,7 +804,8 @@ def _project_slug_for_cwd(cwd, homes: "dict[str, Path]") -> "str | None":
     return None
 
 
-def _session_row(name: str, crew: str) -> dict:
+def _session_row(name: str, crew: str, meta_index=None, table=None,
+                  client_table=None, panes_table=None, process_table=None) -> dict:
     """One session's Orient-facing row, built field by field from
     `session_state()`'s output — never a spread, never a nested sub-object,
     never a forwarded array. `session_state()`'s own payload carries the
@@ -840,8 +842,21 @@ def _session_row(name: str, crew: str) -> dict:
     `agent_runs` itself, and never touching `working_on_derived`. Add either
     one here and this route starts serving a privacy decision made against a
     registry generation nothing else in this request was checked against.
+
+    `meta_index` is `_sessions_payload`'s own `SS.new_meta_index()`, shared
+    across every row in the one response — see that function's docstring
+    for why (issue_01M7GGWPY0469DPG7W25FM215T).
+
+    `table`, `client_table`, `panes_table` and `process_table` are
+    `_sessions_payload`'s own one-per-request tmux/process snapshot
+    (`SS.TT.session_table()`, `SS.TT.client_table()`, `SS.TT.all_panes()`,
+    `SS.TT.process_table()`), forwarded to `SS.session_state` exactly as
+    `meta_index` is — see that function's own docstring for why
+    (issue_01M7GGWPY0469DPG7W25FM215T).
     """
-    state = SS.session_state(name)
+    state = SS.session_state(name, meta_index=meta_index, table=table,
+                              client_table=client_table, panes_table=panes_table,
+                              process_table=process_table)
     vitals = state.get("vitals") or {}
     agent_runs = state.get("agent_runs") or []
     working_on = state.get("working_on") or {}
@@ -912,6 +927,34 @@ def _sessions_payload(snapshot: "dict | None") -> dict:
     letting the exception crash the request or, worse, skipping the filter
     and serving every session unfiltered. This function makes no
     `projects.py` call of its own.
+
+    ONE `meta_index` FOR THE WHOLE RESPONSE (issue_01M7GGWPY0469DPG7W25FM215T).
+    `_session_row` -> `SS.session_state` -> `TT.meta_for_pid` each re-globbed
+    and re-parsed every `co-*/meta.json` in its own search window, so a
+    20-row response cost 20 independent scans of the same ~5,750 files and
+    took over the Library's 2.0 s forwarding timeout. Resolving one
+    `SS.new_meta_index()` here and handing it to every row's `_session_row`
+    call makes `meta_for_pid` read and parse each file at most once for the
+    whole request.
+
+    ONE TMUX/PROCESS SNAPSHOT FOR THE WHOLE RESPONSE TOO, same issue, second
+    half: even after the `meta_index` fix above, a warm profile of this
+    function over 20 rows still measured 1.17s in 158 subprocess calls, made
+    once per row inside `session_state` -> `TT.claude_pane` — one `tmux
+    list-sessions` and one `tmux list-panes -t <session>` per row to find its
+    pane, then one `ps` per node of that pane's process tree to find the
+    claude beneath it. `table`/`client_table` were already accepted by
+    `session_state` for a DIFFERENT batch caller (`session_states()`, the
+    rail's reader) but `_session_row` never passed them, so this route's own
+    tmux calls were NOT batched despite accepting the parameters that could
+    have done it. `table` (`TT.session_table()`), `client_table`
+    (`TT.client_table()`), `panes_table` (`TT.all_panes()`, one
+    `list-panes -a` for every session's panes at once) and `process_table`
+    (`TT.process_table()`, one `ps` for the whole machine's pid/ppid/command,
+    which `TT.claude_pids_under`'s tree walk then reads from in memory) are
+    each resolved once here and handed to every row's `_session_row` call, so
+    the whole request costs a constant handful of subprocesses rather than a
+    multiple of the row count.
     """
     if snapshot is None:
         return {"generated_at": T.now_iso(), "sessions": []}
@@ -919,6 +962,11 @@ def _sessions_payload(snapshot: "dict | None") -> dict:
     walled_off = snapshot["walled_off_slugs"]
     homes = snapshot["homes_on_disk"]
     listed = SL.sessions().get("sessions") or []
+    meta_index = SS.new_meta_index()
+    table = SS.TT.session_table()
+    client_table = SS.TT.client_table(valid_sessions=set(table))
+    panes_table = SS.TT.all_panes()
+    process_table = SS.TT.process_table()
     rows = []
     for entry in listed:
         if not isinstance(entry, dict):
@@ -930,7 +978,9 @@ def _sessions_payload(snapshot: "dict | None") -> dict:
         if slug is None or slug in private or slug in walled_off:
             continue
         try:
-            rows.append(_session_row(name, slug))
+            rows.append(_session_row(name, slug, meta_index, table=table,
+                                      client_table=client_table, panes_table=panes_table,
+                                      process_table=process_table))
         except Exception:  # noqa: BLE001 — one bad session must not sink the batch
             continue
     return {"generated_at": T.now_iso(), "sessions": rows}

@@ -60,6 +60,42 @@ def test_configured_raw_an_absent_other_key_is_none(BR, tmp_path):
     assert BR.configured_raw(config, key="SESSIONS_ONLY") is None
 
 
+# --- sessions_only_from_config (platform-coder, PR #1267 round 1): THE ONE ---
+# PARSER for SESSIONS_ONLY, called by both vault_plane._sessions_only_from_
+# config and bin/sessions-only-mode, so the two never read it two different
+# ways. -------------------------------------------------------------------
+
+@pytest.mark.parametrize("text,expect", [
+    (None, False),                                # absent file — the default
+    ("SESSIONS_ONLY=1\n", True),
+    ("SESSIONS_ONLY=0\n", False),
+    ("CREWS_ROOT=/x\nSESSIONS_ONLY=1\n", True),   # another key in the same file
+])
+def test_sessions_only_from_config(BR, tmp_path, text, expect):
+    config = _config(tmp_path, text) if text is not None else tmp_path / "absent.env"
+    assert BR.sessions_only_from_config(config) is expect
+
+
+@pytest.mark.parametrize("value", ["true", "false", "yes", "", "   ", "01", "banana"])
+def test_an_unrecognised_sessions_only_value_raises(BR, tmp_path, value):
+    config = _config(tmp_path, f"SESSIONS_ONLY={value}\n")
+    with pytest.raises(RuntimeError, match="SESSIONS_ONLY"):
+        BR.sessions_only_from_config(config)
+
+
+def test_sessions_only_from_config_reads_only_the_file_it_is_given(BR, tmp_path):
+    """A malformed value in `BR.CONFIG` (what `config=None` would read) must
+    not affect a call that names a different, well-formed file — the exact
+    isolation `bin/sessions-only-mode --config` relies on.
+    """
+    other_dir, passed_dir = tmp_path / "other", tmp_path / "passed"
+    other_dir.mkdir()
+    passed_dir.mkdir()
+    BR.CONFIG = _config(other_dir, "SESSIONS_ONLY=banana\n")
+    good = _config(passed_dir, "SESSIONS_ONLY=1\n")
+    assert BR.sessions_only_from_config(good) is True
+
+
 @pytest.mark.parametrize("text", ["", "OTHER=/x\n", "# CREWS_ROOT=/x\n", "CREWS_ROOT=\n",
                                   "CREWS_ROOT=relative/path\n"])
 def test_an_unusable_value_falls_back(BR, tmp_path, home, text):

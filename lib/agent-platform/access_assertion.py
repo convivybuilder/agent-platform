@@ -1,9 +1,12 @@
 """Verify a Cloudflare Access login assertion, the proof that a person acted.
 
-The `person` provenance ("a person typed this") is honoured only when the write
-arrives with an Access assertion this module verifies: the RS256 signature
-against the team's published keys, the issuer, the pinned audience, and expiry.
-Nothing calls `verify()` yet; the cage that will is a later slice.
+This is one of two ways `agentctl kb apply` honours the `person` provenance
+("a person typed this"): the write arrives with an Access assertion this
+module verifies — the RS256 signature against the team's published keys, the
+issuer, the pinned audience, and expiry. The other is a signed save, which
+`kb apply` forwards unparsed to the Library's `POST /reference/person-saves`
+route for it to verify and commit (platform/decisions/0104); this module
+plays no part in that path.
 
 Configuration is agentctl's own file, `~/.config/convivy/kb-person.json`
 (`KB_PERSON_CONFIG` overrides it), holding `team_domain`, `aud` and `persons`.

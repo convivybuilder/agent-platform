@@ -72,8 +72,34 @@ ROOT="$("$SCRIPT_DIR/builder-root" --root)" && [ -n "$ROOT" ] || {
     exit 1
 }
 CHECK="$SCRIPT_DIR/check-primary-checkouts"
+# Absolute: this is the shared farm's own agentctl, not a deploy-area sibling
+# (same convention bin/agent-platform-autopull's AGENTCTL uses).
+AGENTCTL="$HOME/.local/bin/agentctl"
 
 ts() { date -Iseconds; }
+
+# owner/repo for a github.com origin URL, parsed directly from the URL
+# already matched against the three shapes below — never through the
+# registry. Mirrors bin/agent-platform-autopull's zsh `_github_owner_repo`
+# (duplicated rather than shared: that script runs under zsh, this one under
+# bash 3.2). Echoes nothing on a URL that does not resolve to exactly
+# owner/repo.
+_github_owner_repo() { # <origin-url> -> echoes owner/repo, or nothing
+    local url="${1%.git}"
+    case "$url" in
+        git"@"github.com:*) url="${url#git"@"github.com:}" ;;
+        https://github.com/*) url="${url#https://github.com/}" ;;
+        ssh://git"@"github.com/*) url="${url#ssh://git"@"github.com/}" ;;
+        *) return 1 ;;
+    esac
+    [ -n "$url" ] || return 1
+    case "$url" in
+        */*/*) return 1 ;;
+        */*) ;;
+        *) return 1 ;;
+    esac
+    printf '%s\n' "$url"
+}
 
 # The repo list itself is registry-driven too (see the module comment above),
 # read the same way bin/bug-sweep reads its own registry field: a python3
@@ -136,8 +162,34 @@ for repo in $REPOS; do
     fi
 
     echo "[$(ts)] $(basename "$0"): pulling $REPO_DIR"
-    /usr/bin/git -C "$REPO_DIR" pull --ff-only
-    rc=$?
+    # When `origin` IS a github.com remote, pull through a minted convivy-
+    # bosun read token (E10 S10a, platform/specs/github-credential-seam) via
+    # `agentctl git -R`, rather than this checkout's own ambient `origin`
+    # remote, which most checkouts resolve over ssh as the operator. Any
+    # other `origin` (no remote at all, included — every fixture here)
+    # pulls exactly as it always has. The slug is parsed straight off this
+    # URL (`_github_owner_repo`, above) — never through the registry, which
+    # a per-repo pull has no business needing just to name the repo it is
+    # already pointed at (reviewer, round 2). A failed mint is a harness
+    # error, same severity as every other refusal this loop already tracks
+    # via `worst`; never a fallback to the ambient `origin`.
+    origin_url=$(git -C "$REPO_DIR" remote get-url origin 2>/dev/null)
+    case "$origin_url" in
+        git"@"github.com:*|https://github.com/*|ssh://git"@"github.com/*)
+            slug=$(_github_owner_repo "$origin_url")
+            if [ -z "$slug" ]; then
+                echo "[$(ts)] $(basename "$0"): ERROR — cannot resolve $repo's GitHub slug from origin ($origin_url)" >&2
+                rc=1
+            else
+                ( cd "$REPO_DIR" && "$AGENTCTL" git -R "$slug" pull --ff-only )
+                rc=$?
+            fi
+            ;;
+        *)
+            /usr/bin/git -C "$REPO_DIR" pull --ff-only
+            rc=$?
+            ;;
+    esac
     echo "[$(ts)] $(basename "$0"): git pull exited $rc for $repo"
     [ "$rc" -gt "$worst" ] && worst=$rc
 done

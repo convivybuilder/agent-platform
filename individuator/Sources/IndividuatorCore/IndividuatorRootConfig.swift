@@ -38,6 +38,13 @@ public enum IndividuatorRootConfigError: Error, CustomStringConvertible, Equatab
 private struct AdmittedAccountFile: Decodable {
     let uid: uid_t
     let account: String
+    /// The entity this account belongs to (E15·2 slice S2;
+    /// platform/decisions/0099 item 6 / library-protocol contract §2.7:
+    /// the Individuator sends `entity` at redemption from this map, never
+    /// from the peer). Optional — a config written before this field
+    /// existed, or an account the operator has not yet assigned to an
+    /// entity, still loads, with `entity` reading `nil`.
+    let entity: String?
 }
 
 private struct ConfigFile: Decodable {
@@ -72,10 +79,17 @@ private struct ConfigFile: Decodable {
 public struct AdmittedAccount: Equatable {
     public let uid: uid_t
     public let account: String
+    /// The entity this account belongs to (library-protocol contract
+    /// §2.7), or `nil` when the config names none — either it predates
+    /// this field, or the operator has not assigned this account to one.
+    /// A later slice looks this up by the requesting peer's uid to send
+    /// `entity` at redemption.
+    public let entity: String?
 
-    public init(uid: uid_t, account: String) {
+    public init(uid: uid_t, account: String, entity: String? = nil) {
         self.uid = uid
         self.account = account
+        self.entity = entity
     }
 }
 
@@ -162,7 +176,7 @@ public struct IndividuatorRootConfig: Equatable {
                         detail: "admitted_accounts repeats account \(entry.account)")
                 }
             }
-            admittedAccounts = listed.map { AdmittedAccount(uid: $0.uid, account: $0.account) }
+            admittedAccounts = listed.map { AdmittedAccount(uid: $0.uid, account: $0.account, entity: $0.entity) }
         } else if let legacyUID = decoded.operator_uid {
             guard let pw = getpwuid(legacyUID) else {
                 throw IndividuatorRootConfigError.malformed(

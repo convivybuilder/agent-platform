@@ -205,6 +205,85 @@ def test_an_explicit_row_wins_over_a_same_named_directory(tmp_path):
     assert projects.resolve_project("finch-commercial", kb) == "finch"
 
 
+# --- a unit's own kb_project resolves its own repos (CQ·680) -------------------
+#
+# `crew_registration.build_row` writes a unit's `kb_project` and never writes
+# `kb_project_by_repo`, so a crew whose repo name differs from its `kb_project`
+# and has no `projects/<repo>/` directory resolved to nothing before this
+# existed. Every registry here is synthetic and reaches `resolve_project`
+# through `projects._load_raw`, bypassing `_validate_kb_project_targets` the
+# same way `fixture_registry` above does, so a made-up `kb_project` name needs
+# no matching declaration.
+
+def test_a_central_units_repo_resolves_to_the_units_own_kb_project(tmp_path, monkeypatch):
+    reg = {"alpha-crew": {"class": "project", "kb": "central",
+                          "repos": ["alpha-widget"], "kb_project": "alpha-docs"}}
+    monkeypatch.setattr(projects, "_load_raw", lambda: reg)
+    kb = _kb(tmp_path)   # no projects/alpha-widget/ directory: only this route can answer
+    assert projects.resolve_project("alpha-widget", kb) == "alpha-docs"
+
+
+def test_a_central_unit_with_no_kb_project_field_resolves_to_its_own_slug(
+        tmp_path, monkeypatch):
+    """`_declared_kb_targets` reads `unit.get("kb_project", key)` for the same
+    central/split case, so a unit whose row omits `kb_project` has its slug as
+    its KB project everywhere else; this route must agree rather than resolve
+    to nothing (reviewer, PR #1190)."""
+    reg = {"omega-crew": {"class": "project", "kb": "central",
+                          "repos": ["omega-widget"]}}
+    monkeypatch.setattr(projects, "_load_raw", lambda: reg)
+    kb = _kb(tmp_path)
+    assert projects.resolve_project("omega-widget", kb) == "omega-crew"
+
+
+def test_a_split_units_repo_resolves_to_the_units_own_kb_project(tmp_path, monkeypatch):
+    reg = {"beta-crew": {"class": "project", "kb": "split",
+                         "repos": ["beta-widget"], "kb_project": "beta-docs"}}
+    monkeypatch.setattr(projects, "_load_raw", lambda: reg)
+    kb = _kb(tmp_path)
+    assert projects.resolve_project("beta-widget", kb) == "beta-docs"
+
+
+def test_a_local_units_repo_does_not_resolve_through_this_route(tmp_path, monkeypatch):
+    reg = {"gamma-crew": {"class": "project", "kb": "local",
+                          "repos": ["gamma-widget"], "kb_project": "gamma-docs"}}
+    monkeypatch.setattr(projects, "_load_raw", lambda: reg)
+    kb = _kb(tmp_path)
+    assert projects.resolve_project("gamma-widget", kb) is None
+
+
+def test_a_repo_listed_by_two_units_does_not_resolve_through_this_route(tmp_path, monkeypatch):
+    reg = {"delta-crew": {"class": "project", "kb": "central",
+                          "repos": ["shared-widget"], "kb_project": "delta-docs"},
+           "epsilon-crew": {"class": "project", "kb": "central",
+                            "repos": ["shared-widget"], "kb_project": "epsilon-docs"}}
+    monkeypatch.setattr(projects, "_load_raw", lambda: reg)
+    kb = _kb(tmp_path)
+    assert projects.resolve_project("shared-widget", kb) is None
+
+
+def test_an_explicit_kb_project_by_repo_row_naming_a_different_project_wins(
+        tmp_path, monkeypatch):
+    reg = {"zeta-crew": {"class": "project", "kb": "central",
+                         "repos": ["zeta-widget"], "kb_project": "zeta-docs",
+                         "kb_project_by_repo": {"zeta-widget": {
+                             "kb_project": "eta-docs",
+                             "reason": "a synthetic fixture: the explicit row "
+                                       "narrows the unit's own kb_project"}}}}
+    monkeypatch.setattr(projects, "_load_raw", lambda: reg)
+    kb = _kb(tmp_path)
+    assert projects.resolve_project("zeta-widget", kb) == "eta-docs"
+
+
+def test_a_name_matching_no_unit_still_reaches_the_directory_fallback(
+        tmp_path, monkeypatch):
+    reg = {"theta-crew": {"class": "project", "kb": "central",
+                          "repos": ["theta-widget"], "kb_project": "theta-docs"}}
+    monkeypatch.setattr(projects, "_load_raw", lambda: reg)
+    kb = _kb(tmp_path, "iota-widget")
+    assert projects.resolve_project("iota-widget", kb) == "iota-widget"
+
+
 def test_an_unlisted_name_with_a_project_directory_resolves_in_both_clis(
         knowledge_ctx, agentctl, tmp_path, monkeypatch):
     kb = _kb(tmp_path, "datecli")
@@ -458,14 +537,16 @@ def test_resolve_project_degrades_rather_than_raises_when_the_library_is_unavail
     `RegistryUnavailable`, a Library outage raised it straight out of
     `resolve_project` for a name with no on-disk project directory either —
     `agentctl`'s `default_profile` and `knowledge-ctx`'s `detect_project` have
-    no handler around this call, so the outage crashed both."""
+    no handler around this call, so the outage crashed both. The degrade now
+    lives in `_load_units_or_degrade`, shared with the unit-repo route (CQ·680),
+    so the message no longer names `_explicit_project_by_name` itself."""
     kb = _kb(tmp_path)   # no project directories at all
 
     def _boom():
         raise projects.RegistryUnavailable("stub: the Library is down")
     monkeypatch.setattr(projects, "_load_raw", _boom)
     assert projects.resolve_project("widget-crew-satellite", kb) is None
-    assert "_explicit_project_by_name() could not read the registry" in capsys.readouterr().err
+    assert "the registry could not be read" in capsys.readouterr().err
 
 
 def test_the_fallback_line_names_the_real_cause(

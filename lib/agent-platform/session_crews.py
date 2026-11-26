@@ -26,6 +26,19 @@ index holds for that project. A spec's own value always wins — `bead` and
 shipwright does) — and `derived` names which fields the host filled, so a
 reader can tell a choice from a default.
 
+`sessionId` IS RESOLVED AT SERVE TIME, NOT READ VERBATIM
+(issue_01M2XGVY221MG0Z0YFZBRPHC8N). `new-crew` writes it once, at creation; a
+tmux session that is later killed and restarted keeps its name but gets a new
+`#{session_id}`, so the stored value goes stale from that moment and nothing
+in `crews.d` ever corrects it. The caller passes `crews()` the live
+`{name: #{session_id}}` map `session-agent sessions` already builds, and a
+crew whose id matches a live session's name by exact string is served that
+session's live id as `sessionId`, with the untouched stored value under
+`recordedSessionId` and `sessionIdLive: true`. No live session of that exact
+name: `sessionId` is the stored value, as before this existed, and
+`sessionIdLive` is `false`. The spec file itself is never written here; the
+steward owns `crews.d` and this module only reads it.
+
 A PRIVATE CREW'S ROW IS NOT SERVED, and that is ADR-0043's posture rather
 than a choice made here. `bin/run-register-api` drops a black-box crew's row
 whole from `/runs` and `/sessions`; this verb is the same class of surface
@@ -96,6 +109,12 @@ MAX_CREWS = 200
 MAX_CHILD_SESSIONS = 50
 MAX_TEXT = 256
 MAX_PATH = 1024
+
+# The Deck colour catalog a crew's spec may name itself by (Orient's Projects
+# epic, approved 2026-11-14). Order is the catalog's own, for anything that
+# renders the ten as a fixed sequence.
+CREW_THEMES = ("ember", "amber", "gold", "sage", "teal",
+               "cyan", "azure", "indigo", "violet", "rose")
 
 # tmux's `#{session_id}`: `$` and digits, nothing else.
 TMUX_SESSION_ID_RE = re.compile(r"\$\d{1,9}")
@@ -248,9 +267,17 @@ def _withheld(working_directory: str | None, project: str | None,
 
 
 def _crew(path: Path, private: set[str], private_homes: list[Path],
-          registered: set[str], candidates: list[tuple[str, Path]]) -> dict | None:
+          registered: set[str], candidates: list[tuple[str, Path]],
+          live_sessions: dict[str, str]) -> dict | None:
     """One spec file as a served row, or None when the file is skipped or
-    withheld."""
+    withheld.
+
+    `live_sessions` is `{tmux session name: live #{session_id}}`, from the one
+    snapshot `crews()` took per listing (`session-agent sessions`'s own
+    reader). A crew's tmux session shares its id (`crew_create.py` names the
+    session after it), so an exact-key lookup is the match — never a prefix:
+    the epic names a bug where `-t <name>` resolved onto an unrelated session
+    that merely started with the same letters."""
     # A BOUNDED READ, not stat-then-read: a writer swapping the file between
     # the two calls could make the read as large as it liked. Reading one byte
     # past the cap is what tells an over-limit file from one exactly at it.
@@ -304,22 +331,44 @@ def _crew(path: Path, private: set[str], private_homes: list[Path],
             if child is not None:
                 children.append(child)
 
+    theme = spec.get("theme")
+    if not (isinstance(theme, str) and theme in CREW_THEMES):
+        theme = None
+
+    recorded_session_id = _text(spec.get("sessionId"), limit=16, pattern=TMUX_SESSION_ID_RE)
+    # Every served field goes through `_text`, and `crews()` is public, so its
+    # own input (`live_sessions`, the caller's data) is checked here rather
+    # than trusted to the one caller.
+    live_session_id = _text(live_sessions.get(crew_id), limit=16, pattern=TMUX_SESSION_ID_RE)
+    session_id_live = live_session_id is not None
+    session_id = live_session_id if session_id_live else recorded_session_id
+
     return {
         "id": crew_id,
         "displayName": _text(spec.get("displayName")),
         "workingDirectory": working_directory,
-        "sessionId": _text(spec.get("sessionId"), limit=16, pattern=TMUX_SESSION_ID_RE),
+        "sessionId": session_id,
+        "recordedSessionId": recorded_session_id,
+        "sessionIdLive": session_id_live,
         "host": _text(spec.get("host")),
         "project": project,
         "bead": bead,
         "sessions": children,
         "derived": derived,
+        "theme": theme,
     }
 
 
-def crews() -> dict:
+def crews(live_sessions: dict[str, str] | None = None) -> dict:
     """Every crew spec under `crews.d` this host will serve, as
-    `{"crews": [...]}`, sorted by id."""
+    `{"crews": [...]}`, sorted by id.
+
+    `live_sessions` is `{tmux session name: live #{session_id}}` — the caller's
+    (`bin/session-agent`'s) job to gather, from the same tmux read
+    `session-agent sessions` already does, so this module stays off tmux and
+    off `session_lifecycle` (see the import note above). Omitted or empty
+    means none are known live, which serves every row exactly as the spec
+    records it, as before this field existed."""
     try:
         paths = sorted(p for p in CREWS_D.iterdir()
                        if p.suffix == ".json" and p.is_file())
@@ -334,12 +383,13 @@ def crews() -> dict:
         candidates = _candidate_homes(registered, private)
     except Exception:  # noqa: BLE001 - fail closed, never open
         return {"crews": []}
+    live = live_sessions or {}
     rows = []
     for path in paths[:MAX_CREWS]:
         # One bad spec costs one row, never the listing: whatever a file can
         # make the parser raise, the poll still serves every other crew.
         try:
-            row = _crew(path, private, private_homes, registered, candidates)
+            row = _crew(path, private, private_homes, registered, candidates, live)
         except Exception:  # noqa: BLE001 - a row, not the rail
             row = None
         if row is not None:

@@ -1,4 +1,4 @@
-#!/usr/bin/env python3.11
+#!/usr/bin/env python3
 """pr-state-capture — per-repository pull-request state, captured as signals.
 
 Deck's PR-ladder panel needs a per-product pull-request inventory (number,
@@ -266,7 +266,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib" / "agent-platform"))
 
+import python_floor  # noqa: E402
+python_floor.ensure_floor("pr-state-capture", __file__)
+
+
 import github_app as GA  # noqa: E402
+import merge_notice as MN  # noqa: E402
 import projects  # noqa: E402
 import signal_client as SC  # noqa: E402
 
@@ -687,7 +692,14 @@ def rows_from_pulls(repo: str, pulls: list[dict]) -> list[dict]:
     reads only the list-endpoint payload, which carries neither (see
     `fetch_open_pr_decisions`'s docstring). `main()` overlays the real values
     for every OPEN row after a separate GraphQL read; a CLOSED or MERGED
-    row's `mergeable`/`review_decision` has no meaning and stays `None`."""
+    row's `mergeable`/`review_decision` has no meaning and stays `None`.
+
+    `labels` is the pull's label names, sorted, so a row's identity does not
+    depend on the order GitHub happened to return them in (CQ·682, for Deck's
+    held-PR cockpit). A label name is set by anyone with triage access to the
+    repo, not just this platform's own code, so it goes through the same
+    `SC.sanitise` untrusted-output contract `title`/`author` already do
+    above, rather than being trusted as platform-authored text."""
     rows = []
     for pr in pulls:
         raw_title = pr.get("title") or ""
@@ -706,6 +718,9 @@ def rows_from_pulls(repo: str, pulls: list[dict]) -> list[dict]:
             "merged_at": pr.get("merged_at") or None,
             "mergeable": None,
             "review_decision": None,
+            "labels": sorted(
+                SC.sanitise(label.get("name") or "", max_len=100)
+                for label in (pr.get("labels") or []) if isinstance(label, dict)),
         })
     return rows
 
@@ -724,10 +739,16 @@ def _delivered_identity(row: dict) -> dict:
     delivered-state record has no entry for either key, so the comparison
     differs) — a one-time full re-emit per affected repo, the same self-heal
     property a missing or wiped `STATE_DIR` already has (see the module
-    docstring)."""
+    docstring).
+
+    `labels` (CQ·682) is in this identity for the same reason: a label added
+    or removed — `hold`, above all — must count as a change and re-post, so
+    the Library's own row carries the current label set rather than a stale
+    one from the pass before the label moved."""
     return {"head_sha": row["head_sha"], "state": row["state"],
             "draft": row["draft"], "title_hash": row["title_hash"],
-            "mergeable": row["mergeable"], "review_decision": row["review_decision"]}
+            "mergeable": row["mergeable"], "review_decision": row["review_decision"],
+            "labels": row["labels"]}
 
 
 def _changed_rows(rows: list[dict], delivered: dict) -> list[dict]:
@@ -737,6 +758,34 @@ def _changed_rows(rows: list[dict], delivered: dict) -> list[dict]:
     `load_delivered` itself falls back to."""
     return [row for row in rows
            if delivered.get(str(row["number"])) != _delivered_identity(row)]
+
+
+def _merge_notice_transition(row: dict, prior: dict | None) -> None:
+    """Queue the crew's own merge notice (`merge_notice.enqueue_merge_notice`,
+    CQ·1269's slice S2) the one time a captured row's `state` newly reads
+    `MERGED` — never on the FIRST sight of an already-merged PR (`prior is
+    None`, the same "nothing delivered yet" case `_changed_rows` itself
+    falls back to), only on a transition observed from a captured
+    non-`MERGED` state. Without that guard, a wiped `STATE_DIR` (the module
+    docstring's own self-heal case) would re-queue a notice for every
+    historical merge in every captured repo on its very next pass.
+
+    A failure here is logged and never turns a capture pass into a failure
+    — `enqueue_merge_notice`'s own `GitHubConfirmationError`/
+    `IssueQueueUnavailable` escapes included, the same posture
+    `bosun_merge_reconcile`'s own call site takes."""
+    if row["state"] != "MERGED" or prior is None or prior.get("state") == "MERGED":
+        return
+    try:
+        result = MN.enqueue_merge_notice(row["repo"], row["number"])
+    except Exception as e:
+        print(f"pr-state-capture: {row['repo']}#{row['number']}: enqueue_merge_notice "
+              f"raised ({e.__class__.__name__}: {e}); the capture pass continues",
+              file=sys.stderr)
+        return
+    if result.startswith("dropped:"):
+        print(f"pr-state-capture: {row['repo']}#{row['number']}: merge notice "
+              f"{result}", file=sys.stderr)
 
 
 def _state_path(repo: str) -> Path:
@@ -1289,13 +1338,27 @@ def dedup_key_for(row: dict) -> str:
 
     `mergeable`/`review_decision` (CQ·636) are appended rather than
     `None`-omitted, so a PR whose only change is one of these two fields
-    resolving still mints a distinct key from its prior row."""
+    resolving still mints a distinct key from its prior row.
+
+    `labels` (CQ·682) is appended the same way: the Library keeps only the
+    first post of a `dedup_key`, so a label-only transition that left this
+    key unchanged would be posted and silently dropped as a duplicate of the
+    stale row — `_delivered_identity` would see the change and call `emit`,
+    but the Library would never store the new label set. `labels_hash`
+    follows `title_hash`'s own pattern rather than joining the names
+    directly into the key: a label name can hold arbitrary text (a comma,
+    say), so two distinct label sets could otherwise join to the same
+    substring and collide. The join separator is a NUL byte, which cannot
+    appear in a label name here — `SC.sanitise` (`rows_from_pulls`) already
+    strips every control character from each name before this runs."""
     draft_flag = "draft" if row["draft"] else "ready"
     mergeable = row["mergeable"] or "none"
     review_decision = row["review_decision"] or "none"
+    labels_hash = hashlib.sha256(
+        "\x00".join(row["labels"]).encode("utf-8")).hexdigest()[:16]
     return (f"pr-state:{row['repo']}#{row['number']}:{row['head_sha']}:"
             f"{row['state']}:{draft_flag}:{row['title_hash']}:"
-            f"{mergeable}:{review_decision}")
+            f"{mergeable}:{review_decision}:{labels_hash}")
 
 
 def emit(row: dict, *, tok: str | None = None, deadline: float | None = None,
@@ -1564,8 +1627,10 @@ def main() -> int:
             continue
         if result in ("created", "duplicate"):
             sent += 1
+            prior = delivered_by_repo[row["repo"]].get(str(row["number"]))
             delivered_by_repo[row["repo"]][str(row["number"])] = _delivered_identity(row)
             touched.add(row["repo"])
+            _merge_notice_transition(row, prior)
         # 'skip' means no token at all: nothing landed and nothing to record,
         # same as before this change — not itself a pass failure.
 

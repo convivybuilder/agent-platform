@@ -43,6 +43,16 @@ import pytest
 # needs its own data root sets BUILDER_ROOT itself.
 os.environ["BUILDER_ROOT"] = tempfile.mkdtemp(prefix="agent-platform-tests-data-root-")
 
+# NO TEST READS THE OPERATOR'S REAL REFERENCE-SYNC CREDENTIAL (CQ·653).
+# `reference_sync.read_credential()` checks this exact path by default, and
+# `~/.orient-control` is denied to this sandbox outright — every `kb sync` /
+# `kb merge` test would otherwise either see a sandbox denial or (on a real
+# install that holds the file) start making live Library calls. Pointed at a
+# file that does not exist, so every test reads "no credential" unless it
+# sets this env var itself.
+os.environ["LIBRARY_REFERENCE_SYNC_TOKEN_FILE"] = str(
+    Path(tempfile.mkdtemp(prefix="agent-platform-tests-reference-sync-")) / "token")
+
 REPO = Path(__file__).resolve().parent.parent
 
 # Every reader of `operator_config.get()` is pointed at a synthetic file for
@@ -239,6 +249,7 @@ def _unshadow() -> None:
 _unshadow()
 
 import vault_plane  # noqa: E402
+import publish_scan  # noqa: E402
 
 
 # DERIVED, not hand-listed: a module absent from a hand-written list is silently
@@ -509,6 +520,47 @@ def _default_individuator_registration_succeeds(agentctl, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _default_card_step_succeeds_with_no_network_call(agentctl, tmp_path_factory, monkeypatch):
+    """S7 (platform/specs/library-card-client-plan PR 5) makes `_run_session`'s
+    card step run for every `--issue` dispatch on a machine with the
+    Individuator installed — which this suite already looks like, by the
+    `individuator_installed()` stub just above. Left unstubbed, every existing
+    `--issue` test would newly make a real `card_status` call to the local
+    daemon and a real Library checkout through `_checkout_and_redeem_card`,
+    neither reachable in this sandbox.
+
+    `card_status` answers `served=True, entity=None` — there is no entity to
+    compare, so no test becomes entity-pending by default — and
+    `_checkout_and_redeem_card` itself is replaced outright, returning a
+    fresh throwaway handle file with no Library call at all: the same level
+    `_default_individuator_registration_succeeds` stubs at, one call up.
+
+    A test of the card step itself (`tests/test_library_card_client.py`)
+    restores the real functions from `agentctl._real_card_status`/
+    `agentctl._real_checkout_and_redeem_card` (stashed below, outside
+    monkeypatch, the first time this fixture runs), the same pattern every
+    other default-success fixture in this file uses."""
+    if not hasattr(agentctl, "_real_card_status"):
+        agentctl._real_card_status = agentctl.IC.card_status
+    monkeypatch.setattr(
+        agentctl.IC, "card_status",
+        lambda **_kw: agentctl.IC.CardStatusResult(ok=True, served=True, entity=None))
+    if not hasattr(agentctl, "_real_checkout_and_redeem_card"):
+        agentctl._real_checkout_and_redeem_card = agentctl._checkout_and_redeem_card
+
+    def _stub_checkout_and_redeem_card(issue_id, run_id, *, repo, agent_name, profile,
+                                       agent=None):
+        # `agent` (E1, issue_01M7VJGHDMSGZ3CR21VGB1PJXB round 1): accepted and
+        # ignored here, the same no-op posture as every other parameter this
+        # stub already takes without using — this stub serves no checkout
+        # response at all, so there is no `budget.cap_usd` to apply to it.
+        handle_file = tmp_path_factory.mktemp("card-handle") / run_id
+        handle_file.write_text("test-stub-handle")
+        return handle_file, "card_test_stub"
+    monkeypatch.setattr(agentctl, "_checkout_and_redeem_card", _stub_checkout_and_redeem_card)
+
+
+@pytest.fixture(autouse=True)
 def _default_pr_gh_token(agentctl, monkeypatch):
     """Every caller in `bin/agentctl` that reads or writes GitHub through `gh`
     mints a convivy-bosun token first, ALL of them through this one choke
@@ -539,6 +591,34 @@ def _default_pr_gh_token(agentctl, monkeypatch):
         yield dict(os.environ)
 
     monkeypatch.setattr(agentctl, "_gh_run_env", _fake_gh_run_env)
+
+
+@pytest.fixture(autouse=True)
+def _default_pr_base_ref_changes(agentctl, monkeypatch):
+    """`_review_status_decision`'s base-retarget staleness check (PR #1245
+    round 1, security-reviewer finding) reads the PR's GitHub timeline through
+    `_pr_base_ref_changed_events` on every call — including every existing
+    test of `review-status`/`pr-ready`/`docs merge` that predates this check
+    and never stubs it. None of those tests are testing the timeline read
+    itself, and a real `gh api` subprocess call in this sandbox (no network,
+    no auth) would fail and read every one of them as FAIL. Stub it, for
+    every test, to the answer a PR that was never retargeted gets: no events.
+    `raising=False` so this is a no-op against code that predates
+    `_pr_base_ref_changed_events` entirely. A test of the check itself
+    overrides this with its own
+    `monkeypatch.setattr(agentctl, "_pr_base_ref_changed_events", ...)`.
+
+    `agentctl._real_pr_base_ref_changed_events`, stashed below the first time
+    this fixture runs, is the same pattern `_default_pr_gh_token` above uses
+    for `_gh_run_env` (PR #1245 round 2, reviewer finding: a direct test of
+    `_pr_base_ref_changed_events` itself needs the genuine implementation
+    back, not this stub) — such a test restores it with
+    `monkeypatch.setattr(agentctl, "_pr_base_ref_changed_events",
+    agentctl._real_pr_base_ref_changed_events)`."""
+    if not hasattr(agentctl, "_real_pr_base_ref_changed_events"):
+        agentctl._real_pr_base_ref_changed_events = agentctl._pr_base_ref_changed_events
+    monkeypatch.setattr(agentctl, "_pr_base_ref_changed_events", lambda *a, **k: [],
+                        raising=False)
 
 
 @pytest.fixture
@@ -697,6 +777,13 @@ def work_item_cost():
 
 
 @pytest.fixture(scope="session")
+def keel_goals_cli():
+    """The `bin/keel-goals` module — the E3 one-script-per-goal CLI; the arithmetic
+    it calls into lives in `lib/agent-platform/keel_goals.py`, imported directly."""
+    return _load_cli("keel-goals")
+
+
+@pytest.fixture(scope="session")
 def post_changelog():
     """The `bin/post-changelog` module — the co-authored changelog entry path."""
     return _load_cli("post-changelog")
@@ -773,6 +860,15 @@ def github_activity_capture():
     capture, calling `lib/agent-platform/github_activity.py`'s
     `capture_repository` per installation's repository."""
     return _load_cli("github-activity-capture")
+
+
+@pytest.fixture(scope="session")
+def kb_telemetry_post():
+    """The `bin/kb-telemetry-post` module (CQ·644, issue_01M6F1Q3YSS0420760FVJ6EA24)
+    — the hourly batch step that posts each kb-query / kb-materialization
+    record `lib/knowledge/kb_telemetry.py`'s callers append, as its own
+    Archives memory."""
+    return _load_cli("kb-telemetry-post")
 
 
 @pytest.fixture(scope="session")
@@ -887,6 +983,13 @@ def kb_eval():
     return _load_cli("kb-eval")
 
 
+@pytest.fixture(scope="session")
+def kb_eval_report():
+    """The `bin/kb-eval-report` module (platform/decisions/0084, CQ·645) — runs
+    the sibling `bin/kb-eval` and records its evaluation in the Archives."""
+    return _load_cli("kb-eval-report")
+
+
 def _stub_fastmcp():
     """Install a stubbed FastMCP so the test venv needn't install the `mcp`
     package; @mcp.tool() becomes a passthrough, leaving tool fns directly
@@ -949,6 +1052,14 @@ def run_register_api():
 
 
 @pytest.fixture(scope="session")
+def kb_document_api():
+    """The `bin/kb-document-api` module (CQ·657) — reads and writes knowledge
+    documents for Orient's account over a Unix socket, as the account that
+    runs `agentctl`."""
+    return _load_cli("kb-document-api")
+
+
+@pytest.fixture(scope="session")
 def agent_cost_report():
     """The `bin/agent-cost-report` module — the ARCH-136 per-model spend report
     that writes the snapshot /spending and /cost-performance read."""
@@ -991,6 +1102,26 @@ def runs_root(tmp_path, monkeypatch):
     return root
 
 
+@pytest.fixture(autouse=True)
+def pr_crew_state_dir(tmp_path_factory, monkeypatch):
+    """Repoint `pr_crew_record.STATE_DIR`/`RUN_CREW_STATE_DIR` at isolated tmp
+    directories so no test writes a pr-crew or run-crew attribution record
+    under the real `~/.local/state/convivy` (merge-notice plan's S1). Autouse
+    because `pr-open`, `kb propose` and every dispatch through `_run_session`
+    write one of these records in ordinary test paths, not just a test of
+    this module directly, and this harness's own sandbox refuses to write
+    under the real account's `~/.local/state` at all.
+
+    `tmp_path_factory.mktemp`, NEVER this test's own `tmp_path`: some
+    existing tests assert the EXACT listing of their own `tmp_path`
+    (`test_co_rollover_handoff_dir.py`'s own `assert [p.name for p in
+    tmp_path.iterdir()] == [...]`), so this isolation directory must live
+    OUTSIDE the tree any test inspects as its own."""
+    import pr_crew_record
+    monkeypatch.setattr(pr_crew_record, "STATE_DIR", tmp_path_factory.mktemp("pr-crews"))
+    monkeypatch.setattr(pr_crew_record, "RUN_CREW_STATE_DIR", tmp_path_factory.mktemp("run-crews"))
+
+
 # --- no test may reach the LIVE ops plane (2026-07-23) -----------------------
 #
 # THE LEAK THIS CLOSES. `post_bug` gained a SECOND write in ARCH-373 — an issue on
@@ -1020,13 +1151,11 @@ def runs_root(tmp_path, monkeypatch):
 # Tests that legitimately exercise a client patch `urlopen` themselves, inside the
 # test body and therefore after this fixture, so their patch wins. Tests that
 # install a fake client in sys.modules never get here either.
-# **BOTH PLANES, because at the write cutover the vaults move to the Library and
-# a guard that knows only Orient's host stops guarding the thing it exists to
-# protect.** After the cutover the live vault is the Library, so a test reaching
+# **THE LIBRARY IS THE ONLY PLANE.** Orient's address is gone from `vault_plane`
+# (there is no second plane left to write to), so a test reaching
 # 127.0.0.1:8100 would be writing to the real Chart House and the real Archives
-# with nothing in the way — the same failure this fixture already prevents on
-# Orient, in the direction nobody had a reason to look. Found by
-# `test_vault_plane.py`'s sweep, which is what that sweep is for.
+# with nothing in the way. Found by `test_vault_plane.py`'s sweep, which is
+# what that sweep is for.
 #
 # The Library's loopback address is written out here as well as read from
 # `vault_plane`, and the literal is the point rather than a duplicate: this guard
@@ -1034,10 +1163,7 @@ def runs_root(tmp_path, monkeypatch):
 # including through a bug that bypasses `vault_plane` entirely — which is exactly
 # the bug class this module's sweep exists to catch. The dynamic entry follows
 # configuration; the literal does not.
-_OPS_HOSTS = {
-    urllib.parse.urlsplit(vault_plane.ORIENT_BASE_URL).netloc,
-    "127.0.0.1:8100",
-}
+_OPS_HOSTS = {"127.0.0.1:8100"}
 if vault_plane.LIBRARY_BASE_URL:
     _OPS_HOSTS.add(urllib.parse.urlsplit(vault_plane.LIBRARY_BASE_URL).netloc)
 _OPS_HOSTS.discard("")
@@ -1387,8 +1513,28 @@ def _synthetic_projects_registry_path(tmp_path_factory) -> Path:
             "lifecycle": "active", "products": [],
             "repos": ["agent-platform"], "aliases": [], "kb": "local",
             "task_text_public": False, "overnight": False,
+            # CQ·665: `review_launch.resolve_accounts` reads this to find the
+            # entity whose account pair a review of `agent-platform` runs
+            # under. One-entity installs carry no `accounts` key at all
+            # (platform/decisions/0099 item 7), so `"default"` here pairs
+            # with `tests/test_review_launch.py`'s own one-entity
+            # `install.json` fixture, which lists only `"default"`.
+            "entity": "default",
+            # Matches `tests/fixtures/rich_registry.json`'s real `bosun` row
+            # (ARCH-099: agent-platform maps to its own KB project), so a
+            # test naming `--profile agent-platform/<variant>` against this
+            # synthetic default registry resolves the same project the real
+            # registry does rather than none (issue_01M74F0SHQTDV6ZWA2XTM8DHDS's
+            # project-mismatch refusal, checked via `projects.resolve_project`,
+            # would otherwise refuse it here even though it is correct).
+            "kb_project_by_repo": {
+                "agent-platform": {
+                    "kb_project": "agent-platform",
+                    "reason": "agent-platform is the substrate platform repo itself.",
+                },
+            },
         },
-        "_kb_legacy": ["widget-crew"],
+        "_kb_legacy": ["widget-crew", "agent-platform"],
     }, indent=2) + "\n")
     return path
 
@@ -1418,7 +1564,12 @@ def _default_projects_registry(request, monkeypatch, _synthetic_projects_registr
     (`_live_library_cache`, CQ·563) is keyed on a clock rather than a file
     path, so it is reset the same way: a test that sets `PROJECTS_JSON` to
     `None` to exercise that branch must not inherit a prior such test's
-    cached document, within the 60s window, across the suite."""
+    cached document, within the 60s window, across the suite.
+    `REGISTRY_TOKEN_PATH_OVERRIDE` (CQ·665 follow-up) is reset the same way
+    for a different reason: `review_launch.main` sets it with a plain
+    assignment, not through `monkeypatch`, every time a test calls it — left
+    alone, that assignment would outlive the test that made it and leak into
+    whichever test runs next."""
     import projects
 
     if request.node.get_closest_marker("rich_registry") is None:
@@ -1427,9 +1578,11 @@ def _default_projects_registry(request, monkeypatch, _synthetic_projects_registr
         monkeypatch.setattr(projects, "PROJECTS_JSON", _RICH_REGISTRY_PATH)
     _clear_load_raw_cache(projects)
     projects._live_library_cache = None
+    projects.REGISTRY_TOKEN_PATH_OVERRIDE = None
     yield
     _clear_load_raw_cache(projects)
     projects._live_library_cache = None
+    projects.REGISTRY_TOKEN_PATH_OVERRIDE = None
 
 
 def pytest_configure(config):
@@ -1457,23 +1610,18 @@ def pytest_runtest_setup(item):
 # --- the plane every client test runs against -----------------------------------
 #
 # PIN IT, so no test depends on the DEPLOYED default. `vault_plane.VAULTS_ON_LIBRARY`
-# is read from the environment at import and decides whether a client builds Orient's
-# path shape or the Library's. Roughly three dozen assertions across
-# `test_ops_mcp.py`, `test_issue_client.py`, `test_signal_client.py` and
-# `test_decision_client.py` spell out a literal `/api/...` URL — they are testing
-# what each client SENDS, and the plane is incidental to that.
+# is read from the environment at import; the Library is the only plane there is now
+# (Orient's opt-out raises rather than selecting a second one), and
+# `vault_plane.translate` always rewrites a path to the Library's shape, regardless
+# of this attribute. Roughly three dozen assertions across `test_ops_mcp.py`,
+# `test_issue_client.py`, `test_signal_client.py` and `test_decision_client.py` spell
+# out a literal URL in that translated shape — they are testing what each client
+# SENDS, and the plane is incidental to that.
 #
-# Those assertions were written when unset meant Orient, so they silently inherited
-# the production default and all 32 of them broke the moment it inverted. A test that
-# changes colour because a deployment constant moved was never testing the client; it
-# was testing the constant, once, by accident. Pinning here makes the dependency
-# explicit and means the next plane change touches this fixture rather than every
-# assertion in four files.
-#
-# Orient's shape is the one those literals hold, and translation to the Library's
-# shape is covered directly and in both directions by `test_vault_plane.py`, so
-# nothing loses coverage by pinning here. `test_vault_plane.py`'s own `on_library` /
-# `on_orient` fixtures set the same attribute per test and run after this one, so
+# Pinning here, rather than leaving every test to the process's own import-time
+# value, means a future test run under a stray `VAULTS_ON_LIBRARY` in the
+# environment still sees the one real value. `test_vault_plane.py`'s own
+# `on_library` fixture sets the same attribute per test and runs after this one, so
 # that file keeps deciding its own plane.
 # --- no test may reach the LIVE knowledge index (issue_01M2C0K5C228VGJRV04THX67Q4) ---
 #
@@ -1533,7 +1681,7 @@ def _knowledge_index_db_template(tmp_path_factory):
 
 @pytest.fixture(autouse=True)
 def _pin_the_plane(monkeypatch):
-    monkeypatch.setattr(vault_plane, "VAULTS_ON_LIBRARY", False)
+    monkeypatch.setattr(vault_plane, "VAULTS_ON_LIBRARY", True)
 
 
 @pytest.fixture(autouse=True)
@@ -1729,3 +1877,33 @@ def _no_directory_appears_under_the_real_ledger_refusal_root():
     before = _listing_or_unobservable(root, "the real ledger-refusal root")
     yield
     _assert_no_new_entries(root, "the real ledger-refusal root", before)
+
+
+# --- no test writes under the REAL Shipwright-mirror root -------------------
+#
+# `publish_scan.shipwright_mirror_dir` resolves through `Path.home()` (the same seam
+# `private_names_file`/`machine_names_file` already use), so a test that drives
+# `_fetch_shipwright_main`/`_export_shipwright_tree` for real, without redirecting
+# it, creates (and never removes) a real bare repository under THIS machine's own
+# `~/.local/state/agent-platform/shipwright-mirror`. Same fix, same shape as the
+# tool-session/review-draft/ledger-refusal trio above.
+@pytest.fixture
+def _shipwright_mirror_off_the_real_account_home(tmp_path_factory, monkeypatch):
+    """Redirects `Path.home()` to a fresh tmp directory for the life of one test, so
+    `publish_scan.shipwright_mirror_dir()` never resolves under the real account
+    home. `_no_directory_appears_under_the_real_shipwright_mirror_root`, below, is
+    the session-wide backstop for a test that forgets to apply this."""
+    fake_home = tmp_path_factory.mktemp("shipwright-mirror-home")
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _no_directory_appears_under_the_real_shipwright_mirror_root():
+    """The backstop described above the fixture this depends on: records what
+    `publish_scan.shipwright_mirror_dir()` already holds before this session runs,
+    and fails if a NEW entry appears there after it. Only ever lists the root;
+    never opens, renames or removes anything under it."""
+    root = publish_scan.shipwright_mirror_dir()
+    before = _listing_or_unobservable(root, "the real Shipwright-mirror root")
+    yield
+    _assert_no_new_entries(root, "the real Shipwright-mirror root", before)

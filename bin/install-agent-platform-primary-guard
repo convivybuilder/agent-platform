@@ -123,6 +123,6 @@ else
 fi
 echo \"   cron + tonight's 01:00 overnight run THIS checkout via the ~/.local symlinks.\" >&2
 echo \"   Do feature work in a worktree; return the primary to main when done:\" >&2
-echo \"     git switch main && git pull --ff-only\" >&2
+echo \"     cd $ROOT/agent-platform && git switch main && agentctl git -R convivy/agent-platform pull --ff-only\" >&2
 echo \"\" >&2
 exit 0"

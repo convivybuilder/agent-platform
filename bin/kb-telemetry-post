@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""kb-telemetry-post — post each kb-query and kb-materialization record to
+the Archives (CQ·644), so Orient's `/kb` page can read these from the
+Library once its server moves off this box, rather than from the disk files
+`lib/knowledge/kb_telemetry.py`'s callers (mcp-kb-server, knowledge-ctx)
+append to.
+
+A BATCH STEP, NOT THE REQUEST PATH. `kb_telemetry.append()` and its two
+callers do not change — posting must never slow or fail a live query or
+individuation. This script runs on its own (launchd/com.convivy.kb-telemetry-
+post.plist, hourly) and only reads the two files `kb_telemetry` already
+writes: `kb_telemetry.QUERY_LOG` (kind `kb-query`) and
+`kb_telemetry.INDIVIDUATE_LOG` (kind `kb-materialization`). One memory per
+line, via `signal_client.post_report_record`, whose `dedup_key` is derived
+from the record's own content — a resubmission of the same line makes no
+second memory.
+
+SANITISED BEFORE POSTING (CQ·644 round 2/3, security review). A record can
+carry text an agent typed rather than text the platform authored — above
+all `kb-query`'s `query` field — and that text can hold a credential-shaped
+value. `_sanitised_record` passes every such field through
+`signal_client.sanitise` first; see its docstring for exactly which fields
+that is.
+
+NO BACKFILL. The two files already hold on the order of 30,000 and 176,000
+lines between them; a memory per historical line is load nobody asked for.
+The first run for a file records its CURRENT byte size as the starting
+offset and posts nothing; every later run posts only the complete lines
+appended since the offset recorded in `STATE_DIR`'s state file, advancing it
+as each record posts. A final line with no trailing newline is still being
+written and is left for the next run. A failed post stops that file's pass
+right there — the offset advances only past what actually posted, so the
+next run resumes at the first line that did not. If a file is shorter than
+its recorded offset (rotated or truncated), the next run restarts that
+file's offset at 0; `dedup_key` makes reposting an unchanged record a no-op.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib" / "agent-platform"))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib" / "knowledge"))
+
+import python_floor  # noqa: E402
+python_floor.ensure_floor("kb-telemetry-post", __file__)
+
+import signal_client  # noqa: E402
+import kb_telemetry  # noqa: E402
+
+JOB = "kb-telemetry-post"
+
+# STATE, not something install.sh's deploy copy carries — the offsets must
+# outlive every redeploy, mirroring `ci-result-capture.STATE_DIR` and
+# `pr-state-capture.STATE_DIR`'s own placement and mode.
+STATE_DIR = Path.home() / ".local" / "state" / "agent-platform" / "kb-telemetry-post"
+STATE_FILE_NAME = "offsets.json"
+
+
+def _state_path() -> Path:
+    return STATE_DIR / STATE_FILE_NAME
+
+
+def _sanitised_record(record: dict) -> dict:
+    """*record* with every field a caller typed as free text passed through
+    `signal_client.sanitise` before it is posted (CQ·644 round 2/3). The
+    three `mcp-kb-server._log_query` call sites between them build four such
+    fields:
+
+    - `kb_search`'s `query` (the agent's search string) and the string
+      values under `filters` (`audience`, `applies_to`, and the rest).
+    - `kb_get`'s `id` — but ONLY when that call's own `found` field is
+      `False`. An `id` for which `found` is `True` named a real row in the
+      index, so it cannot be a credential someone pasted; sanitising it
+      anyway would risk mangling a genuine document id for no reason. An
+      `id` for which `found` is `False` resolved to nothing and is free text
+      the caller typed, same as `query`.
+    - `kb_list_topics`'s top-level `project` — the caller's own filter
+      argument, unlike the `project` `_row_to_full_doc` and `kb_search`
+      report back for a matched row.
+
+    `kb-materialization` records (`knowledge-ctx`'s `_log_individuation`)
+    carry no caller-typed free text: `project`, `profile`, `agent` and the
+    rest are drawn from the roster/profile set, not typed by whoever is
+    running the command — sanitising their `project` is a harmless no-op,
+    not a second source of caller-typed text.
+
+    Everything else — timestamps, counts, `found`/`empty`/`hit_limit`,
+    `outcome` — is platform-authored and left as it is; sanitising a value
+    nothing ever typed freely would only risk mangling it for no reason.
+    """
+    out = dict(record)
+    if isinstance(out.get("query"), str):
+        out["query"] = signal_client.sanitise(out["query"])
+    filters = out.get("filters")
+    if isinstance(filters, dict):
+        out["filters"] = {
+            k: (signal_client.sanitise(v) if isinstance(v, str) else v)
+            for k, v in filters.items()
+        }
+    if isinstance(out.get("id"), str) and out.get("found") is False:
+        out["id"] = signal_client.sanitise(out["id"])
+    if isinstance(out.get("project"), str):
+        out["project"] = signal_client.sanitise(out["project"])
+    return out
+
+
+def _sources() -> tuple[tuple[Path, str], ...]:
+    """(log path, Archives kind) for each telemetry file — read from
+    `kb_telemetry`'s own attributes at call time, not bound at import, so a
+    test can point them at a fixture file."""
+    return (
+        (kb_telemetry.QUERY_LOG, "kb-query"),
+        (kb_telemetry.INDIVIDUATE_LOG, "kb-materialization"),
+    )
+
+
+def load_state(path: Path) -> dict:
+    """The per-file byte offset by file path, or `{}` when nothing has been
+    recorded yet or the record cannot be read — either means "treat every
+    tracked file as never seen", the same self-heal a missing/corrupt state
+    file gets in `pr-state-capture`/`ci-result-capture`."""
+    try:
+        raw = path.read_text()
+    except OSError:
+        return {}
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        print(f"kb-telemetry-post: state file at {path} is corrupt; "
+              "treating every tracked file as never seen", file=sys.stderr)
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_state(path: Path, state: dict) -> None:
+    """Atomic write: a pid-unique temp file plus `os.replace`, mirroring
+    `pr-state-capture.save_delivered` — a reader must never see a half-
+    written offsets file."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.unlink()
+    except OSError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(json.dumps(state, sort_keys=True))
+    os.replace(tmp, path)
+
+
+def post_new_lines(log_path: Path, kind: str, offset: int) -> tuple[int, dict]:
+    """Post each complete JSON line in *log_path* from *offset* to the
+    current end of file, as one `kind` memory each. Returns the byte offset
+    to resume from next run, and a tally of posted/failed/malformed counts.
+
+    Stops at the first line whose post fails, leaving the returned offset at
+    the byte just past the last line that posted — the next run resumes
+    there rather than skipping the failed one. A trailing line with no
+    newline is never read: it is the file's current tail, still being
+    written.
+    """
+    tally = {"posted": 0, "failed": 0, "malformed": 0}
+    try:
+        size = log_path.stat().st_size
+    except OSError:
+        return offset, tally
+    if offset > size:
+        offset = 0  # rotated or truncated; dedup_key covers a resubmission
+    pos = offset
+    try:
+        with log_path.open("rb") as fh:
+            fh.seek(offset)
+            data = fh.read()
+    except OSError:
+        return offset, tally
+    for raw_line in data.splitlines(keepends=True):
+        if not raw_line.endswith(b"\n"):
+            break  # partial final line; left for the next run
+        try:
+            record = json.loads(raw_line.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            print(f"kb-telemetry-post: {log_path}: malformed line at byte "
+                  f"{pos}, skipping", file=sys.stderr)
+            tally["malformed"] += 1
+            pos += len(raw_line)
+            continue
+        record = _sanitised_record(record)
+        result = signal_client.post_report_record(
+            kind, JOB, record, generated_at=record.get("ts"))
+        if result.startswith("error"):
+            tally["failed"] += 1
+            break
+        tally["posted"] += 1
+        pos += len(raw_line)
+    return pos, tally
+
+
+def main() -> int:
+    state = load_state(_state_path())
+    exit_code = 0
+    for log_path, kind in _sources():
+        key = str(log_path)
+        if key not in state:
+            # First run for this file: no backfill — record where it
+            # currently ends and post nothing older than that.
+            try:
+                state[key] = log_path.stat().st_size
+            except OSError:
+                state[key] = 0
+            print(f"kb-telemetry-post: {log_path}: first run, starting at "
+                  f"byte {state[key]}", file=sys.stderr)
+            continue
+        new_offset, tally = post_new_lines(log_path, kind, state[key])
+        state[key] = new_offset
+        if tally["failed"]:
+            exit_code = 1
+        print(f"kb-telemetry-post: {log_path}: posted {tally['posted']}, "
+              f"failed {tally['failed']}, malformed {tally['malformed']}",
+              file=sys.stderr)
+    save_state(_state_path(), state)
+    return exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

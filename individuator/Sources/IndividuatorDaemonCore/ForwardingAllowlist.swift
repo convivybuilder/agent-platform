@@ -4,12 +4,17 @@ import Foundation
 /// fixed set of routes, and nothing else... It is a list in the
 /// Individuator's code, so adding a route is a reviewed code change.").
 ///
-/// E12·2 slice S5c: every entry below is a Library protocol route a client
-/// on a sessions-only host actually calls through `vault_plane`'s
+/// E12·2 slice S5c: every entry below but one is a Library protocol route a
+/// client on a sessions-only host actually calls through `vault_plane`'s
 /// `url()` / `library_url()` / `fixed_library_url()`, enumerated from those
 /// clients' own call sites (file and line listed in the slice's pull
-/// request body). Every entry's destination is `.library` — see "What is
-/// NOT here" below for why there is no `.bosun` entry.
+/// request body), destined `.library`. The one exception is `POST
+/// /merge-reports` (E5·2, issue_01M174AX9K2H8QDSYD3A8STB2A), destined
+/// `.bosun`: the first Deck-to-Bosun verb on this wire, called by Deck
+/// (never by a Python client in this repo, so it is absent from
+/// `KNOWN_LIBRARY_ROUTES`/`CALL_SITE_ROUTES` and carries its own
+/// hand-maintained `KNOWN_BOSUN_ROUTES` entry in that test file instead) —
+/// see "What is NOT here" below for why no other `.bosun` entry exists.
 ///
 /// Round 2 widened the search beyond the files round 1's hand audit named
 /// — `tests/test_forwarding_allowlist_routes.py`'s own AST walk, built the
@@ -37,14 +42,19 @@ import Foundation
 /// route covers both call sites, since the allowlist matches the request,
 /// never the calling process.
 ///
-/// **What is NOT here.** Anything under `/sessions` or `/authorize` — those are
-/// the Individuator's OWN registration and per-call-authorization traffic
-/// (0092 slices S1–S3), sent directly by the daemon's `BosunRegistrationClient`
-/// / `BosunAuthorizationClient`, never through this forwarding socket. And
-/// nothing destined `.bosun`: 0092's and 0099's "Bosun's run-register and
-/// session-view paths" describe a route surface `bosun_registration.py`
-/// does not yet serve — its mTLS listener answers only `POST /sessions` and
-/// `POST /authorize` — and no client in this repo calls one. Adding a
+/// **What is NOT here.** `POST /sessions` and anything under `/authorize` —
+/// those are the Individuator's OWN registration and per-call-authorization
+/// traffic (0092 slices S1–S3), sent directly by the daemon's
+/// `BosunRegistrationClient` / `BosunAuthorizationClient`, never through
+/// this forwarding socket. `GET /sessions` below is a different route
+/// entirely — the Library's own item.read forward of the Bosun's co-session
+/// register (library-protocol §3.7, `issue_client.get_sessions_view`) — and
+/// the two never collide, since a route here is matched on method AND path
+/// together. And no OTHER route destined `.bosun`: 0092's and 0099's
+/// "Bosun's run-register and session-view paths" describe a route surface
+/// `bosun_registration.py` does not yet serve beyond `POST /sessions`,
+/// `/authorize` and now `/merge-reports`, and no client in this repo calls
+/// one of those remaining routes. Adding a
 /// `.bosun` entry for a route nothing serves would claim coverage this
 /// slice cannot verify. Nor is `GET /machine-certificates/{fingerprint}`:
 /// `lib/agent-platform/bosun_registration.py`'s `library_machine_verify`
@@ -83,6 +93,13 @@ public enum ForwardingAllowlist {
         // --- corrections queues, leases, the registry and roster ---------
         ForwardingRouteEntry(route: ForwardingRoute(method: "GET", path: "/corrections-queues"), destination: .library),
         ForwardingRouteEntry(route: ForwardingRoute(method: "GET", path: "/leases"), destination: .library),
+        ForwardingRouteEntry(route: ForwardingRoute(method: "GET", path: "/lease-refusals"), destination: .library),
+        // `GET /runs`/`GET /sessions` forward the Bosun's own run register
+        // (library-protocol §3.7) — Goal 3's crew-view layer
+        // (`issue_client.get_runs_view`/`get_sessions_view`,
+        // `keel_goals.transparency_report`).
+        ForwardingRouteEntry(route: ForwardingRoute(method: "GET", path: "/runs"), destination: .library),
+        ForwardingRouteEntry(route: ForwardingRoute(method: "GET", path: "/sessions"), destination: .library),
         ForwardingRouteEntry(route: ForwardingRoute(method: "GET", path: "/registry"), destination: .library),
         ForwardingRouteEntry(route: ForwardingRoute(method: "POST", path: "/registry/crews"), destination: .library),
         ForwardingRouteEntry(route: ForwardingRoute(method: "GET", path: "/roster"), destination: .library),
@@ -101,6 +118,7 @@ public enum ForwardingAllowlist {
         ForwardingRouteEntry(route: ForwardingRoute(method: "GET", path: "/decisions/{id}"), destination: .library),
 
         // --- the ledger ------------------------------------------------------
+        ForwardingRouteEntry(route: ForwardingRoute(method: "GET", path: "/ledgers"), destination: .library),
         ForwardingRouteEntry(route: ForwardingRoute(method: "GET", path: "/ledger-entries"), destination: .library),
         ForwardingRouteEntry(route: ForwardingRoute(method: "POST", path: "/ledger-entries"), destination: .library),
 
@@ -109,9 +127,6 @@ public enum ForwardingAllowlist {
         ForwardingRouteEntry(route: ForwardingRoute(method: "POST", path: "/merge/admission"), destination: .library),
         ForwardingRouteEntry(route: ForwardingRoute(method: "POST", path: "/review-records"), destination: .library),
         ForwardingRouteEntry(route: ForwardingRoute(method: "GET", path: "/policy/resolve"), destination: .library),
-
-        // --- machine and signing certificates --------------------------------
-        ForwardingRouteEntry(route: ForwardingRoute(method: "GET", path: "/signing-certificates/{fingerprint}"), destination: .library),
 
         // --- the Reference Room: listing, reading one document, and the
         // checkout/checkin clause (bin/agentctl's `_library_get`/
@@ -131,6 +146,15 @@ public enum ForwardingAllowlist {
         ForwardingRouteEntry(route: ForwardingRoute(method: "POST", path: "/reference/documents/{doc_id...}/checkout"), destination: .library),
         ForwardingRouteEntry(route: ForwardingRoute(method: "POST", path: "/reference/documents/{doc_id...}/checkin"), destination: .library),
         ForwardingRouteEntry(route: ForwardingRoute(method: "POST", path: "/reference/admission"), destination: .library),
+        ForwardingRouteEntry(route: ForwardingRoute(method: "POST", path: "/reference/person-saves"), destination: .library),
+
+        // --- reference-room sync (lib/agent-platform/reference_sync.py's
+        // `_call`, reached by bin/agentctl's `kb sync`/`kb merge`): the
+        // knowledge index and repository, sent to a Library running under
+        // its own account -----------------------------------------------
+        ForwardingRouteEntry(route: ForwardingRoute(method: "GET", path: "/reference/sync"), destination: .library),
+        ForwardingRouteEntry(route: ForwardingRoute(method: "POST", path: "/reference/sync/repository"), destination: .library),
+        ForwardingRouteEntry(route: ForwardingRoute(method: "POST", path: "/reference/sync/index"), destination: .library),
 
         // --- profiles (bin/agentctl's `_library_profile_variants`,
         // bin/knowledge-ctx's `load_profile`/`_library_profile_variants`,
@@ -148,5 +172,14 @@ public enum ForwardingAllowlist {
         // `fetch_tracked_pairs`, bin/github-activity-capture's `whoami`) ----
         ForwardingRouteEntry(route: ForwardingRoute(method: "GET", path: "/ci/tracked"), destination: .library),
         ForwardingRouteEntry(route: ForwardingRoute(method: "GET", path: "/whoami"), destination: .library),
+
+        // --- the Bosun (E5·2, issue_01M174AX9K2H8QDSYD3A8STB2A): Deck's
+        // post-merge report, confirmed on GitHub by the Bosun itself before
+        // it calls the Library's own merge-reconcile route. The first (and,
+        // per "What is NOT here" above, so far only) entry destined .bosun;
+        // served by lib/agent-platform/bosun_registration.py's
+        // `_RegistrationHandler.do_POST` on the same mTLS listener
+        // `/sessions`/`/authorize` already answer. --------------------------
+        ForwardingRouteEntry(route: ForwardingRoute(method: "POST", path: "/merge-reports"), destination: .bosun),
     ]
 }

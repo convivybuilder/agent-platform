@@ -7,15 +7,18 @@ dispatch path read it — grepping `bin/` and `lib/` for `resolve_policy`,
 looking exactly as it looks when it works. A control surface whose working and
 broken states are indistinguishable is worse than an absent one.
 
-THE ONE DETAIL THAT DECIDES WHETHER THIS BINDS. `tool_policy._ENFORCEMENT_GATE_CAVEAT`
-records that with `AGENTCTL_ENFORCE_TOOL_POLICY` unset — the default (ARCH-346) —
-a run executes under `bypassPermissions` with none of the allow-list applied, and
-"only the deny-list binds". So the intuition is inverted from how this is usually
-framed: DENY BINDS TODAY, ALLOW DOES NOT. A Library-backed policy wired through
-the gated allow-list path would leave every entry the operator writes silently inert while
-the stored row stayed perfectly correct — passing any verification that re-reads
-the row. This module therefore produces DENIALS ONLY, merged into
-`_disallowed_tools`, which is the path that already binds.
+THE ONE DETAIL THAT DECIDES WHETHER THIS BINDS. Every dispatch runs under `dontAsk`
+unconditionally (ARCH-346 + knowledge#793 round 6), but `tool_policy._ENFORCEMENT_
+GATE_CAVEAT` records that with `AGENTCTL_ENFORCE_TOOL_POLICY` unset — the default —
+the run carries no `--allowedTools` of its own, so what binds is `dontAsk` against
+run_sandbox's `TOOL_ALLOW` base (bare `Bash`, `Read`/`Grep`/`Glob`, the
+worktree/`/tmp` write scope, the `kb`/`ops`/`verdict` MCP servers) plus the deny-list
+— "only the deny-list binds" beyond that base. So the intuition is inverted from how
+this is usually framed: DENY BINDS TODAY, ALLOW DOES NOT. A Library-backed policy
+wired through the gated allow-list path would leave every entry the operator writes
+silently inert while the stored row stayed perfectly correct — passing any
+verification that re-reads the row. This module therefore produces DENIALS ONLY,
+merged into `_disallowed_tools`, which is the path that already binds.
 
 WHAT THE LIBRARY SERVES, confirmed against the live endpoint rather than a spec:
 
@@ -146,9 +149,9 @@ def explicit_denials(record: dict[str, Any]) -> list[str]:
 # member of `--disallowedTools` is a hardcoded literal. That flag is variadic, so
 # its collection stops at the next token beginning with `-`: a policy record
 # whose `explicit` dict carried a key like `--append-system-prompt` would
-# terminate the list early and be re-parsed as a NEW FLAG to an unattended agent
-# running under bypassPermissions — argument injection into the very process this
-# policy exists to constrain (security review, PR #487).
+# terminate the list early and be re-parsed as a NEW FLAG to an unattended agent —
+# argument injection into the very process this policy exists to constrain
+# (security review, PR #487).
 #
 # Permits what real tool names look like, including MCP's `mcp__server__tool` and
 # the `Bash(git log:*)` grant form, and refuses a leading dash outright. Two shapes

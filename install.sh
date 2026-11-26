@@ -262,6 +262,29 @@ if [ "$MIGRATE_LABELS" -eq 1 ]; then
   exit 0
 fi
 
+# --- sessions-only mode (E12·2 S6; platform/decisions/0092) -----------------
+# A sessions-only install skips installing a model gateway and a gateway key:
+# the host dispatches through the local Individuator and reaches the Keel over
+# the forwarding socket (vault_plane.SESSIONS_ONLY). Read the SAME per-machine
+# SESSIONS_ONLY key, through the SAME parser (bin/sessions-only-mode, which
+# calls builder_root.sessions_only_from_config — the one parser
+# vault_plane._sessions_only_from_config also calls), so this script and
+# every Python reader of the key agree. Unset or 0 is a full install; 1 skips
+# the gateway pinned copy, its database provisioning and its plist (phases
+# below); anything else refuses here, before this script changes a single
+# file.
+# --config names this account's own session-agent.env explicitly, built from
+# $HOME exactly as every other path in this script is, rather than relying on
+# the reader's own real-account default — the same override builder-root
+# --config documents as how a test isolates root().
+SESSIONS_ONLY_CONFIG="$HOME/.config/convivy/session-agent.env"
+SESSIONS_ONLY="$(python3 "$REPO/bin/sessions-only-mode" --config "$SESSIONS_ONLY_CONFIG")" || exit 1
+if [ "$SESSIONS_ONLY" = "1" ]; then
+  say "Sessions-only install (SESSIONS_ONLY=1 in $SESSIONS_ONLY_CONFIG): skips installing the gateway pinned copy, its database provisioning, and the com.convivy.llm-gateway plist. This skips INSTALLING a gateway; it does not remove one already installed on this host."
+else
+  say "Full install (SESSIONS_ONLY unset or 0 in $SESSIONS_ONLY_CONFIG): the model gateway installs as usual."
+fi
+
 # --- phase 1: venv + deps ---------------------------------------------------
 
 say "Phase 1: venv + Python deps"
@@ -292,7 +315,7 @@ mkdir -p "$LOCAL_BIN" "$LOCAL_LIB/agent-platform" "$LOCAL_LIB/knowledge"
 # be re-pointed at the easy, wrong path. The gateway has this same carve-out in
 # phase 3 below, for daemon code that was never in bin/ to begin with; this is
 # that carve-out for the daemon binaries that ARE.
-DEPLOY_PINNED_BINS="run-register-api bosun-server"
+DEPLOY_PINNED_BINS="run-register-api bosun-server kb-document-api"
 for src in "$REPO"/bin/*; do
   name="$(basename "$src")"
   case " $DEPLOY_PINNED_BINS " in
@@ -355,25 +378,38 @@ say "Symlinks in place. Verify: ls -la $LOCAL_BIN | grep -- '->'"
 # files to a pinned dir the plist points at, so only installed-from-main code is
 # ever live. cp (not ln -s) is the whole point here. (ARCH-116)
 
-say "Phase 3: gateway pinned copy → $GATEWAY_LIB"
-mkdir -p "$GATEWAY_LIB"
-# builder_root.py rides along because spend_callback.py imports it as a sibling to
-# find the run-records root, and this dir is the gateway's only PYTHONPATH entry
-# (security review, PR 538). It is stdlib-only, and pinned from main like the rest.
-for src in "$REPO"/gateway/*.py "$REPO"/gateway/config.yaml "$REPO"/gateway/*.sh \
-           "$REPO"/lib/agent-platform/builder_root.py; do
-  [[ -e "$src" ]] || continue  # no-match globs expand literally under set -u
-  cp "$src" "$GATEWAY_LIB/$(basename "$src")"
-done
-# The launcher is what the plist execs, so it needs the bit. Pinned like the rest
-# (ARCH-116): the plist must never exec a script out of the repo working tree.
-chmod +x "$GATEWAY_LIB"/*.sh 2>/dev/null || true
-say "Gateway pinned: $(ls "$GATEWAY_LIB" | tr '\n' ' ')"
-# Set up the gateway's postgres role, password, database, prisma client and schema (E17·1)
-# so virtual keys can be minted. Non-fatal: the gateway starts without the database and
-# serves model traffic. A start only checks, so this is the one place that creates anything.
-if ! bash "$GATEWAY_LIB/llm-gateway-run.sh" --provision-db; then
-  warn "gateway database not provisioned; virtual keys stay unavailable (see gateway/README.md)"
+if [ "$SESSIONS_ONLY" = "1" ]; then
+  say "Phase 3: gateway pinned copy — SKIPPED (sessions-only install: platform/decisions/0092)"
+else
+  say "Phase 3: gateway pinned copy → $GATEWAY_LIB"
+  mkdir -p "$GATEWAY_LIB"
+  # builder_root.py rides along because spend_callback.py imports it as a sibling to
+  # find the run-records root, and this dir is the gateway's only PYTHONPATH entry
+  # (security review, PR 538). It is stdlib-only, and pinned from main like the rest.
+  for src in "$REPO"/gateway/*.py "$REPO"/gateway/config.yaml "$REPO"/gateway/*.sh \
+             "$REPO"/lib/agent-platform/builder_root.py; do
+    [[ -e "$src" ]] || continue  # no-match globs expand literally under set -u
+    cp "$src" "$GATEWAY_LIB/$(basename "$src")"
+  done
+  # Per-provider fragments (CQ·670 / E34): render_config.py (copied above by the *.py glob)
+  # merges in only the fragment the model-providers record enables, so every provider's
+  # fragment ships in the pinned copy even though config.yaml now defines Anthropic and
+  # OpenAI only.
+  mkdir -p "$GATEWAY_LIB/providers"
+  for src in "$REPO"/gateway/providers/*.yaml; do
+    [[ -e "$src" ]] || continue  # no-match globs expand literally under set -u
+    cp "$src" "$GATEWAY_LIB/providers/$(basename "$src")"
+  done
+  # The launcher is what the plist execs, so it needs the bit. Pinned like the rest
+  # (ARCH-116): the plist must never exec a script out of the repo working tree.
+  chmod +x "$GATEWAY_LIB"/*.sh 2>/dev/null || true
+  say "Gateway pinned: $(ls "$GATEWAY_LIB" | tr '\n' ' ')"
+  # Set up the gateway's postgres role, password, database, prisma client and schema (E17·1)
+  # so virtual keys can be minted. Non-fatal: the gateway starts without the database and
+  # serves model traffic. A start only checks, so this is the one place that creates anything.
+  if ! bash "$GATEWAY_LIB/llm-gateway-run.sh" --provision-db; then
+    warn "gateway database not provisioned; virtual keys stay unavailable (see gateway/README.md)"
+  fi
 fi
 
 # --- phase 4: launchd plists ------------------------------------------------
@@ -391,6 +427,15 @@ SYSTEM_DAEMON_PLISTS="com.convivy.ip-forwarding.plist com.convivy.sshd-watchdog.
 # gets offered a gui-domain bootstrap line by that notice. There is no second
 # list to cross-check this one against — the gap closes only by remembering to
 # update it when a system-domain plist is added.
+# Each DEPLOY_PINNED_BINS service (set in phase 2, above) has its own installer
+# (bin/install-<bin>), which copies that service's plist only after building
+# its deploy area. Skip it here too, so this earlier, generic copier can never
+# land the plist before its own installer has anything for it to run (CQ·685):
+# on 2026-11-11, and again on 2026-11-15, this loop put
+# com.convivy.kb-document-api.plist in ~/Library/LaunchAgents before
+# bin/install-kb-document-api had ever run — loaded and failing every ~10s,
+# because its deploy area did not exist.
+#
 # NEVER silently overwrite a live plist that differs from its template (ARCH-342).
 #
 # This phase renders over the operator's live launchd config. On 2026-07-13 the live
@@ -446,6 +491,24 @@ for src in "$REPO"/launchd/*.plist; do
   case " $SYSTEM_DAEMON_PLISTS " in
     *" $name "*) continue ;;  # system daemon — installed by its own sudo script
   esac
+  # A sessions-only install skips the gateway key and the gateway itself
+  # (E12·2 S6, platform/decisions/0092) — never render its plist here, even
+  # when an operator has already copied it from the .example locally.
+  if [ "$SESSIONS_ONLY" = "1" ] && [ "$name" = "com.convivy.llm-gateway.plist" ]; then
+    say "  SKIPPED (sessions-only install: platform/decisions/0092): $name"
+    continue
+  fi
+  deploy_pinned_skip=0
+  for bin in $DEPLOY_PINNED_BINS; do
+    if [ "$name" = "com.convivy.$bin.plist" ]; then
+      say "  SKIPPED (deploy-pinned — placed only by bin/install-$bin, after it builds $bin's deploy area): $name"
+      deploy_pinned_skip=1
+      break
+    fi
+  done
+  if [ "$deploy_pinned_skip" -eq 1 ]; then
+    continue
+  fi
   dst="$LAUNCH_AGENTS/$name"
   rendered_tmp="$(mktemp "${TMPDIR:-/tmp}/launchd-plist.XXXXXX")"
   sed "s|__HOME__|$HOME|g" "$src" > "$rendered_tmp"
@@ -540,11 +603,46 @@ fi
 # into LOCAL_BIN by phase 2, above.
 ROOT="$("$LOCAL_BIN/builder-root" --root)"
 
+# The two gateway-credential/plist bullets below, omitted on a sessions-only
+# host (E12·2 S6): it holds no gateway key and runs no gateway, so telling its
+# operator to create one or copy the gateway's plist example is simply wrong
+# there. Built as one variable, spliced into the heredoc below, so the two
+# bullets' text lives in exactly one place for both modes.
+if [ "$SESSIONS_ONLY" = "1" ]; then
+  GATEWAY_TODO_BULLETS=""
+else
+  GATEWAY_TODO_BULLETS="
+  - Gateway credentials: create ~/.config/convivy/llm-gateway.env, mode 0600, with
+    one KEY=value line per provider (OPENAI/DEEPSEEK/MOONSHOT/XIAOMI_MIMO/ZAI) plus
+    LITELLM_MASTER_KEY. See gateway/README.md. The launcher refuses to start if the
+    file is missing or looser than 0600 (ARCH-342) — keys never go in the plist.
+  - Gateway live plist: cp launchd/com.convivy.llm-gateway.plist.example to
+    launchd/com.convivy.llm-gateway.plist and bootstrap it. No secrets to fill in.
+    Paths already point at $GATEWAY_LIB (run install.sh first so it exists)."
+fi
+
+# The "To deploy a GATEWAY change" block below, omitted on a sessions-only
+# install for the same reason as the credential/plist bullets above: this
+# install never installed a gateway, so these deploy instructions do not
+# apply. Built the same way, spliced into the heredoc below.
+if [ "$SESSIONS_ONLY" = "1" ]; then
+  GATEWAY_DEPLOY_BLOCK=""
+else
+  GATEWAY_DEPLOY_BLOCK="
+To deploy a GATEWAY change (after merging it to main):
+  git -C $REPO checkout main && git -C $REPO pull   # get the reviewed code
+  bash $REPO/install.sh                             # phase 3 refreshes $GATEWAY_LIB
+  launchctl kickstart -k \"gui/\$(id -u)/com.convivy.llm-gateway\"   # re-import pinned code
+  # (first switch onto the pinned paths needs bootout+bootstrap, not kickstart,
+  #  because PYTHONPATH/--config changed; code-only refreshes after that = kickstart)
+"
+fi
+
 cat <<EOF
 
 Install complete. To activate launchd jobs (idempotent — re-bootstrap is safe):
 
-  for label in com.convivy.knowledge-watcher com.convivy.agent-summary com.convivy.knowledge-autopull com.convivy.model-scorecard com.convivy.model-scorecard-weekly com.convivy.security-scorecard com.convivy.warrant-scorecard com.convivy.metric-alerts com.convivy.agent-cost-report com.convivy.agent-cost-report-refresh com.convivy.velocity-report com.convivy.sshd-watchdog-notify com.convivy.primary-checkout-autoupdate; do
+  for label in com.convivy.knowledge-watcher com.convivy.agent-summary com.convivy.knowledge-autopull com.convivy.model-scorecard com.convivy.model-scorecard-weekly com.convivy.security-scorecard com.convivy.warrant-scorecard com.convivy.metric-alerts com.convivy.agent-cost-report com.convivy.agent-cost-report-refresh com.convivy.velocity-report com.convivy.kb-eval-report com.convivy.sshd-watchdog-notify com.convivy.primary-checkout-autoupdate; do
     launchctl bootout "gui/\$(id -u)/\$label" 2>/dev/null || true
     launchctl bootstrap "gui/\$(id -u)" "$LAUNCH_AGENTS/\$label.plist"
   done
@@ -557,28 +655,14 @@ that already has the old one loaded, boot it out by hand after this install:
   bash $REPO/install.sh --force
   launchctl bootout "gui/\$(id -u)/com.convivy.appkit.autoupdate" 2>/dev/null || true
   launchctl bootstrap "gui/\$(id -u)" "$LAUNCH_AGENTS/com.convivy.primary-checkout-autoupdate.plist"
-
-To deploy a GATEWAY change (after merging it to main):
-  git -C $REPO checkout main && git -C $REPO pull   # get the reviewed code
-  bash $REPO/install.sh                             # phase 3 refreshes $GATEWAY_LIB
-  launchctl kickstart -k "gui/\$(id -u)/com.convivy.llm-gateway"   # re-import pinned code
-  # (first switch onto the pinned paths needs bootout+bootstrap, not kickstart,
-  #  because PYTHONPATH/--config changed; code-only refreshes after that = kickstart)
-
+${GATEWAY_DEPLOY_BLOCK}
 Still TODO on a fresh mini:
   - claude mcp add kb -- $LOCAL_BIN/mcp-kb-server
   - claude mcp add ops -- $LOCAL_BIN/mcp-ops-server   # signal memory (ARCH-349);
     # needs an agent-class token minted into convivy-orient api-tokens.json and
     # written to ~/.orient-control/ops-mcp-token (0600) — see the server docstring
   - Provision Slack webhooks (see knowledge repo: agent-platform/runbooks/agent-slack-webhook-setup)
-  - Clone convivy/knowledge to $ROOT/knowledge (the watcher needs it)
-  - Gateway credentials: create ~/.config/convivy/llm-gateway.env, mode 0600, with
-    one KEY=value line per provider (OPENAI/DEEPSEEK/MOONSHOT/XIAOMI_MIMO/ZAI) plus
-    LITELLM_MASTER_KEY. See gateway/README.md. The launcher refuses to start if the
-    file is missing or looser than 0600 (ARCH-342) — keys never go in the plist.
-  - Gateway live plist: cp launchd/com.convivy.llm-gateway.plist.example to
-    launchd/com.convivy.llm-gateway.plist and bootstrap it. No secrets to fill in.
-    Paths already point at $GATEWAY_LIB (run install.sh first so it exists).
+  - Clone convivy/knowledge to $ROOT/knowledge (the watcher needs it)${GATEWAY_TODO_BULLETS}
   - Link the machine-global Claude config — universal cross-co standing directions
     (Write Better + Talk Better standards, PR-URL labeling, ARCH-108) reach every
     co, incl. KB-independent ones, only through ~/.claude/CLAUDE.md. Canonical copy

@@ -147,8 +147,9 @@ downgrade alone would make an unattributed leak genuinely quiet, which is the
 failure this guard exists to prevent.
 
 **THIS GUARD IS NOT ADVERSARY-PROOF, AND THAT IS BY DESIGN** (security-reviewer,
-PR #362). It watches honest mistakes, and every dispatched agent runs with
-`bypassPermissions`, so an agent that WANTS to hide can:
+PR #362). It watches honest mistakes, and a build-class dispatched agent's tool
+policy is unenforced (deny-list only, `dontAsk` auto-approving the rest), so an
+agent that WANTS to hide can:
 
   - delete or rewrite its own `started_primaries.json` between spawn and finalize,
     after which there is no baseline and therefore no finding;

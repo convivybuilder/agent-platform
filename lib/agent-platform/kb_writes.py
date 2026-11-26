@@ -61,9 +61,12 @@ JOURNAL_COLUMNS_SQL = """(
     provenance   TEXT,
     -- Who composed the write. NULL means unknown — every row from before this
     -- column existed, never reinterpreted — and reads fail-closed as not a
-    -- person. `agent` is every writer but one; `person` is set only by the
-    -- verified Cloudflare Access path in `agentctl kb apply`, and only
-    -- alongside the `person` column below.
+    -- person. `agent` is every writer but one; `person` is set by `agentctl
+    -- kb apply`'s two verified paths — the Cloudflare Access path, which
+    -- records the verified email, and the signed-save path, which records a
+    -- fixed sentinel once the Library's `POST /reference/person-saves` route
+    -- has verified the proof and committed — and only alongside the `person`
+    -- column below.
     author_kind  TEXT CHECK (author_kind IN ('person', 'agent') OR author_kind IS NULL),
     -- The named person, set if and only if author_kind = 'person'.
     person       TEXT CHECK ((author_kind = 'person') = (person IS NOT NULL)),
@@ -378,12 +381,18 @@ def journal_person(verb: str, *, person: str, source_ref: str | None = None,
     """Record a write composed by a named, verified person.
 
     `person` is required and is never a caller-supplied string taken on
-    trust: the only call site reaching this today is the Cloudflare Access
-    path in `agentctl kb apply` (access_assertion.py), and only with the
-    email that a verified assertion returned. Every other writer calls
-    `journal` above, which can only ever record `'agent'` — this separate
-    function is what makes recording `'person'` a deliberate call rather than
-    a value a generic keyword could produce by accident.
+    trust. `agentctl kb apply` reaches this at two call sites, both gated on
+    a provenance this process itself verified or that the Library verified
+    for it: the Cloudflare Access path, passing the email a verified
+    assertion returned (access_assertion.py); and the signed-save path,
+    passing a fixed sentinel string once the Library's `POST
+    /reference/person-saves` route answers 200 — that route verifies the
+    proof and commits under its own service account without ever returning
+    the email it verified to this process, so the sentinel stands in for an
+    email this process never learns (platform/decisions/0104). Every other
+    writer calls `journal` above, which can only ever record `'agent'` —
+    this separate function is what makes recording `'person'` a deliberate
+    call rather than a value a generic keyword could produce by accident.
     """
     if not person:
         raise ValueError("journal_person requires a verified person")
@@ -438,13 +447,18 @@ def as_json(obj) -> str:
 #                  this rests on the caller's own attestation, which is why
 #                  every such write is journaled and carries a `KB-Write:`
 #                  trailer for the weekly review.
-#   person         a person typed this in the Orient editor. The cage accepts
-#                  it only when a Cloudflare Access assertion arrives on stdin
-#                  and verifies (access_assertion.py), and records the verified
-#                  email in a `KB-Person:` trailer. That check is `agentctl kb
-#                  apply`'s, not this module's: `policy_for` answers only which
-#                  paths the provenance may reach. An agent has no assertion to
-#                  present, so `kb_update` and `kb_create` refuse it outright.
+#   person         a person typed this. The cage accepts it on either of two
+#                  proofs on stdin: a Cloudflare Access assertion, verified
+#                  here and recorded with the verified email in a
+#                  `KB-Person:` trailer (access_assertion.py), or a signed
+#                  save forwarded to the Library's `POST
+#                  /reference/person-saves` route, which verifies it,
+#                  commits, and writes that same trailer naming the email its
+#                  proof named (platform/decisions/0104). That check is
+#                  `agentctl kb apply`'s, not this module's: `policy_for`
+#                  answers only which paths the provenance may reach. An
+#                  agent has neither proof to present, so `kb_update` and
+#                  `kb_create` refuse it outright.
 #   proposal       everything else: it does not go to main at all, it opens a PR
 #
 # `verifier-pass`, `generated`, `keel` and `steward` are RECOGNIZED but no

@@ -16,6 +16,7 @@ import pytest
 
 REPO = Path(__file__).resolve().parent.parent
 GATEWAY_CONFIG = REPO / "gateway" / "config.yaml"
+PROVIDERS_DIR = REPO / "gateway" / "providers"
 
 
 def _load_spend_callback():
@@ -24,6 +25,20 @@ def _load_spend_callback():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def _full_model_list():
+    """gateway/config.yaml's model_list plus every gateway/providers/*.yaml
+    fragment's, concatenated (CQ·670 / E34). agentctl's MODEL_ALIASES names a
+    gateway model regardless of which provider a given install has enabled, so
+    the alias↔deployment match below needs every provider's model groups, not
+    only the ones an install's render currently enables."""
+    config = yaml.safe_load(GATEWAY_CONFIG.read_text())
+    model_list = list(config.get("model_list") or [])
+    for frag_path in sorted(PROVIDERS_DIR.glob("*.yaml")):
+        fragment = yaml.safe_load(frag_path.read_text()) or {}
+        model_list.extend(fragment.get("model_list") or [])
+    return model_list
 
 
 def test_is_gateway_model_anthropic_returns_false(agentctl):
@@ -126,11 +141,14 @@ def test_gateway_aliases_match_yaml_model_list(agentctl):
     Each gateway alias key must appear as a model_name in the YAML, and the alias
     value must match the corresponding litellm_params.model. A coder editing one
     without the other fails this gate. Skipped when PR-1 is not yet merged.
+
+    gateway/config.yaml defines Anthropic and OpenAI model groups only (CQ·670 /
+    E34); every other provider's group is matched against its own
+    gateway/providers/<name>.yaml fragment instead, via `_full_model_list()`.
     """
-    config = yaml.safe_load(GATEWAY_CONFIG.read_text())
     yaml_models = {
         entry["model_name"]: entry["litellm_params"]["model"]
-        for entry in config.get("model_list", [])
+        for entry in _full_model_list()
     }
     gateway_aliases = {
         k: v for k, v in agentctl.MODEL_ALIASES.items()
@@ -140,7 +158,7 @@ def test_gateway_aliases_match_yaml_model_list(agentctl):
     for alias_key, alias_value in gateway_aliases.items():
         assert alias_key in yaml_models, (
             f"MODEL_ALIASES key {alias_key!r} has no matching model_name in "
-            f"gateway/config.yaml model_list"
+            f"gateway/config.yaml or gateway/providers/*.yaml model_list"
         )
         assert yaml_models[alias_key] == alias_value, (
             f"MODEL_ALIASES[{alias_key!r}] = {alias_value!r} but "
@@ -160,10 +178,9 @@ def test_deepseek_lane_names_the_current_model_id_everywhere(agentctl):
     naming the deepseek deployment must agree on that current id — the alias,
     the gateway config's deployment, the gateway-group reverse map, and the
     spend fallback's price pin — or one silently drifts from the others
-    (gateway/config.yaml's own sync note)."""
+    (gateway/providers/deepseek.yaml's own sync note)."""
     spend_callback = _load_spend_callback()
-    config = yaml.safe_load(GATEWAY_CONFIG.read_text())
-    deepseek_entry = next(e for e in config["model_list"] if e["model_name"] == "deepseek")
+    deepseek_entry = next(e for e in _full_model_list() if e["model_name"] == "deepseek")
     current_id = "deepseek/deepseek-flash"
 
     assert agentctl.MODEL_ALIASES["deepseek"] == current_id
@@ -200,11 +217,10 @@ def test_deepseek_pro_lane_names_the_current_model_id_everywhere(agentctl):
     deployment must agree on `deepseek/deepseek-v4-pro` — the alias, the
     gateway config's deployment, the gateway-group reverse map, and the
     spend fallback's price pin — or one silently drifts from the others
-    (gateway/config.yaml's own sync note)."""
+    (gateway/providers/deepseek.yaml's own sync note)."""
     spend_callback = _load_spend_callback()
-    config = yaml.safe_load(GATEWAY_CONFIG.read_text())
     deepseek_pro_entry = next(
-        e for e in config["model_list"] if e["model_name"] == "deepseek-pro")
+        e for e in _full_model_list() if e["model_name"] == "deepseek-pro")
     current_id = "deepseek/deepseek-v4-pro"
 
     assert agentctl.MODEL_ALIASES["deepseek-pro"] == current_id

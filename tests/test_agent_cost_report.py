@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -992,3 +992,165 @@ def test_resolve_npx_a_planted_npx_under_a_fake_home_is_not_chosen(agent_cost_re
     assert got is not None and not got.startswith(str(fake_home)), \
         f"the planted npx under the fake HOME was chosen: {got}"
     assert got == baseline
+
+
+# --- write_snapshot records latest.json in the Archives (E39, CQ·639) --------
+
+
+class _CreatedResp:
+    status = 201
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+
+
+@pytest.fixture
+def pinned_local_tz():
+    """Pin the process's local timezone to MST, UTC-7, no daylight saving.
+    Restored after via `time.tzset()`, never left pinned for a later test —
+    the same fixture test_telemetry.py and test_tmux_transcript.py use for the
+    same reason, duplicated here rather than shared, since this file has no
+    conftest import of it."""
+    import time
+    old = os.environ.get("TZ")
+    os.environ["TZ"] = "MST7"
+    time.tzset()
+    try:
+        yield
+    finally:
+        if old is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = old
+        time.tzset()
+
+
+def test_write_snapshot_records_latest_json_in_the_archives(
+        agent_cost_report, monkeypatch, tmp_path, pinned_local_tz):
+    """The Archives memory carries exactly the bytes written to latest.json,
+    under the cost-report kind. `generated_at` on disk is naive local time
+    (datetime.now().isoformat(), no zone) — Orient's freshness check reads
+    that field, so it must stay exactly what main() wrote. But the Library's
+    store.parse_timestamp reads a zoneless value as naive UTC, so posting that
+    same naive string as `produced_at`/`meta.generated_at` read every
+    cost-report memory hours off on a non-UTC machine. The post must carry the
+    same instant WITH a zone instead. Pinning TZ=MST7 (UTC-7) checks the
+    conversion against a known offset rather than whatever zone the test
+    happens to run in."""
+    acr = agent_cost_report
+    monkeypatch.setattr(acr, "COST_DIR", tmp_path / "cost-report")
+    monkeypatch.setenv(acr.signal_client.TOKEN_ENV, "t")
+
+    posted = []
+
+    def fake_urlopen(req, timeout=None):
+        posted.append(json.loads(req.data))
+        return _CreatedResp()
+
+    monkeypatch.setattr(acr.signal_client.urllib.request, "urlopen", fake_urlopen)
+
+    local_naive = "2026-10-14T15:30:00"
+    snap = {"date": "2026-10-14", "generated_at": local_naive, "total": 1.23,
+           "anthropic_total": 1.23, "gateway_total": 0.0, "apps_total": 0.0, "fable": 0.0,
+           "by_model": []}
+    acr.write_snapshot(snap)
+
+    on_disk = (tmp_path / "cost-report" / "latest.json").read_text()
+    # write_snapshot also posts a cost-history memory (CQ·666); that one is
+    # covered by test_write_snapshot_records_history_jsonl_in_the_archives below.
+    body = next(b for b in posted if b["kind"] == "cost-report")
+    assert body["kind"] == "cost-report"
+    assert body["product"] == "platform"
+    assert body["stream"] == "agent-cost-report"
+    assert body["content"] == on_disk  # the Archives blob still equals the file's bytes
+    # the file keeps the naive local value verbatim — Orient's freshness check
+    # reads this field, and it must stay equal to what main() wrote.
+    assert json.loads(on_disk)["generated_at"] == local_naive
+
+    expected = datetime.fromisoformat(local_naive).replace(tzinfo=timezone(timedelta(hours=-7)))
+    produced_dt = datetime.fromisoformat(body["produced_at"])
+    assert produced_dt.tzinfo is not None, (
+        "produced_at has no zone — the Library's store.parse_timestamp reads "
+        "a zoneless value as naive UTC")
+    assert produced_dt == expected
+
+    meta_dt = datetime.fromisoformat(body["meta"]["generated_at"])
+    assert meta_dt.tzinfo is not None, "meta.generated_at has no zone"
+    assert meta_dt == expected
+
+
+def test_write_snapshot_records_history_jsonl_in_the_archives(
+        agent_cost_report, monkeypatch, tmp_path, pinned_local_tz):
+    """CQ·666: a second memory, kind cost-history, carries the whole of
+    history.jsonl — the file Orient's windowed by-model spend panel reads
+    today and won't be able to once Orient's server moves off this disk.
+    Same generated_at as the cost-report post, same product, and the blob
+    equals the file's bytes."""
+    acr = agent_cost_report
+    monkeypatch.setattr(acr, "COST_DIR", tmp_path / "cost-report")
+    monkeypatch.setenv(acr.signal_client.TOKEN_ENV, "t")
+
+    posted = []
+
+    def fake_urlopen(req, timeout=None):
+        posted.append(json.loads(req.data))
+        return _CreatedResp()
+
+    monkeypatch.setattr(acr.signal_client.urllib.request, "urlopen", fake_urlopen)
+
+    local_naive = "2026-10-14T15:30:00"
+    snap = {"date": "2026-10-14", "generated_at": local_naive, "total": 1.23,
+           "anthropic_total": 1.23, "gateway_total": 0.0, "apps_total": 0.0, "fable": 0.0,
+           "by_model": [{"model": "claude-opus-4-8", "cost": 1.23, "kind": "est"}]}
+    acr.write_snapshot(snap)
+
+    on_disk = (tmp_path / "cost-report" / "history.jsonl").read_text()
+
+    by_kind = {b["kind"]: b for b in posted}
+    assert set(by_kind) == {"cost-report", "cost-history"}
+    history_body = by_kind["cost-history"]
+    assert history_body["product"] == "platform"
+    assert history_body["stream"] == "agent-cost-report"
+    assert history_body["content"] == on_disk  # the blob equals the file's bytes
+    assert history_body["meta"]["job"] == "agent-cost-report"
+    assert history_body["meta"]["generated_at"] == by_kind["cost-report"]["meta"]["generated_at"]
+    assert history_body["produced_at"] == by_kind["cost-report"]["produced_at"]
+
+
+def test_date_mode_posts_nothing_because_latest_json_is_not_written(
+        agent_cost_report, monkeypatch, tmp_path):
+    """--date is a historical-day override; it upserts history only, never
+    write_snapshot — so no Archives post happens either, since the writer
+    produced no report for 'today'."""
+    acr = agent_cost_report
+    cost_dir = tmp_path / "cost-report"
+    cost_dir.mkdir(parents=True)
+    (cost_dir / "latest.json").write_text('{"date": "TODAY-SENTINEL"}')
+    monkeypatch.setattr(acr, "COST_DIR", cost_dir)
+    monkeypatch.setattr(acr, "ccusage_by_model", lambda day: {"claude-opus-4-8": 7.0})
+    monkeypatch.setattr(acr, "gateway_by_model", lambda day: {})
+    monkeypatch.setattr(acr, "apps_by_app", lambda day: {})
+
+    posted = []
+    monkeypatch.setattr(acr.signal_client, "post_report_snapshot",
+                        lambda *a, **k: posted.append(a) or "created")
+    monkeypatch.setattr("sys.argv", ["agent-cost-report", "--date", "2026-06-11"])
+
+    assert acr.main() == 0
+    assert posted == []
+
+
+def test_write_snapshot_still_writes_the_file_when_the_post_fails(agent_cost_report, monkeypatch, tmp_path):
+    """A Library outage must not cost the dashboard its refresh — the disk
+    write happens regardless of the post's outcome."""
+    acr = agent_cost_report
+    cost_dir = tmp_path / "cost-report"
+    monkeypatch.setattr(acr, "COST_DIR", cost_dir)
+    monkeypatch.setattr(acr.signal_client, "post_report_snapshot",
+                        lambda *a, **k: "error:boom")
+
+    snap = {"date": "2026-10-14", "generated_at": "2026-10-14T15:30:00", "total": 1.23,
+           "anthropic_total": 1.23, "gateway_total": 0.0, "apps_total": 0.0, "fable": 0.0,
+           "by_model": []}
+    acr.write_snapshot(snap)
+
+    assert json.loads((cost_dir / "latest.json").read_text())["total"] == 1.23

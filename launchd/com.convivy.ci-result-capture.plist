@@ -12,12 +12,15 @@
 
          180s: the operator wants CI results landing within 3 minutes, the pace
          the crews work at (2026-10-15, relayed by the steward). A steady-state
-         pass costs about 20 requests, one page for each of the 20 tracked
-         repo/workflow pairs; 20 passes an hour cost about 400 of the
-         convivy-bosun installation's 15,000-request-an-hour limit. launchd
-         skips a firing while the previous pass is still running
-         (launchd.plist(5), StartInterval), so passes never overlap and this
-         job needs no lock. -->
+         pass costs about 20 requests for the pairs' own runs, one page for
+         each of the 20 tracked repo/workflow pairs, plus one more request per
+         completed run for that run's own attempt's jobs (CQ-692,
+         issue_01M7ESGSQ1MP2N8X7PB11P0Y01), paged again past one page of jobs;
+         20 passes an hour cost about 400 of the convivy-bosun installation's
+         15,000-request-an-hour limit for the pairs alone, plus one more per
+         completed run. launchd skips a firing while the previous pass is
+         still running (launchd.plist(5), StartInterval), so passes never
+         overlap and this job needs no lock. -->
     <key>StartInterval</key>
     <integer>180</integer>
 

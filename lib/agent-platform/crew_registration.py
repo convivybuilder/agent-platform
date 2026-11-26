@@ -24,6 +24,12 @@ server-side, and reports a clash or an invalid document back as a 400 or a
 409. This module keeps only the checks `build_row` can make from the spec
 alone, with no registry to read.
 
+E44 (approved 2026-11-09) adds `entity` to the registry
+(platform/decisions/0099 item 7): `POST /registry/crews` requires it, and
+the Library's checks are a hand-kept port of this module's own — a drift
+test in the Library repo pins the two together, so `CrewSpec.entity` and
+`build_row`'s entity check below have to carry the same rule.
+
 WHAT THIS DOES NOT DO, and why it is left to a different change or a
 different crew, is in this change's PR body rather than here:
 lib/knowledge/knowledge.py's `ALLOWED_PROJECTS`/`ID_PATTERN` baseline (a new
@@ -38,6 +44,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -85,6 +92,14 @@ _KB_PROJECT_SLUG_OK = re.compile(r"^[a-z][a-z-]*$")
 _GITHUB_OWNER_OK = re.compile(r"^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$")
 _GITHUB_OWNER_MAX_LEN = 39
 
+# The install's entities (platform/decisions/0099 item 7; §6.8 of
+# platform/contracts/library-protocol): a fixed path, never an environment
+# variable or a flag, so a session cannot point registration at a list it
+# wrote itself. Read fresh on every call by `_install_entities` below —
+# never cached — matching the Library's own "reads the list fresh on each
+# registry write" rule for the same file.
+_INSTALL_JSON_PATH = Path("/opt/builder/install.json")
+
 
 class RegistrationRefused(Exception):
     """Why `spec` was not registered: nothing is written on any of these.
@@ -98,6 +113,69 @@ class RegistrationRefused(Exception):
     or no readable writer-token file — names the status or the path. Either
     way the caller's contract is the same: nothing was registered, and this
     is why."""
+
+
+_DEFAULT_ONLY_ENTITIES = ["default"]
+
+
+def _install_entities(path: "Path | None" = None) -> list[str]:
+    """The install's entity slugs, read fresh from `path`'s (default
+    `_INSTALL_JSON_PATH`) `entities` key (§6.8 of platform/contracts/
+    library-protocol). Returns `["default"]` when the file does not exist, or
+    exists but carries no `entities` key — the record is shared with other
+    keys the Library already reads, so a file with no `entities` key is not
+    malformed, just silent on the question. Raises `RegistrationRefused`,
+    naming the file, when the file cannot be parsed as a JSON object, or when
+    `entities` is present but is not a non-empty list of distinct lower-case
+    slugs each matching `_SLUG_OK`.
+
+    `path` is accepted (never cached) so a caller outside this module — CQ·665's
+    `review_launch.resolve_accounts`, which already has its own fixed path
+    constant to pass in, the way `bin/review-launch`'s `KEY_PATH` is passed to
+    `ProductionGate` — can reuse this exact parsing rather than writing a
+    second copy that could disagree with it on what counts as a valid
+    `entities` list. `None` (every existing caller here and in `register()`)
+    reads `_INSTALL_JSON_PATH` itself, fresh, at call time — so a test that
+    monkeypatches that module attribute still sees it without passing `path`."""
+    install_json_path = _INSTALL_JSON_PATH if path is None else path
+    try:
+        raw = install_json_path.read_text()
+    except FileNotFoundError:
+        return list(_DEFAULT_ONLY_ENTITIES)
+    try:
+        doc = json.loads(raw)
+    except ValueError as e:
+        raise RegistrationRefused(
+            f"{install_json_path} is not valid JSON: {e}") from e
+    if not isinstance(doc, dict):
+        raise RegistrationRefused(f"{install_json_path} must hold a JSON object")
+    if "entities" not in doc:
+        return list(_DEFAULT_ONLY_ENTITIES)
+    entities = doc["entities"]
+    # Named by WHICH RULE broke, never by `entities` or any entry of it — the
+    # Library hand-ports this check into a network-facing 400 (§6.8 of
+    # platform/contracts/library-protocol), and the value came from a file on
+    # this install, not from the caller, so there is no caller-owned value a
+    # reader would need to see to act on the refusal (contrast `build_row`'s
+    # entity-not-in-list refusal below, which does name the caller's value).
+    if not isinstance(entities, list):
+        raise RegistrationRefused(f"{install_json_path}'s entities must be a list")
+    if not entities:
+        raise RegistrationRefused(f"{install_json_path}'s entities must be a non-empty list")
+    # Checked before the duplicate test below, exactly as the one-line `and`
+    # chain this replaced short-circuited in the same order: an entry that is
+    # not a string could still be unhashable — a nested list or object, say
+    # — so confirming every entry is a slug string FIRST means
+    # `set(entities)` below never runs on a value it cannot hash.
+    if not all(isinstance(e, str) and _SLUG_OK.match(e) for e in entities):
+        raise RegistrationRefused(
+            f"{install_json_path}'s entities must each be a lowercase slug "
+            f"— expected a lowercase letter followed by lowercase letters, "
+            f"digits or hyphens")
+    if len(set(entities)) != len(entities):
+        raise RegistrationRefused(
+            f"{install_json_path}'s entities must not contain a duplicate entry")
+    return entities
 
 
 @dataclass(frozen=True)
@@ -119,6 +197,13 @@ class CrewSpec:
     slug: str
     display: str
     repos: list[str]
+    # The crew's entity (platform/decisions/0099 item 7): a slug from the
+    # install's own list (`_install_entities`), which decides the account
+    # group that runs the crew's sessions and the reviewers account that
+    # reviews its repositories (§6.8 of platform/contracts/library-protocol).
+    # Required, with no default — unlike every other field below, a caller
+    # cannot register a crew without naming where it belongs.
+    entity: str
     crew: str | None = None
     owner: str = "convivy"
     # The GitHub account owning this crew's repo(s), when it is not convivy
@@ -167,6 +252,10 @@ def build_row(spec: CrewSpec) -> dict[str, Any]:
     repos = [r for r in spec.repos if isinstance(r, str) and r.strip()]
     if not repos:
         raise RegistrationRefused("at least one --repo is required")
+    install_entities = _install_entities()
+    if not isinstance(spec.entity, str) or spec.entity not in install_entities:
+        raise RegistrationRefused(
+            f"entity must be one of {install_entities}, got {spec.entity!r}")
     if spec.cls not in projects.CLASSES:
         raise RegistrationRefused(f"class must be one of {projects.CLASSES}, got {spec.cls!r}")
     if spec.kb not in projects.KB_VALUES:
@@ -225,6 +314,7 @@ def build_row(spec: CrewSpec) -> dict[str, Any]:
         "class": spec.cls,
         "display": spec.display,
         "owner": spec.owner,
+        "entity": spec.entity,
     }
     if spec.created_by:
         row["created_by"] = spec.created_by
@@ -442,6 +532,18 @@ def register(spec: CrewSpec, *, dry_run: bool = False,
     (`_repo_ci_workflows`) — also before anything is sent, and also a
     `RegistrationRefused` on a repo whose workflows cannot be read.
 
+    THE GITHUB READ IS SKIPPED ENTIRELY when `GA.installed_app_dir()` does
+    not exist — a `--no-github-app` install, which has never run
+    `create-github-app` and so has no App to read. `ci_workflows` is then
+    `[]` for every repo, with one line to stderr naming the crew and the
+    directory, rather than a `RegistrationRefused` on the first repo's read.
+    That line also says `ci_workflows` stays empty even after the App is
+    connected, since a second `register` refuses the now-existing slug and
+    `PATCH /registry/crews/{slug}` refuses `ci_workflows` by name; only the
+    Library's own `load_project_registry.py --replace` changes it.
+    An install WITH that directory still raises `RegistrationRefused` on a
+    missing or unreadable `app-id`/`app.pem` exactly as before.
+
     THE OUTCOME IS THE LIBRARY'S ANSWER, NEVER A GUESS. A 201 is registered.
     A 400 or a 409 is a REFUSAL, naming the field or value the Library's own
     `error` names. An unreachable Library, a timeout, 401, 403, 503, or any
@@ -464,8 +566,21 @@ def register(spec: CrewSpec, *, dry_run: bool = False,
     both in a single test — the real `urllib.request.urlopen` by default,
     for production."""
     row = build_row(spec)
-    row["ci_workflows"] = {repo: _repo_ci_workflows(repo, row, opener=opener)
-                           for repo in row["repos"]}
+    app_dir = GA.installed_app_dir()
+    if not app_dir.exists():
+        print(
+            f"crew_registration: no GitHub App is installed at {app_dir}; "
+            f"{spec.slug!r} is registered with ci_workflows=[] for every "
+            f"repo and CI capture will not see its repositories. "
+            f"ci_workflows stays empty after the App is connected: "
+            f"registering again refuses an existing crew, and PATCH refuses "
+            f"ci_workflows by name; it changes only in the install's "
+            f"registry file, which the Library loads with "
+            f"load_project_registry.py --replace.", file=sys.stderr)
+        row["ci_workflows"] = {repo: [] for repo in row["repos"]}
+    else:
+        row["ci_workflows"] = {repo: _repo_ci_workflows(repo, row, opener=opener)
+                               for repo in row["repos"]}
     ci_errors = projects.ci_workflows_errors({"repos": row["repos"], "ci_workflows": row["ci_workflows"]})
     if ci_errors:
         raise RegistrationRefused(f"ci_workflows invalid: {'; '.join(ci_errors)}")

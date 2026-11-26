@@ -32,7 +32,14 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=/dev/null
 . "$HERE/lib.sh"
 
-CO="$REPO_ROOT/bin/co"
+# A copy of bin/co pointed at a config path that never exists (this file is
+# about the generic tail's own branching, not CO_PERMISSION_MODE/
+# CO_REMOTE_CONTROL — that is test_co_permission_mode_remote_control.sh's
+# job), so every launch here deterministically gets auto/off regardless of
+# whether this machine happens to have a real
+# /usr/local/etc/convivy/co-launch.env.
+_CO_COPY_DIR=$(mktemp -d)
+CO=$(co_launch_config_copy "$_CO_COPY_DIR/bin" "$_CO_COPY_DIR/no-such-co-launch.env" "$(id -u)")
 
 # A PATH with every `.local/bin`-ish entry stripped, so a test that wants
 # knowledge-ctx genuinely absent isn't accidentally rescued by the real one
@@ -77,13 +84,14 @@ EOF
 # CO_TEST_PATH to override for a case that must NOT find a real knowledge-ctx.
 run_co() {
     local home=$1; shift
-    local call_log stderr_log path
+    local call_log stderr_log path config
     call_log=$(mktemp)
     stderr_log=$(mktemp)
     path="${CO_TEST_PATH:-$home/stubbin:$PATH}"
+    config=$(co_root_config "$home")
     ( cd "$home/Convivy/brandnew" && \
       HOME="$home" PATH="$path" CLAUDE_CALL_LOG="$call_log" \
-      MOCK_KC_EXIT="${MOCK_KC_EXIT:-42}" /bin/zsh "$CO" --root-config "$(co_root_config "$home")" "$@" \
+      MOCK_KC_EXIT="${MOCK_KC_EXIT:-42}" /bin/zsh "$CO" --root-config "$config" "$@" \
       >/dev/null 2>"$stderr_log" )
     RC=$?
     CLAUDE_ARGS=$(cat "$call_log")
@@ -105,8 +113,6 @@ assert_falls_through_to_individuated_error() { # <label>
 H=$(setup); stub_knowledge_ctx "$H"
 MOCK_KC_EXIT=42 run_co "$H"
 assert_rc 0 "$RC" "an unrecognized brand-new directory launches cleanly"
-assert_eq "1" "$(echo "$CLAUDE_ARGS" | grep -q -- '--remote-control' && echo 1 || echo 0)" \
-    "claude is launched with --remote-control"
 assert_eq "1" "$(echo "$CLAUDE_ARGS" | grep -q -- '--permission-mode' && echo 1 || echo 0)" \
     "claude is launched with --permission-mode preserved"
 assert_eq "0" "$(echo "$CLAUDE_ARGS" | grep -q -- '--agent' && echo 1 || echo 0)" \
@@ -159,4 +165,5 @@ MOCK_KC_EXIT=1 run_co "$H"
 assert_falls_through_to_individuated_error "knowledge-ctx present but fails unrelated"
 rm -rf "$H"
 
+rm -rf "$_CO_COPY_DIR"
 finish

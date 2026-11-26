@@ -13,7 +13,9 @@ discovery because git worktree adds put a `.git` *file* in the extra, not a
 """
 from __future__ import annotations
 
+import fcntl
 import json
+import math
 import os
 import re
 import shutil
@@ -21,8 +23,11 @@ import stat
 import subprocess
 import tempfile
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import date, timedelta
 from pathlib import Path
+from typing import Iterator
 
 import builder_root as BR
 import git_refs
@@ -31,6 +36,8 @@ import projects as PJ
 import registry as R
 import run_sandbox as RS
 import safe_path as SP
+import telemetry as T
+import usage_window as UW
 
 # The machine's one root (company/decisions/0008). The name predates the
 # resolver and is kept because callers and tests use it.
@@ -257,6 +264,47 @@ def _git(primary: Path, *args: str, cwd: Path | None = None,
         text=True,
         check=check,
     )
+
+
+def _github_fetch(primary: Path, *args: str, check: bool = False) -> subprocess.CompletedProcess:
+    """`_git(primary, "fetch", *args, ...)` authenticated with a minted
+    convivy-bosun read token instead of this process's own ambient ssh key or
+    `gh` login (E10 S10a, platform/specs/github-credential-seam) — the same
+    `GA.run_git_config_pairs` pairs `cmd_git` (`bin/agentctl`) and
+    `dispatch_env`'s own seventh gap already build, scoped to `primary`'s own
+    origin slug (`_origin_github_slug`, read from the checkout's own `origin`
+    remote — never a hard-coded owner).
+
+    `primary`'s origin resolving to something other than github.com (no
+    origin at all, or a remote `_GITHUB_REMOTE_RE` doesn't match) runs the
+    fetch over the ambient environment unchanged: there is no GitHub
+    credential story for a remote that isn't GitHub.
+
+    A FAILED MINT fetches nothing — never falling back to the ambient
+    credential — and returns a synthetic failed `CompletedProcess` naming the
+    mint failure in `stderr`, so every caller's own existing
+    `.returncode`/`.stderr` handling (every call site here already inspects
+    both rather than letting an exception propagate) reports it exactly as it
+    already reports any other fetch failure."""
+    slug = _origin_github_slug(primary)
+    if slug is None:
+        return _git(primary, "fetch", *args, check=check)
+    argv = ["git", "fetch", *args]
+    try:
+        app = GA.installed_app()
+        with GA.mint_token(slug, "read", key_path=app.key_path, app_id=app.app_id) as token:
+            env = GA.strip_git_trace_env(dict(os.environ))
+            pairs = GA.run_git_config_pairs(token, slug)
+            for offset, (key, value) in enumerate(pairs):
+                env[f"GIT_CONFIG_KEY_{offset}"] = key
+                env[f"GIT_CONFIG_VALUE_{offset}"] = value
+            env["GIT_CONFIG_COUNT"] = str(len(pairs))
+            return subprocess.run(argv, cwd=str(primary), capture_output=True,
+                                  text=True, check=check, env=env)
+    except GA.Unreadable as e:
+        return subprocess.CompletedProcess(
+            args=argv, returncode=1, stdout="",
+            stderr=f"cannot mint a read-only GitHub token for {slug} ({e})")
 
 
 def import_leftover_private_objects(wt: Path) -> bool:
@@ -834,9 +882,180 @@ def status_summary(wt: Worktree) -> str:
 # --- registry overlay --------------------------------------------------------
 
 
-def in_use_map() -> dict[Path, dict]:
-    """Map of worktree absolute path → registry entry, for worktrees with an active agent."""
+# A run's day-bucket is fixed at the day it started (`telemetry.today_dir`), so
+# a run held across local midnight still sits under YESTERDAY's directory when
+# read today — that alone would need only one day back. But a hold can run as
+# long as the longest usage window plus its recheck grace
+# (`usage_window.SEVEN_DAY_WINDOW_SECONDS`, `HOLD_RECHECK_GRACE_SECONDS`), and
+# the run's bucket stays fixed at its START day for the whole of that hold, so
+# the lookback has to reach that far back too. A fixed two-day lookback fell
+# short of this: run-acb4c128 was spawned 2026-11-18 and held until
+# 2026-11-22T11:00Z, four days later, and a sweep on day three already could
+# not find its run directory, reaping its worktree out from under a still-held
+# run (agent-platform PR #1242).
+_HELD_RUN_MAX_HOLD_SECONDS = UW.SEVEN_DAY_WINDOW_SECONDS + UW.HOLD_RECHECK_GRACE_SECONDS
+_HELD_RUN_LOOKBACK_DAYS = math.ceil(_HELD_RUN_MAX_HOLD_SECONDS / 86400) + 1
+
+
+def _recent_run_dirs() -> list[Path]:
+    """Every `run-*` run directory in the last `_HELD_RUN_LOOKBACK_DAYS`
+    day-buckets under the shared runs root — far enough back to cover the
+    longest a usage hold can keep a run's bucket from advancing (see
+    `_HELD_RUN_LOOKBACK_DAYS` above).
+
+    Reads `T.RUNS_ROOT` fresh on every call rather than caching it at import
+    time, the same way `R.list_runs()` (this module's other liveness source)
+    re-reads the registry fresh every call — so a test that repoints
+    `telemetry.RUNS_ROOT` sees it."""
+    root = T.RUNS_ROOT
+    if not root.is_dir():
+        return []
+    out: list[Path] = []
+    today = date.today()
+    for back in range(_HELD_RUN_LOOKBACK_DAYS):
+        day = root / (today - timedelta(days=back)).isoformat()
+        if not day.is_dir():
+            continue
+        out.extend(p for p in day.iterdir() if p.is_dir() and p.name.startswith("run-"))
+    return out
+
+
+def _dispatcher_pid_alive(pid, recorded_start_time) -> bool:
+    """True iff `pid` is a live process AND the OS's CURRENT start time for it
+    matches `recorded_start_time` — proof this is the same process the hold
+    recorded, not a live pid the OS has since recycled to an unrelated one.
+
+    A bare `os.kill(pid, 0)` only proves *some* process holds that number; a
+    recycled pid belonging to an unrelated long-lived process would otherwise
+    read as this run's dispatcher forever, holding its worktree past any real
+    hold. This is the identical corroboration `bin/agentctl`'s
+    `_run_process_gone`/`_pid_never_recorded_dead` do against the REGISTRY's
+    recorded start time, done here against meta.json's instead: a usage-held
+    run (`_held_worktrees`) has no registry entry yet to corroborate against,
+    since `_wait_for_rate_limit_hold` runs before `registry.reserve_slot`.
+    `recorded_start_time` is `dispatcher_pid_started_at`, stamped by that same
+    dispatcher, into its own run's meta.json, at the moment this hold began
+    (`bin/agentctl`'s `on_hold` callback — security review of PR #1244 round 1).
+
+    A missing or unreadable `recorded_start_time`, or a failed
+    `usage_window.pid_start_time` read (no `ps`, or the pid has since exited),
+    means not held — a pid that is merely alive proves nothing on its own.
+
+    The liveness probe itself — PermissionError on a pid owned by another user
+    reads as alive, the same as `registry._is_alive` — is unrelated to, and
+    unchanged by, this corroboration. `bin/agentctl`'s own `_pid_alive` reads a
+    PermissionError as DEAD instead, so the two probes are not interchangeable
+    despite sharing the same `os.kill(pid, 0)` call underneath.
+
+    A `dispatcher_pid` read back from meta.json is untrusted input (same
+    threat model as the rest of this function's docstring): a bool, a
+    non-numeric string, or an out-of-range number must read as not held
+    rather than reach `os.kill`, which raises `OverflowError` for a pid
+    outside the platform's C `long` range — uncaught, that crashes both
+    `in_use_map` (reached from `agentctl spawn`'s worktree allocation) and
+    worktrees-cleanup on a single tampered or corrupted meta.json (security
+    review of PR #1244 round 2). `bin/agentctl`'s own `_pid_alive` already
+    catches `OverflowError` alongside `OSError` for the same reason."""
+    if isinstance(pid, bool):
+        return False
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass  # exists, owned by another user
+    except (OSError, OverflowError, ValueError, TypeError):
+        return False
+    if not recorded_start_time:
+        return False
+    current = UW.pid_start_time(pid)
+    if current is None:
+        return False
+    return current == recorded_start_time
+
+
+def _held_worktrees() -> dict[Path, dict]:
+    """Worktree absolute path → meta.json, for every run still waiting out a
+    usage hold whose dispatcher is still alive.
+
+    `bin/agentctl`'s `_wait_for_rate_limit_hold` runs from `_run_session`
+    BEFORE `R.reserve_slot` — deliberately: a reservation older than
+    `R.RESERVATION_TIMEOUT_SECONDS` (60s) is reaped as an abandoned crash, so
+    a hold that can run for hours must not hold one open. For as long as a
+    run sleeps in that hold it therefore has no registry entry at all, so
+    `in_use_map`'s registry scan alone cannot see it: on 2026-11-18 the daily
+    worktree sweep read two held security-reviewer runs' clean, fully
+    published worktrees as `removable:published` and removed them mid-hold
+    (run-acb4c128 on agent-platform PR #1242; a Shipwright reviewer on PR
+    332) — both failed `spawn_preflight_failed` once their holds cleared and
+    found their worktree gone.
+
+    A run counts here only while its OWN run directory still shows it live:
+    its meta.json names the worktree, carries `held_until`, has no
+    `outcome.json` yet (a finished run's worktree belongs to no one), and its
+    recorded `dispatcher_pid` is a live process whose current start time
+    matches the `dispatcher_pid_started_at` the dispatcher stamped alongside
+    it when this hold began (`_dispatcher_pid_alive`) — a bare live pid is not
+    enough, since the OS can recycle it to an unrelated process while this run
+    still sleeps, with no registry entry yet to corroborate against either
+    (security review of PR #1244 round 1).
+    `usage_window.hold_recently_checked_live` additionally requires the
+    hold's own sleeper to have stamped `hold_checked_at` recently enough to
+    still be draining — the same test `agentctl status` already uses to
+    decide a held run is still alive — so a held run whose dispatcher died
+    is not protected forever: its `hold_checked_at` stops advancing and ages
+    past the grace window, and separately its `dispatcher_pid` stops
+    corroborating against its recorded start time.
+
+    A run's own meta.json is untrusted input — tampered, corrupted, or just
+    malformed by a bug elsewhere — and this function is called from both the
+    worktree sweep and `agentctl spawn`'s worktree allocation (via
+    `in_use_map`), so one bad record must not take either down: it reads as
+    not held and the scan moves on to the next record. `dispatcher_pid:
+    Infinity` (a bare literal `json.loads` accepts) makes `int(pid)` raise
+    `OverflowError`; a non-string `worktree` (an int, bool, list, or dict)
+    makes `Path(wt)` raise `TypeError`; a `worktree` string holding an
+    embedded NUL byte makes `Path.resolve()` raise `ValueError`; a `worktree`
+    path through a symlink loop makes `Path.resolve()` raise `RuntimeError`
+    on the Python 3.11 CI pins; and a meta.json whose top level is a JSON
+    list, `null`, a string, or a number (instead of an object) makes
+    `meta.get` raise `AttributeError`. Fixing each field as it turns up
+    leaves the next one open, so the whole per-record read — every field,
+    the pid conversion, the liveness and start-time check, and resolving the
+    worktree path — runs inside one try per run directory (security review
+    of PR #1244 round 3)."""
     out: dict[Path, dict] = {}
+    for run_dir in _recent_run_dirs():
+        if (run_dir / "outcome.json").exists():
+            continue
+        try:
+            meta = T.read_meta(run_dir)
+            wt = meta.get("worktree")
+            if not wt or not meta.get("held_until"):
+                continue
+            if not UW.hold_recently_checked_live(meta):
+                continue
+            if not _dispatcher_pid_alive(meta.get("dispatcher_pid"),
+                                         meta.get("dispatcher_pid_started_at")):
+                continue
+            resolved = Path(wt).expanduser().resolve()
+        except (TypeError, ValueError, OverflowError, OSError, AttributeError,
+                KeyError, RuntimeError):
+            continue
+        out[resolved] = meta
+    return out
+
+
+def in_use_map() -> dict[Path, dict]:
+    """Map of worktree absolute path → registry entry (or a held run's own
+    meta.json — see `_held_worktrees`), for worktrees with an active agent."""
+    out: dict[Path, dict] = _held_worktrees()
     for entry in R.list_runs():
         wt = entry.get("worktree")
         if not wt:
@@ -998,7 +1217,7 @@ def _ensure_commit_present(primary: Path, commit: str, *, fetch_first: bool = Fa
     if not fetch_first and _git(primary, "cat-file", "-e",
                                 f"{commit}^{{commit}}", check=False).returncode == 0:
         return
-    _git(primary, "fetch", "origin", check=False)
+    _github_fetch(primary, "origin", check=False)
     if _git(primary, "cat-file", "-e", f"{commit}^{{commit}}", check=False).returncode != 0:
         raise WorktreePinError(f"commit {commit!r} not found in {primary} even after fetch origin")
 
@@ -1068,7 +1287,8 @@ def commit_in_pr(repo: str, number: int, base_branch: str, commit: str, *,
     (agent-platform#1004, reproduced against this repo's own merge of PR #1000).
 
     Returns None when `commit` is confirmed in the PR. Both fetches run
-    unconditionally, ambient-credentialed off `repo`'s own origin remote, same as
+    unconditionally, authenticated with a minted read token off `repo`'s own
+    origin remote (E10 S10a, platform/specs/github-credential-seam), same as
     `_ensure_commit_present`'s `fetch_first` path; their stderr, and a `git
     merge-base` failure's, is reported with any URL redacted (`_redact_urls`), the
     same treatment `_fresh_base_sha` gives its own `fetch origin` stderr — a
@@ -1078,14 +1298,14 @@ def commit_in_pr(repo: str, number: int, base_branch: str, commit: str, *,
     own distinct refusal rather than read as either outcome."""
     primary = _primary_for(repo)
     head_ref = _pr_review_ref(number)
-    fetch_head = _git(primary, "fetch", "--quiet", "origin",
-                      f"+refs/pull/{number}/head:{head_ref}", check=False)
+    fetch_head = _github_fetch(primary, "--quiet", "origin",
+                               f"+refs/pull/{number}/head:{head_ref}", check=False)
     if fetch_head.returncode != 0:
         return (f"could not fetch refs/pull/{number}/head: "
                 f"{_redact_urls(fetch_head.stderr.strip())}")
-    fetch_base = _git(primary, "fetch", "--quiet", "origin",
-                      f"+refs/heads/{base_branch}:refs/remotes/origin/{base_branch}",
-                      check=False)
+    fetch_base = _github_fetch(primary, "--quiet", "origin",
+                               f"+refs/heads/{base_branch}:refs/remotes/origin/{base_branch}",
+                               check=False)
     if fetch_base.returncode != 0:
         return (f"could not fetch origin/{base_branch}: "
                 f"{_redact_urls(fetch_base.stderr.strip())}")
@@ -1144,7 +1364,7 @@ def _fresh_base_sha(primary: Path, base_branch: str) -> str:
     remote = _git(primary, "remote", "get-url", "origin", check=False)
     has_origin = remote.returncode == 0
     if has_origin:
-        fetch = _git(primary, "fetch", "origin", check=False)
+        fetch = _github_fetch(primary, "origin", check=False)
         if fetch.returncode != 0:
             raise ValueError(
                 f"{primary}: git fetch origin failed (exit {fetch.returncode}): "
@@ -1164,12 +1384,14 @@ def _fresh_base_sha(primary: Path, base_branch: str) -> str:
     return sha
 
 
-def _git_worktree_add(primary: Path, target: Path, branch: str, base_branch: str,
+def _git_worktree_add(primary: Path, target: Path, branch: "str | None", base_branch: str,
                       commit: str | None = None, *, fetch_first: bool = False) -> None:
     """Create a worktree at `target`. When `commit` is given, check out a detached
-    HEAD pinned to that exact commit (review-class — no branch to drift, ARCH-184);
-    otherwise create/reuse `branch` from base_branch. `fetch_first` is threaded
-    straight to `_ensure_commit_present`; see its own docstring.
+    HEAD pinned to that exact commit (review-class — no branch to drift, ARCH-184;
+    also every sibling placement, CQ·707 — `branch` is never read in this case
+    and a caller with nothing meaningful to name may pass `None`); otherwise
+    create/reuse `branch` (required — a str) from base_branch. `fetch_first` is
+    threaded straight to `_ensure_commit_present`; see its own docstring.
 
     Cutting a brand-new branch resolves `base_branch` through `_fresh_base_sha`
     rather than passing the branch name straight to `git worktree add`, which
@@ -1186,6 +1408,136 @@ def _git_worktree_add(primary: Path, target: Path, branch: str, base_branch: str
     else:
         base_sha = _fresh_base_sha(primary, base_branch)
         _git(primary, "worktree", "add", "-b", branch, str(target), base_sha)
+
+
+# Where a dispatched agent's declared sibling repos (CQ·707, `sibling_repos.
+# declared_siblings`) are placed: one directory per (repo, sha) under the SAME
+# `<extras>/` collection every dispatch's own worktree is cut into
+# (`_extras_dir_for`) — `<extras>/<repo>` is what a dispatch worktree's own
+# `../<repo>` resolves against, shared by every concurrent dispatch, so this
+# never removes a per-sha directory a symlink might still target (the running
+# dispatch that read the OLD target keeps reading it undisturbed).
+_SIBLINGS_DIRNAME = ".siblings"
+
+
+class SiblingPathConflict(RuntimeError):
+    """`<extras>/<repo>` exists and is not a symlink `ensure_sibling_worktree`
+    itself made — refusing to replace a path this code did not create."""
+
+
+class SiblingPlacementError(RuntimeError):
+    """`ensure_sibling_worktree` could not place `repo` for a reason other than
+    a path conflict — today, `git worktree add` itself failing (CalledProcessError).
+    Named so a caller can refuse the dispatch with a clear, repo-naming error
+    instead of a bare traceback; never raised for the ordinary create-or-reuse
+    path, only when git itself refuses."""
+
+
+def _sibling_lock_path(repo: str) -> Path:
+    """The exclusive lock `_sibling_locked` takes for sibling `repo`'s own
+    create-and-swap, under the same `.siblings/` directory as its per-sha
+    worktrees — one file per repo, so placing two DIFFERENT siblings never
+    waits on each other."""
+    return CONVIVY_ROOT / EXTRA_WT_DIRNAME / _SIBLINGS_DIRNAME / f".{repo}.lock"
+
+
+@contextmanager
+def _sibling_locked(repo: str) -> Iterator[None]:
+    """Exclusive `fcntl.flock` serialising `ensure_sibling_worktree`'s whole
+    check-then-create-then-swap for ONE sibling repo (CQ·707 round 2, blocking
+    finding): without it, two concurrent dispatches declaring the same
+    sibling both pass `not target_dir.exists()` before either calls `git
+    worktree add` on it, and the loser's call raises `CalledProcessError`,
+    which `bin/agentctl`'s `_place_declared_siblings` did not catch — an
+    occurrence, not a hypothetical: 2026-11-17, the two dimension-reviewer
+    dispatches for nyh-silvestrina PRs 1 and 2 (run-30e16476, run-ddc040fb)
+    were started together. Same lock idiom as `registry._locked`'s own
+    exclusive flock on a separate lockfile, scoped per repo here rather than
+    globally."""
+    lock_path = _sibling_lock_path(repo)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path.touch(exist_ok=True)
+    fd = os.open(str(lock_path), os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def sibling_link_path(repo: str) -> Path:
+    """Where a declared sibling `repo` is placed for every dispatch to read:
+    `<extras>/<repo>` — the same directory a dispatch worktree's own `../<repo>`
+    resolves against, since every worktree this module cuts lives directly
+    under `<extras>/` (`_extras_dir_for`)."""
+    return CONVIVY_ROOT / EXTRA_WT_DIRNAME / repo
+
+
+def ensure_sibling_worktree(repo: str, *, base_branch: str = DEFAULT_BASE_BRANCH) -> Path:
+    """Make declared sibling `repo` readable at `sibling_link_path(repo)`, at its
+    primary checkout's current `origin/<base_branch>` (CQ·707).
+
+    Fetches `repo`'s primary and resolves `base_branch` fresh (`_fresh_base_sha`,
+    the same read a brand-new dispatch branch's own base uses), then — under
+    `_sibling_locked(repo)`, an exclusive lock held for the rest of this call —
+    creates (or reuses) a DETACHED worktree (`git worktree add --detach`, no
+    branch cut in `repo`'s own primary) of that sha under
+    `<extras>/.siblings/<repo>@<short sha>` and swaps the symlink at
+    `sibling_link_path(repo)` to point there with an atomic rename-over-a-
+    temp-symlink — a run already reading the OLD target through that symlink
+    keeps reading it undisturbed; nothing here ever removes a per-sha
+    directory, pruning included, so this is never the source of a stale read.
+
+    The lock makes two concurrent callers for the SAME repo agree: the second
+    one re-checks `target_dir` after taking the lock, finds the first one
+    already made it, and takes the same symlink-swap path the first did —
+    never a second `git worktree add` racing the first's, and never an
+    exception escaping either caller.
+
+    Raises `SiblingPathConflict` when `sibling_link_path(repo)` exists and is
+    not a symlink this function made (resolving under this same `.siblings`
+    directory) — never replaces a path it did not create. Raises
+    `SiblingPlacementError`, naming `repo`, when `git worktree add` itself
+    fails for any other reason — never an uncaught `CalledProcessError`.
+    Idempotent: calling this again for the same `repo` at the same resolved
+    sha is a no-op past the first call, and a run holding the link path from
+    a PRIOR call keeps working even if a concurrent call has since moved it
+    to a newer sha.
+
+    Returns the symlink path, `sibling_link_path(repo)`."""
+    primary = _primary_for(repo)
+    sha = _fresh_base_sha(primary, base_branch)
+    siblings_root = CONVIVY_ROOT / EXTRA_WT_DIRNAME / _SIBLINGS_DIRNAME
+    target_dir = siblings_root / f"{repo}@{sha[:12]}"
+    link_path = sibling_link_path(repo)
+    with _sibling_locked(repo):
+        if not target_dir.exists():
+            try:
+                _git_worktree_add(primary, target_dir, None, base_branch, commit=sha)
+            except subprocess.CalledProcessError as e:
+                raise SiblingPlacementError(
+                    f"placing sibling repo {repo!r} at {target_dir} failed: {e}") from e
+        if link_path.is_symlink():
+            resolved = link_path.resolve()
+            if siblings_root.resolve() not in (resolved, *resolved.parents):
+                raise SiblingPathConflict(
+                    f"{link_path} is a symlink to {resolved}, outside "
+                    f"{siblings_root} — refusing to replace a path this code did "
+                    f"not create for sibling repo {repo!r}")
+            if resolved == target_dir.resolve():
+                return link_path
+        elif link_path.exists():
+            raise SiblingPathConflict(
+                f"{link_path} exists and is not a symlink — refusing to place "
+                f"sibling repo {repo!r} there")
+        tmp = link_path.with_name(f".{repo}.tmp-{os.getpid()}")
+        if tmp.is_symlink() or tmp.exists():
+            tmp.unlink()
+        link_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.symlink_to(target_dir, target_is_directory=True)
+        tmp.rename(link_path)
+        return link_path
 
 
 class WorktreeBusy(RuntimeError):
@@ -1512,7 +1864,7 @@ def allocate_on_branch(repo: str, branch: str) -> Path:
     reset away is present. Fail loud beats losing an agent's or a human's work."""
     primary = _primary_for(repo)
     # Fetch first so origin/<branch> is the live PR tip we reuse or create against.
-    _git(primary, "fetch", "origin", branch, check=False)
+    _github_fetch(primary, "origin", branch, check=False)
     # The tip is the sha the exact remote-tracking ref holds (git_refs), and every read
     # below acts on it. `origin/<branch>` as a name falls through to a same-named tag
     # or branch, and rev-parse on the qualified name does too once the real ref is gone.

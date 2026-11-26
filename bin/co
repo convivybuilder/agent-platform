@@ -14,20 +14,24 @@
 # or pass `-r` / `--refresh` to this script to do the pull + re-individuate
 # + relaunch in one shot.
 #
-# Launches with `--permission-mode bypassPermissions` — matches the agentctl
-# spawn pattern so Task-dispatched subagents inherit their own tool grants
-# without being gated by default-mode prompts the subagent can't surface back
-# to the user. Safety is the orchestrator's prompt-level 4.7 gates plus you
-# watching the session live. Bare `claude` keeps default permissions.
+# Launches with the permission mode and remote-control setting the install
+# chose (CO_PERMISSION_MODE / CO_REMOTE_CONTROL in the root-owned
+# /usr/local/etc/convivy/co-launch.env — never session-agent.env, which on
+# the three-account install lives in the agents account's own home and so
+# is writable by the very sessions this setting governs; the security
+# review's round-2 finding). A missing file means auto / off. Every launch
+# passes `--permission-mode`; `--remote-control` is added only when the
+# setting is on. Bare `claude` is unaffected either way — it keeps Claude
+# Code's own default permissions regardless of this file.
 #
 # A ROLLOVER SUCCESSOR IS THE ONE EXCEPTION: it launches in the predecessor's
-# OWN current permission mode, not the fixed bypassPermissions above (ADR-0069,
+# OWN current permission mode, not the configured mode above (ADR-0069,
 # the operator's 2026-09-16 ruling — a rollover gives the session a fresh context
 # window, not new authority, so narrowing an operator had done by hand should
 # survive it). `co_rollover.spawn_successor` passes that mode via
 # `CO_ROLLOVER_PERMISSION_MODE`, consumed at the top of this file same as
 # `CO_ROLLOVER_SUCCESSOR`/`CO_ROLLOVER_EXEMPT_PID`; a missing or invalid value
-# falls back to bypassPermissions, which is every other launch's fixed mode.
+# falls back to the configured mode, which is every other launch's mode.
 #
 # Usage:
 #   co                     -> planning-orchestrator   (default)
@@ -128,25 +132,18 @@ fi
 # predecessor's own `co-rollover` invocation was about to run, which is
 # fresher than any `Stop`/`UserPromptSubmit` reading (a Shift+Tab mode change
 # fires no hook at all). Every non-rollover launch, and any rollover whose
-# predecessor's mode could not be captured, keeps today's fixed
-# bypassPermissions — this is the fallback the ADR's correction note calls
-# for, and the ONLY validation this value gets, so it must be strict: anything
-# outside Claude Code's known `--permission-mode` values is refused rather
-# than passed through, the same posture the exempt-pid check above takes
-# against a garbage or forged environment value.
+# predecessor's mode could not be captured, keeps the configured mode decided
+# below (CO_PERMISSION_MODE) — this is the fallback the ADR's correction note
+# calls for, and the ONLY validation this value gets, so it must be strict:
+# anything outside Claude Code's known `--permission-mode` values is refused
+# rather than passed through, the same posture the exempt-pid check above
+# takes against a garbage or forged environment value. Consumed here, before
+# any launch branch, for the same reason as the other two markers; the
+# decision itself (`_co_permission_mode`) waits until CO_PERMISSION_MODE is
+# read below, since that needs `co_root_config` from the option parsing that
+# follows.
 typeset -g _co_rollover_permission_mode=${CO_ROLLOVER_PERMISSION_MODE:-}
 unset CO_ROLLOVER_PERMISSION_MODE
-typeset -g _co_permission_mode="bypassPermissions"
-if [[ -n $_co_rollover_successor && -n $_co_rollover_permission_mode ]]; then
-    case $_co_rollover_permission_mode in
-        default|acceptEdits|plan|bypassPermissions|dontAsk)
-            _co_permission_mode=$_co_rollover_permission_mode
-            ;;
-        *)
-            print -u2 -- "co: rollover successor: invalid permission mode ${(qq)_co_rollover_permission_mode} from the predecessor — falling back to bypassPermissions"
-            ;;
-    esac
-fi
 
 # Pin off the bash-first steer Claude Code 2.1.263 injects under
 # bypassPermissions (and auto mode): a system-reminder pushing cat/sed/heredocs
@@ -219,6 +216,15 @@ _co_ops_co_token_file=""
 typeset -ga _co_name_args
 _co_name_args=()
 
+# The crew identity the launch record below reports — the same label
+# `_co_set_name` was just given, since every branch that reaches
+# `_co_exec_claude` calls `_co_set_name` first (directly, or through
+# `_apply_co_style`). Empty for a launch that never names itself (the
+# unstyled Cookbook/generic-tail paths still call `_co_set_name` with the
+# directory's own name, so this is empty only for a bare passthrough that
+# skips naming entirely).
+typeset -g _co_launch_crew=""
+
 # THE ONLY WAY THIS ARRAY IS SET, because an EMPTY name is worse than none.
 # `$_co_name_args` is spliced into each exec UNQUOTED, and zsh drops an empty
 # word from an unquoted array rather than passing it as "". So
@@ -234,8 +240,10 @@ _co_name_args=()
 _co_set_name() {  # <label>
     if [[ -n ${1:-} ]]; then
         _co_name_args=(--name "$1")
+        _co_launch_crew=$1
     else
         _co_name_args=()
+        _co_launch_crew=""
     fi
 }
 
@@ -308,6 +316,220 @@ if [[ -n $co_root_config ]]; then
     unset _co_ro_key _co_ro_val
 fi
 
+# CO_PERMISSION_MODE / CO_REMOTE_CONTROL (the security review, round 2): the
+# launch's permission mode and whether `--remote-control` is passed, read
+# from ONE root-owned file on every install shape, never from
+# session-agent.env (that first location was writable by the sessions it
+# governs — the agents account owns its own home on the three-account
+# install). A missing file means auto / off. Any other value refuses to
+# launch rather than guess, naming the key and the allowed values, before
+# any claude process starts.
+#
+# `_co_launch_config_path` and `_co_launch_config_trusted_uid` are the two
+# facts this whole check trusts, and NEITHER IS OVERRIDABLE FROM THE
+# ENVIRONMENT OR THE COMMAND LINE — unlike `--root-config` above, which
+# moves CREWS_ROOT for tests. An override here would let a session point co
+# at a file it wrote. For tests, copy this script and rewrite both lines
+# with sed (tests/bash/lib.sh's `co_launch_config_copy`);
+# tests/bash/test_co_launch_config_constants.sh pins these two literal
+# lines in the REAL bin/co so a test copy can never drift into it.
+_co_launch_config_path=/usr/local/etc/convivy/co-launch.env
+_co_launch_config_trusted_uid=0
+
+# Refuses the launch: names <path> and <check>, then a line saying what to
+# fix, and exits 1. The one exit point for every ownership/mode/ACL failure
+# below, so the message shape cannot drift between checks.
+_co_launch_config_refuse() {  # <path> <check-description>
+    print -u2 -- "co: $1 is $2."
+    print -u2 -- "co: make $1 owned by root and not group- or other-writable" \
+        "(sudo chown root $1; sudo chmod go-w $1), or remove" \
+        "$_co_launch_config_path to launch in auto mode."
+    exit 1
+}
+
+# Any ACL on <path> that grants a right beyond the read-only set fails the
+# check regardless of the mode bits: on macOS, an `allow` entry in
+# `/bin/ls -lde`'s ACL-entry lines naming any right other than
+# read/readattr/readextattr/readsecurity/list/search/execute (list and search
+# are the directory-entry spellings of read and execute). The inheritance
+# flags file_inherit/directory_inherit/limit_inherit/only_inherit, and the
+# `inherited` marker a line carries when its ACE came from a parent
+# directory, are tolerated as not being rights. A `deny` entry is harmless
+# regardless of which rights it names. On Linux, the `+` ls -ld appends to
+# the mode field when a POSIX ACL is set. Each flavour's `ls` differs in
+# which flag shows this, so this reads `ls`, never /usr/bin/stat (whose flags
+# differ the same way).
+#
+# A real ls -lde ACE line, from `chmod +a "everyone allow append" <file>`:
+#  0: group:everyone allow append
+# and with an inherited read-only grant:
+#  0: group:everyone inherited allow read,readattr
+# The rights-csv is always the line's LAST field, and the field immediately
+# before it is always "allow" or "deny" (an "inherited" marker, when present,
+# comes before THAT) — regardless of how many words the principal itself
+# contributes. _co_launch_config_acl_line_decision reads both fields from the
+# END of the line, never from a fixed offset past the principal, which is
+# what keeps a principal whose own display name contains "allow", "deny" or
+# "inherited" from ever changing which field is read as which. A line too
+# short to hold an index, principal, allow/deny field and rights field, or
+# whose allow/deny field is neither "allow" nor "deny", refuses, the same as
+# a line it reads and finds a disallowed right in.
+_co_launch_config_acl_line_decision() {  # <ls -lde ACE line> -> echoes ok or refused:<reason>
+    local line=$1 kind rightscsv r
+    local -a words
+    read -r -A words <<< "$line"
+    if (( $#words < 4 )); then
+        echo "refused:unreadable"
+        return
+    fi
+    kind=$words[-2]
+    rightscsv=$words[-1]
+    case $kind in
+        deny) echo ok ;;
+        allow)
+            local -a rights=(${(s:,:)rightscsv})
+            for r in $rights; do
+                case $r in
+                    read|readattr|readextattr|readsecurity|list|search|execute) ;;
+                    file_inherit|directory_inherit|limit_inherit|only_inherit) ;;
+                    *)
+                        echo "refused:$r"
+                        return
+                        ;;
+                esac
+            done
+            echo ok
+            ;;
+        *) echo "refused:unreadable" ;;
+    esac
+}
+
+_co_launch_config_check_acl() {  # <path>
+    local path=$1 out line decision
+    case $OSTYPE in
+        darwin*)
+            out=$(/bin/ls -lde -- "$path" 2>/dev/null)
+            local -a lines=(${(f)out})
+            for line in ${lines[2,-1]}; do
+                decision=$(_co_launch_config_acl_line_decision "$line")
+                case $decision in
+                    ok) ;;
+                    refused:unreadable)
+                        _co_launch_config_refuse "$path" \
+                            "ACL-unreadable (an ls -lde entry does not parse as an allow or deny ACE)"
+                        ;;
+                    refused:*)
+                        _co_launch_config_refuse "$path" \
+                            "ACL-writable (an allow entry in ls -lde grants ${decision#refused:})"
+                        ;;
+                esac
+            done
+            ;;
+        linux*)
+            out=$(/bin/ls -ld -- "$path" 2>/dev/null)
+            if [[ ${out%% *} == ??????????+* ]]; then
+                _co_launch_config_refuse "$path" \
+                    "ACL-writable (ls -ld shows a + after the mode)"
+            fi
+            ;;
+    esac
+}
+
+# Checks one path (the config file itself, or one of its ancestor
+# directories): owned by uid 0 or the trusted uid, neither group- nor
+# other-writable, and no write-granting ACL. Reads ownership and mode with
+# zsh's own stat module, never /usr/bin/stat, whose flags differ between
+# macOS and Linux — co runs on both.
+#
+# ACCEPTS UID 0 EVEN WHEN THE TRUSTED UID IS SOMETHING ELSE. In the shipped
+# bin/co the trusted uid IS 0 (test_co_launch_config_constants.sh pins that),
+# so production accepts uid 0 only, exactly as before this file ever had two
+# conditions. The second arm exists for a test copy (tests/bash/lib.sh's
+# co_launch_config_copy), which rewrites the trusted uid to the test's own
+# uid so a case proving co ACCEPTS a valid file needs only a fixture this
+# test process itself owns — no root, no sudo — while a real ancestor
+# directory above it (root-owned, the production shape) still passes too.
+zmodload zsh/stat
+_co_launch_config_check_path() {  # <path>
+    local path=$1
+    local -A st
+    zstat -H st -- "$path" 2>/dev/null \
+        || _co_launch_config_refuse "$path" "unreadable (stat failed)"
+    if (( st[uid] != 0 && st[uid] != _co_launch_config_trusted_uid )); then
+        _co_launch_config_refuse "$path" \
+            "owned by uid $st[uid], not the trusted uid $_co_launch_config_trusted_uid"
+    fi
+    (( st[mode] & 8#020 )) && _co_launch_config_refuse "$path" "group-writable"
+    (( st[mode] & 8#002 )) && _co_launch_config_refuse "$path" "other-writable"
+    _co_launch_config_check_acl "$path"
+}
+
+_co_configured_permission_mode=auto
+_co_configured_remote_control=off
+if [[ -e $_co_launch_config_path ]]; then
+    _co_launch_config_check_path "$_co_launch_config_path"
+    _co_lc_dir=${_co_launch_config_path:h}
+    while true; do
+        _co_launch_config_check_path "$_co_lc_dir"
+        [[ $_co_lc_dir == / ]] && break
+        _co_lc_dir=${_co_lc_dir:h}
+    done
+    unset _co_lc_dir
+
+    while IFS='=' read -r _co_lc_key _co_lc_val; do
+        case $_co_lc_key in
+            CO_PERMISSION_MODE) _co_configured_permission_mode=$_co_lc_val ;;
+            CO_REMOTE_CONTROL) _co_configured_remote_control=$_co_lc_val ;;
+        esac
+    done < "$_co_launch_config_path"
+    unset _co_lc_key _co_lc_val
+fi
+
+case $_co_configured_permission_mode in
+    auto|default|acceptEdits|bypassPermissions) ;;
+    *)
+        print -u2 -- "co: CO_PERMISSION_MODE in $_co_launch_config_path is ${(qq)_co_configured_permission_mode};" \
+            "must be one of auto, default, acceptEdits, bypassPermissions"
+        exit 1
+        ;;
+esac
+
+case $_co_configured_remote_control in
+    on|off) ;;
+    *)
+        print -u2 -- "co: CO_REMOTE_CONTROL in $_co_launch_config_path is ${(qq)_co_configured_remote_control};" \
+            "must be one of on, off"
+        exit 1
+        ;;
+esac
+
+# `_co_permission_mode`: the configured mode, unless this is a rollover
+# successor whose predecessor's own mode was captured and is itself one
+# Claude Code recognizes (ADR-0069). An invalid captured mode falls back to
+# the configured mode, not a hardcoded one, so narrowing the install chose
+# survives a rollover the same way narrowing the operator did by hand already
+# does.
+typeset -g _co_permission_mode=$_co_configured_permission_mode
+if [[ -n $_co_rollover_successor && -n $_co_rollover_permission_mode ]]; then
+    case $_co_rollover_permission_mode in
+        default|acceptEdits|plan|bypassPermissions|dontAsk)
+            _co_permission_mode=$_co_rollover_permission_mode
+            ;;
+        *)
+            print -u2 -- "co: rollover successor: invalid permission mode ${(qq)_co_rollover_permission_mode} from the predecessor — falling back to the configured mode ${(qq)_co_configured_permission_mode}"
+            ;;
+    esac
+fi
+
+# `_co_remote_control_args`: spliced into every exec site in place of a
+# literal `--remote-control`, so the flag reaches claude only when configured
+# on. An empty zsh array contributes nothing when spliced unquoted (the same
+# property `_co_name_args` already relies on), so every call site stays a
+# plain `$_co_remote_control_args $_co_name_args ...` whether or not the flag
+# is present.
+typeset -ga _co_remote_control_args=()
+[[ $_co_configured_remote_control == on ]] && _co_remote_control_args=(--remote-control)
+
 # `co restore` (CQ·392) resumes every interactive crew a tmux server kill took
 # down. It is a subcommand rather than an agent: no agent or crew is named
 # `restore` (checked 2026-10-05), and the word is taken here, before any launch
@@ -338,6 +560,12 @@ if [[ -n $co_model ]]; then
     claude_model_args=(--model "$co_model")
     case $co_model in
         deepseek|kimi|gpt5)
+            # Refuse before touching the gateway at all when this install has
+            # not enabled the model's provider (CQ·669, E34) — `model-gate`
+            # wraps model_providers.refusal() and prints its own reason on
+            # refusal; `gpt5`/openai is always enabled, so this never fires
+            # for it.
+            "$_co_crews_root/agent-platform/lib/agent-platform/model-gate" "$co_model" || exit 1
             # File first, Keychain second — an SSH session cannot read the login
             # keychain at all, and every co session arrives over SSH or mosh.
             # `gateway-vkey` prints its own reason on failure.
@@ -600,9 +828,9 @@ fi
 # FAILS CLOSED, THE SAME DIRECTION ADR-0043 REQUIRES FOR THE BLACK-BOX WALL. An
 # unreadable registry, a missing lib, or no python3 on PATH must refuse to launch
 # rather than let the walled-off crew's directory fall through to the generic
-# tail below, which execs claude with bypassPermissions and none of this crew's
-# settings — the exact gap the previous directory-literal check never had to
-# worry about, because it needed no registry at all.
+# tail below, which execs claude with the configured permission mode and none
+# of this crew's settings — the exact gap the previous directory-literal check
+# never had to worry about, because it needed no registry at all.
 _co_wc_self=${0:A:h}
 _co_wc_lib=$_co_wc_self/../lib/agent-platform
 [[ -d $_co_wc_lib ]] || _co_wc_lib=$_co_crews_root/agent-platform/lib/agent-platform
@@ -665,7 +893,7 @@ elif (( _co_walled_rc != 1 )); then
     print -u2 "co: cannot tell whether ${(V)PWD} is inside the walled-off crew (the"
     print -u2 "    project registry or the platform lib could not be read), so refusing"
     print -u2 "    to launch rather than risk the generic tail, which execs claude with"
-    print -u2 "    bypassPermissions and none of that crew's settings."
+    print -u2 "    the configured permission mode and none of that crew's settings."
     exit 1
 fi
 unset _co_walled_rc _co_walled
@@ -715,6 +943,59 @@ _co_rollover_prompt_handoff_path() {
     done
     return 1
 }
+# The launch record (the security review): one JSON file per launch, beside
+# the session's own run records under builder-root's data root
+# (`<data root>/agent-runs/<day>/`, the same bucket `co_rollover.mint_handoff_dir`
+# uses for its own numbered directories) — so a test redirects it exactly the
+# way it already redirects every run record, via BUILDER_ROOT
+# (`builder_root.data_root()`; tests/bash/lib.sh sets this for every bash
+# test). Holds the crew, the permission mode and the remote-control setting
+# this launch used — no secret, so no restriction on who reads it later.
+# Wrapped in `{ ... } || true`, the same idiom `_apply_co_style` uses below,
+# because a launch record a test cannot write (a read-only data root) must
+# never be why the launch itself failed. Written in plain zsh, not a `python3
+# - ... <<'PY'` heredoc: that exact invocation shape (`$1` literally `-`,
+# the script on stdin) is also how `_co_private_crew`'s own read and the
+# other `python3 - ...` calls below run, and a test that stubs python3 by
+# matching that shape (test_co_control_byte_escaping.sh's style-gate probe,
+# at least) would answer this call too, with a line that has nothing to do
+# with the launch record.
+#
+# READS `$_co_self_dir`, NOT `${0:A:h}`: this runs inside a function, where
+# `$0` is the function's own name (FUNCTION_ARGZERO), the same reason
+# `_co_lib_dir`/`_co_registry_path` below read `$_co_self_dir` rather than
+# resolving `${0:A:h}` themselves. `_co_self_dir` is set at top level before
+# `_co_exec_claude` is ever called, so it is always ready by the time this runs.
+_co_json_string() {  # <string> -> prints it double-quoted and JSON-escaped
+    local s=$1
+    s=${s//\\/\\\\}
+    s=${s//\"/\\\"}
+    s=${s//$'\n'/\\n}
+    s=${s//$'\r'/\\r}
+    s=${s//$'\t'/\\t}
+    print -nr -- "\"$s\""
+}
+_co_write_launch_record() {
+    {
+        local data_root day dir file
+        data_root=$("$_co_self_dir/builder-root") || return 0
+        [[ -n $data_root ]] || return 0
+        day=$(date -u +%Y-%m-%d)
+        dir="$data_root/agent-runs/$day"
+        mkdir -p "$dir" || return 0
+        file="$dir/co-launch-$(date -u +%H%M%S)-$$.json"
+        {
+            print -n '{"crew": '
+            _co_json_string "${_co_launch_crew:-}"
+            print -n ', "permission_mode": '
+            _co_json_string "$_co_permission_mode"
+            print -n ', "remote_control": '
+            _co_json_string "$_co_configured_remote_control"
+            print '}'
+        } > "$file"
+    } || true
+}
+
 _co_exec_claude() {
     if ${co_resolve:-false}; then
         # ${(V)}: PWD is cwd-derived and reaches this print whether or not any
@@ -724,6 +1005,7 @@ _co_exec_claude() {
         print -u2 -- "co: no crew resolves for ${(V)PWD:A}"
         exit 1
     fi
+    _co_write_launch_record
     # A ROLLOVER SUCCESSOR'S PICKUP IS RECORDED BY CO ITSELF, not left to the
     # successor's model choosing to run `/handoff-pickup`'s own `co-rollover
     # --picked-up` — twice it did not (2026-10-01, 2026-10-24), leaving the
@@ -809,6 +1091,16 @@ _co_exec_claude() {
         set -- --disallowedTools=mcp__ops,mcp__kb "$@"
     elif [[ -n ${_co_ops_co_token_file:-} ]]; then
         set -- --mcp-config "{\"mcpServers\":{\"ops\":{\"type\":\"stdio\",\"command\":\"$HOME/.local/bin/mcp-ops-server\",\"args\":[],\"env\":{\"VAULTS_ON_LIBRARY\":\"1\",\"ORIENT_OPS_CREW_TOKEN_FILE\":\"$_co_ops_co_token_file\"}}}}" "$@"
+    fi
+    # THIS CREW'S OWN COMMIT IDENTITY (E10 S7, platform/specs/github-credential-seam),
+    # computed once above alongside `_co_ops_crew_slug`. Exported here, the one funnel
+    # every launch branch reaches, so a `git commit` this session makes is attributed
+    # to the crew rather than to whatever identity the account running `co` resolves.
+    if [[ -n $_co_commit_name ]]; then
+        export GIT_AUTHOR_NAME=$_co_commit_name
+        export GIT_AUTHOR_EMAIL=$_co_commit_email
+        export GIT_COMMITTER_NAME=$_co_commit_name
+        export GIT_COMMITTER_EMAIL=$_co_commit_email
     fi
     exec claude "$@"
 }
@@ -1470,7 +1762,7 @@ fi
 # session with ZERO MCP servers, so those tools are not in the session at all.
 #
 # A `permissions.deny` rule would be the WRONG instrument. The exec below passes
-# `--permission-mode $_co_permission_mode`, bypassPermissions in every case except a
+# `--permission-mode $_co_permission_mode`, the configured mode in every case except a
 # rollover successor inheriting a narrower mode from its predecessor — either way, a
 # deny rule is exactly what a permissive mode bypasses. Removing the server is the
 # wall that holds regardless of permission mode, which is why ADR-0043 puts transport
@@ -1561,6 +1853,34 @@ PY
 fi
 if [[ -n $_co_ops_crew_slug ]]; then
     _co_ops_co_token_file="$HOME/.orient-control/ops-co-${_co_ops_crew_slug}-token"
+fi
+
+# THIS CREW'S OWN COMMIT IDENTITY (E10 S7, platform/specs/github-credential-seam —
+# the operator's 2026-10-17 ruling: one identity, `<crew>-co`, for every crew's own
+# commits, the exact `bosun-co`-shaped name the ops token file above already keys
+# its own slug by, paired with the SAME no-reply address slice S8 already gives a
+# dispatched run's commit (`GA.RUN_COMMIT_EMAIL`, read here rather than repeated as
+# a second literal — this file already reads `projects` the same way, just above).
+# Exported in `_co_exec_claude`, the one funnel every launch reaches, so a crew with
+# no registered slug (Cookbook, a brand-new project, the generic tail) commits under
+# whatever identity git already resolves, unchanged.
+_co_commit_name=""
+_co_commit_email=""
+if [[ -n $_co_ops_crew_slug ]]; then
+    _co_commit_email=$(python3 - "$(_co_lib_dir)" <<'PY' 2>/dev/null || true
+import sys
+
+sys.path.insert(0, sys.argv[1])
+try:
+    import github_app
+    print(github_app.RUN_COMMIT_EMAIL, end="")
+except Exception:
+    pass
+PY
+    )
+    if [[ -n $_co_commit_email ]]; then
+        _co_commit_name="${_co_ops_crew_slug}-co"
+    fi
 fi
 
 _co_private_crew() {
@@ -1690,7 +2010,7 @@ if (( _co_private_rc == 0 )); then
     # use for the co credential. Clearing the path also drops one a parent shell exported.
     _co_ops_co_token_file=
     unset ORIENT_OPS_CREW_TOKEN_FILE
-    _co_exec_claude --remote-control $_co_name_args $claude_model_args --strict-mcp-config \
+    _co_exec_claude $_co_remote_control_args $_co_name_args $claude_model_args --strict-mcp-config \
         --permission-mode $_co_permission_mode "$@"
 elif (( _co_private_rc != 1 )); then
     # ${(V)}: $PWD is cwd-derived (issue_01M3Q2DJMB5R37HZD9SMVTS323 round 2).
@@ -1719,10 +2039,11 @@ unset _co_private _co_private_rc
 # `.claude/settings.json`), which injects the topic and the handoff text from
 # its own `handoffs/` unconditionally on every session start, -r or not.
 #
-# THE SETTINGS THIS LAUNCH PASSES WITH --settings. This crew launches with
-# bypassPermissions, so its tools can read and write any file this account can,
-# including the Library and gateway credentials below. Two layers cover the two
-# ways to reach a file:
+# THE SETTINGS THIS LAUNCH PASSES WITH --settings. This crew launches with the
+# configured permission mode (bypassPermissions by default), so its tools can
+# read and write any file this account can under that default, including the
+# Library and gateway credentials below. Two layers cover the two ways to
+# reach a file, regardless of the mode in force:
 #   - sandbox.filesystem.denyRead/denyWrite confine Bash at the OS level, under any
 #     permission mode. Neither reaches the in-process tools below.
 #   - permissions.deny covers those in-process tools: Read and Write for the paths
@@ -1825,7 +2146,7 @@ if [[ -n $_co_walled_slug ]]; then
         _apply_co_style "$_co_walled_style_id" "$_co_walled_accent" "$_co_walled_label" "$_co_walled_fg"
     fi
     unset _co_walled_topic
-    _co_exec_claude --remote-control $_co_name_args $claude_model_args \
+    _co_exec_claude $_co_remote_control_args $_co_name_args $claude_model_args \
         --settings "$(_co_walled_sandbox_settings)" --permission-mode $_co_permission_mode "$@"
 fi
 
@@ -1945,7 +2266,7 @@ if [[ -n $_co_cockpit_match ]]; then
     # the same answer an unmatched directory already gets.
     if ${co_resolve:-false}; then
         _apply_co_style "$_co_ck_style_id" "$_co_ck_accent" "$_co_ck_label" "$_co_ck_fg"
-        _co_exec_claude --remote-control $_co_name_args $claude_model_args --permission-mode $_co_permission_mode "$@"
+        _co_exec_claude $_co_remote_control_args $_co_name_args $claude_model_args --permission-mode $_co_permission_mode "$@"
     fi
 
     if $refresh; then
@@ -1955,7 +2276,7 @@ if [[ -n $_co_cockpit_match ]]; then
     _co_refresh_if_stale _co_cockpit_refresh
     _co_set_name "$(basename "${repo_root:A}")"
     [[ -n $_co_ck_accent ]] && _apply_co_style "$_co_ck_style_id" "$_co_ck_accent" "$_co_ck_label" "$_co_ck_fg"
-    _co_exec_claude --remote-control $_co_name_args $claude_model_args --permission-mode $_co_permission_mode "$@"
+    _co_exec_claude $_co_remote_control_args $_co_name_args $claude_model_args --permission-mode $_co_permission_mode "$@"
 fi
 unset _co_cockpit_match _co_ck _co_ck_style_id _co_ck_accent _co_ck_label _co_ck_fg _co_ck_reindividuate
 
@@ -2067,7 +2388,7 @@ if [[ -n $repo_root && ${_co_profiled_dirs[(Ie)${repo_root:A}]} -ne 0 ]] \
     fi
     _co_refresh_if_stale _co_profiled_dirs_refresh
     _co_set_name "$(basename "${repo_root:A}")"
-    _co_exec_claude --remote-control $_co_name_args $claude_model_args --permission-mode $_co_permission_mode "$@"
+    _co_exec_claude $_co_remote_control_args $_co_name_args $claude_model_args --permission-mode $_co_permission_mode "$@"
 fi
 
 # SELF-CONTAINED CREWS: every active crew the registry marks
@@ -2120,7 +2441,7 @@ if [[ -n $_co_self_contained_match ]]; then
         set -- /handoff-pickup
     fi
     [[ -n $_co_sc[2] ]] && _apply_co_style "$_co_sc[1]" "$_co_sc[2]" "$_co_sc[3]" "$_co_sc[4]"
-    _co_exec_claude --remote-control $_co_name_args $claude_model_args --permission-mode $_co_permission_mode "$@"
+    _co_exec_claude $_co_remote_control_args $_co_name_args $claude_model_args --permission-mode $_co_permission_mode "$@"
 fi
 unset _co_self_contained_match _co_sc
 
@@ -2169,7 +2490,7 @@ if [[ -n $repo_root && -n $_co_writing_guide_dir \
         set -- /handoff-pickup
     fi
     _apply_co_style "$_co_writing_guide_dir" "#2f7e68"
-    _co_exec_claude --remote-control $_co_name_args $claude_model_args --permission-mode $_co_permission_mode "$@"
+    _co_exec_claude $_co_remote_control_args $_co_name_args $claude_model_args --permission-mode $_co_permission_mode "$@"
 fi
 unset _co_writing_guide_dir
 
@@ -2318,7 +2639,7 @@ PY
     # an unsafe name launches unstyled rather than reaching any OSC/tmux
     # write.
     _apply_co_style "$umbrella_proj" "$umbrella_accent" "$umbrella_label" "$umbrella_fg"
-    _co_exec_claude --remote-control $_co_name_args $claude_model_args --permission-mode $_co_permission_mode "$@"
+    _co_exec_claude $_co_remote_control_args $_co_name_args $claude_model_args --permission-mode $_co_permission_mode "$@"
 fi
 unset _umbrella_dirname _umbrella_dir
 
@@ -2449,7 +2770,7 @@ PY
         _apply_co_style "$_co_cc_fields[1]" "$_co_cc_fields[2]" "$_co_cc_fields[3]" "$_co_cc_fields[4]"
     fi
     unset _co_cc_style _co_cc_fields
-    _co_exec_claude --remote-control $_co_name_args $claude_model_args --agent "$agent" --permission-mode $_co_permission_mode "$@"
+    _co_exec_claude $_co_remote_control_args $_co_name_args $claude_model_args --agent "$agent" --permission-mode $_co_permission_mode "$@"
 fi
 unset _co_company_workspace_home _co_company_default_agent _co_cw_default
 
@@ -2514,14 +2835,15 @@ if [[ -n $repo_root && $(basename "$repo_root") == *-commercial ]]; then
     # with a fallback accent.
     _co_set_name "$commercial_product"
     _co_apply_product_style "$commercial_product" || true
-    _co_exec_claude --remote-control $_co_name_args $claude_model_args --agent "$agent" --permission-mode $_co_permission_mode "$@"
+    _co_exec_claude $_co_remote_control_args $_co_name_args $claude_model_args --agent "$agent" --permission-mode $_co_permission_mode "$@"
 fi
 
 # Standalone Cookbook projects (~/Cookbook, ~/cookbook-app) — personal projects,
 # NOT Convivy products: no knowledge-ctx profile and no agent to individuate. `co`
 # here is purely the launch ergonomic carried over from the product repos —
-# always --remote-control, and `-r` (with no prompt) resumes from the latest
-# handoff. No KB pull: these repos edit their data in place and have no remote.
+# the configured permission mode and remote-control setting, same as every
+# other branch, and `-r` (with no prompt) resumes from the latest handoff. No
+# KB pull: these repos edit their data in place and have no remote.
 proj=$(basename "${repo_root:-}")
 if [[ -n ${repo_root:-} && ( $proj == Cookbook || $proj == cookbook-app ) ]]; then
     # Named here rather than by _apply_co_style, which this path deliberately
@@ -2531,7 +2853,7 @@ if [[ -n ${repo_root:-} && ( $proj == Cookbook || $proj == cookbook-app ) ]]; th
     if $refresh && [[ $# -eq 0 ]]; then
         set -- /handoff-pickup
     fi
-    _co_exec_claude --remote-control $_co_name_args $claude_model_args --permission-mode $_co_permission_mode "$@"
+    _co_exec_claude $_co_remote_control_args $_co_name_args $claude_model_args --permission-mode $_co_permission_mode "$@"
 fi
 
 # Generic tail (multiple-sessions-per-project design, Phase 3): a directory
@@ -2543,11 +2865,12 @@ fi
 #
 # CONSEQUENCE OF TAKING THIS PATH, not just the mechanism below: an agent that
 # lands here gets none of the steering a product's own CLAUDE.md, skills, or
-# agent role would apply. It runs bypassPermissions from its first prompt, in
-# a directory nobody has vetted. Every other bypassPermissions launch in this
-# file is gated on an enumerated, hardcoded directory name (a closed set the operator
-# controls) — this is the one default-*allow* branch, so getting its gate
-# wrong is worse than getting any other branch's wrong.
+# agent role would apply. It runs the configured permission mode from its
+# first prompt, in a directory nobody has vetted. Every other launch in this
+# file that can reach a permissive mode is gated on an enumerated, hardcoded
+# directory name (a closed set the operator controls) — this is the one
+# default-*allow* branch, so getting its gate wrong is worse than getting any
+# other branch's wrong.
 #
 # HOW A BRAND-NEW DIRECTORY IS TOLD APART FROM A KNOWN PRODUCT WHOSE AGENTS ARE
 # MERELY UN-INDIVIDUATED, since only the first may take this path and the
@@ -2589,7 +2912,7 @@ if (( ${#_co_generic_agent_mds} == 0 )); then
         if $refresh && [[ $# -eq 0 ]]; then
             set -- /handoff-pickup
         fi
-        _co_exec_claude --remote-control $_co_name_args $claude_model_args --permission-mode $_co_permission_mode "$@"
+        _co_exec_claude $_co_remote_control_args $_co_name_args $claude_model_args --permission-mode $_co_permission_mode "$@"
     fi
 fi
 unset _co_generic_agent_mds _co_kx_status
@@ -2834,4 +3157,4 @@ if ! _co_apply_product_style "$style_product"; then
     fi
 fi
 
-_co_exec_claude --remote-control $_co_name_args $claude_model_args --agent "$agent" --permission-mode $_co_permission_mode "$@"
+_co_exec_claude $_co_remote_control_args $_co_name_args $claude_model_args --agent "$agent" --permission-mode $_co_permission_mode "$@"

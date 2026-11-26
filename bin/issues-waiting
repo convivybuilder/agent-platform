@@ -1,4 +1,4 @@
-#!/usr/bin/env python3.11
+#!/usr/bin/env python3
 """Print the one-line "what needs a human here" summary a co session opens with.
 
 WHY THIS EXISTS.
@@ -37,6 +37,10 @@ import pathlib
 import sys
 import urllib.parse
 import urllib.request
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib" / "agent-platform"))
+import python_floor  # noqa: E402
+python_floor.ensure_floor("issues-waiting", __file__)
 
 # Prefer this checkout's own lib over the installed farm (bin/knowledge-watcher's
 # shape) — a Builder deploy area has bin/ and lib/agent-platform/ together but no

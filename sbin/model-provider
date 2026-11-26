@@ -1,0 +1,186 @@
+#!/bin/sh
+#
+# model-provider — enable/disable a gateway model provider (CQ·667 slice 1,
+# E34: "every other provider ... is disabled until the operator enables it
+# by name with an explicit command").
+#
+# Root-owned (root:wheel 0755), installed to /opt/builder/libexec/model-
+# provider by sbin/install-model-provider.sh. Writes the install's record of
+# which non-builtin gateway providers (DeepSeek, Moonshot, Xiaomi, Z.ai) the
+# operator has turned on, at /opt/builder/config/model-providers — one tab-
+# separated provider/operator/UTC-time line per enabled provider, root-owned,
+# mode 0644. OpenAI and Anthropic models need no line: they are always
+# enabled. lib/agent-platform/model_providers.py is the read side.
+#
+# Usage:
+#   sudo /opt/builder/libexec/model-provider enable  <provider>...
+#   sudo /opt/builder/libexec/model-provider disable <provider>...
+#   sudo /opt/builder/libexec/model-provider list
+#
+# This slice enforces nothing: no caller refuses a dispatch on this record
+# yet. It exists so the record and the tool are in place before a later
+# slice wires the resolver into bin/agentctl and co.
+#
+# /bin/sh, run only under sudo by a human — never by launchd, so bash 3.2
+# (ARCH-082) is not the concern here that it is for a launchd-scheduled
+# script; lint.sh's syntax + bash-4 guard still parses this file (it scans
+# every bash-or-/bin/sh-shebang script), so plain POSIX constructs only.
+
+set -eu
+
+RECORD=/opt/builder/config/model-providers
+GATEWAY_LABEL=com.convivy.llm-gateway
+
+if [ "$(id -u)" != "0" ]; then
+  echo "model-provider: must run as root: sudo /opt/builder/libexec/model-provider enable|disable|list ..." >&2
+  exit 2
+fi
+
+if [ -z "${SUDO_USER:-}" ]; then
+  echo "model-provider: no SUDO_USER (not invoked via sudo from an operator account, or it was stripped) — refusing: the record needs a named operator" >&2
+  exit 2
+fi
+
+if [ "$SUDO_USER" = "root" ]; then
+  echo "model-provider: SUDO_USER=root — refusing to record root itself as the enabling operator; run this as sudo from your own account" >&2
+  exit 2
+fi
+
+usage() {
+  echo "usage: model-provider enable <provider>... | disable <provider>... | list" >&2
+  exit 2
+}
+
+is_known_provider() {
+  case "$1" in
+    deepseek|moonshot|xiaomi|zai) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+check_known_providers() {
+  # Refuses before anything is written when any one name is unknown.
+  for _p in "$@"; do
+    if ! is_known_provider "$_p"; then
+      echo "model-provider: unknown provider '$_p' (known: deepseek, moonshot, xiaomi, zai)" >&2
+      exit 2
+    fi
+  done
+}
+
+# Same-directory temp file + rename (brief: "written by temporary file in
+# the same directory and rename"), so a reader never observes a partial
+# write — mktemp's default mode (0600) is tightened to 0644 by
+# finalize_record below, right before the rename makes it live.
+mktemp_record() {
+  mktemp "$(dirname "$RECORD")/.model-providers.XXXXXX"
+}
+
+finalize_record() {
+  chmod 644 "$1"
+  mv -f "$1" "$RECORD"
+}
+
+# Two install shapes exist for GATEWAY_LABEL: a LaunchAgent in the
+# operator's own gui/<uid> domain, or — on a Builder install — a LaunchDaemon
+# Shipwright places in the system domain. `launchctl print` against the
+# domain actually holding the job succeeds; against the other it fails
+# (e.g. "Bad request" when a per-user job is asked for in the system
+# domain), so probing system first and falling back to gui/<uid> finds
+# whichever domain holds the job without assuming the install shape.
+restart_gateway() {
+  case "$(uname -s)" in
+    Darwin)
+      if launchctl print "system/$GATEWAY_LABEL" >/dev/null 2>&1; then
+        _domain="system/$GATEWAY_LABEL"
+      else
+        _uid="$(id -u "$SUDO_USER")"
+        if launchctl print "gui/$_uid/$GATEWAY_LABEL" >/dev/null 2>&1; then
+          _domain="gui/$_uid/$GATEWAY_LABEL"
+        else
+          echo "model-provider: wrote the record. $GATEWAY_LABEL is not loaded — no restart needed."
+          return 0
+        fi
+      fi
+      if launchctl kickstart -k "$_domain"; then
+        echo "model-provider: restarted $_domain"
+      else
+        echo "model-provider: wrote the record, but could not restart $_domain (launchctl kickstart failed) — restart it yourself" >&2
+      fi
+      ;;
+    Linux)
+      # A system unit (no --user). Its own job definition ships
+      # enabled-by-default = false and refuses to start until the operator
+      # writes its secrets file, so `restart` would start a unit that is
+      # meant to stay stopped — `try-restart` only restarts a unit already
+      # running, and is a no-op (not a failure) on one that is not.
+      if systemctl try-restart "$GATEWAY_LABEL.service"; then
+        echo "model-provider: wrote the record; restarted $GATEWAY_LABEL.service if it was running"
+      else
+        echo "model-provider: wrote the record. $GATEWAY_LABEL.service is not loaded or not running — no restart needed."
+      fi
+      ;;
+    *)
+      echo "model-provider: wrote the record. Restart the gateway yourself — this platform is not recognized." >&2
+      ;;
+  esac
+}
+
+cmd_list() {
+  if [ -f "$RECORD" ] && [ -s "$RECORD" ]; then
+    cat "$RECORD"
+  else
+    echo "no provider enabled"
+  fi
+}
+
+cmd_enable() {
+  [ $# -ge 1 ] || usage
+  check_known_providers "$@"
+
+  _tmp="$(mktemp_record)"
+  if [ -f "$RECORD" ]; then
+    cat "$RECORD" > "$_tmp"
+  else
+    : > "$_tmp"
+  fi
+
+  _now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  for _p in "$@"; do
+    # Enabling a name already present (in the record, or already queued
+    # earlier in this same call) keeps its original line.
+    if awk -F'\t' -v p="$_p" '$1==p{found=1} END{exit !found}' "$_tmp"; then
+      continue
+    fi
+    printf '%s\t%s\t%s\n' "$_p" "$SUDO_USER" "$_now" >> "$_tmp"
+  done
+
+  finalize_record "$_tmp"
+  restart_gateway
+}
+
+cmd_disable() {
+  [ $# -ge 1 ] || usage
+  check_known_providers "$@"
+
+  _tmp="$(mktemp_record)"
+  if [ -f "$RECORD" ]; then
+    awk -F'\t' -v n="$#" '
+      BEGIN { for (i = 1; i <= n; i++) { remove[ARGV[i]] = 1; ARGV[i] = "" } }
+      { if (!($1 in remove)) print }
+    ' "$@" "$RECORD" > "$_tmp"
+  else
+    : > "$_tmp"
+  fi
+
+  finalize_record "$_tmp"
+  restart_gateway
+}
+
+[ $# -ge 1 ] || usage
+case "$1" in
+  enable)  shift; cmd_enable "$@" ;;
+  disable) shift; cmd_disable "$@" ;;
+  list)    shift; [ $# -eq 0 ] || usage; cmd_list ;;
+  *) usage ;;
+esac

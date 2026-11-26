@@ -1,4 +1,4 @@
-#!/usr/bin/env python3.11
+#!/usr/bin/env python3
 """push-gate-verify — proves, against the real engine clones on this machine,
 that the push content gate (`bin/push-content-gate`, installed as a pre-push
 hook by `bin/install-push-gate`) refuses a forbidden name and passes a clean
@@ -124,6 +124,10 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib" / "agent-platform"))
+
+import python_floor  # noqa: E402
+python_floor.ensure_floor("push-gate-verify", __file__)
+
 
 import publish_scan as PS  # noqa: E402
 

@@ -22,7 +22,9 @@ import Testing
 /// count, and once every pool thread is blocked, nothing scheduled on it
 /// can run — including the `.timeLimit` cancellation that needs a free pool
 /// thread to fire, which is why the job hung past every suite's own minutes-
-/// scale limit rather than failing under one.
+/// scale limit rather than failing under one. `KeelSocketServerTests`
+/// (CQ·688) joined this list later for the same reason: its own real
+/// `connect()`/`read()` calls on a test body are exactly this shape.
 ///
 /// Nesting each of those six suites here, rather than leaving them as
 /// top-level suites, is what serializes them AGAINST EACH OTHER: Swift

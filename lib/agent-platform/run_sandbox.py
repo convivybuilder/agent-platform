@@ -62,8 +62,15 @@ ORIENT_CONTROL = ".orient-control"
 # - `.ssh`: the operator's own SSH keys. A dispatched coder, run-c36c0559, read
 #   `~/.ssh/github_ed25519` and pushed its branch to GitHub as the operator on
 #   2026-10-19, after `agentctl publish` refused inside the run (CQ·506 step S8).
+# - `.local/state/convivy`: the pr-crews and run-crews records (merge-notice
+#   plan's S1, `lib/agent-platform/pr_crew_record.py`) that attribute a pull
+#   request, or a run, to the crew that opened or dispatched it. A dispatched
+#   run reading either record could forge the attribution a later merge notice
+#   is routed on; write is denied already, by omission from every dispatch's
+#   own `allowWrite` (no grant reaches this directory), so this adds the read
+#   side.
 DENIED_DIRS = (".orient-control", ".library", ".local/state/library", ".config/gh",
-              "Library/Keychains", ".ssh")
+              "Library/Keychains", ".ssh", ".local/state/convivy")
 
 # The operator's user-scope CLAUDE.md, under each home in `homes` below. A dispatched
 # run's claude excludes it via `claudeMdExcludes` (settings() key confirmed against the
@@ -267,6 +274,7 @@ def _project_slug(path: str) -> str:
 def read_allowlist(*, home: Path, worktree: Path, git_dir: "Path | None" = None,
                    linked: "Path | None" = None, run_dir: "Path | None" = None,
                    tool_session_marker: "Path | None" = None,
+                   extra_read_dirs: "Iterable[Path]" = (),
                    scratch_roots: "Iterable[Path]" = ()) -> "list[Path]":
     """Every path, besides the worktree's own ordinary reach, that a dispatched
     run's claude may read once its home is denied wholesale (epic E33 slice 2)
@@ -288,6 +296,26 @@ def read_allowlist(*, home: Path, worktree: Path, git_dir: "Path | None" = None,
     `tool_session_marker` is the marker FILE alone (CQ·138), never its own
     scratch directory's parent — see that constant's own comment for why the
     directory itself must never be granted.
+
+    `extra_read_dirs` (CQ·665 round 2, the VM rehearsal's second finding) names
+    directories, never individual files, for a caller that needs a run's claude
+    to read specific files under a directory it must not open wholesale —
+    `review_launch.main` passes `run_dir`'s own `inputs/` (holding `diff.patch`/
+    `pr.json`/`registry.json`) here rather than `run_dir` itself, because
+    `run_dir` also holds `claude/` (that session's own `CLAUDE_CONFIG_DIR`, the
+    same shape as the sign-in-bearing `.claude` `DENIED_HOME_FILES` already
+    names a credential path under for the ordinary dispatch path) — granting
+    the whole directory would reopen that path for this one too.
+
+    Round 1 of CQ·665's fix (#1187) passed the three files here individually,
+    and every real review still ended NO VERDICT: `claude -p` renders this same
+    list into `permissions.additionalDirectories` too, below, and that key
+    takes directories to widen the session's working-directory set — it never
+    makes an individual file readable the way `sandbox.filesystem.allowRead`
+    does. A path named here must be an existing directory, checked below,
+    because the failure mode that round 1 shipped (a file silently refused by
+    the Read tool, with no error at render time at all) is exactly what this
+    guards against. `()` (every other caller) adds nothing.
 
     `scratch_roots` is `settings()`'s own `scratch_allow_roots` — the same
     eval/review/ordinary branching its `allowWrite` already uses (an eval
@@ -318,6 +346,14 @@ def read_allowlist(*, home: Path, worktree: Path, git_dir: "Path | None" = None,
         paths.append(Path(run_dir))
     if tool_session_marker is not None:
         paths.append(Path(tool_session_marker))
+    for p in extra_read_dirs:
+        p = Path(p)
+        if not p.is_dir():
+            raise ValueError(
+                f"extra_read_dirs entry {p} is not a directory — "
+                f"permissions.additionalDirectories takes directories, not files "
+                f"(CQ·665 round 2); grant the containing directory instead")
+        paths.append(p)
     paths += [Path(p) for p in scratch_roots]
     return _unique(paths)
 
@@ -358,7 +394,7 @@ AUTO_MEMORY_DISABLED = {"autoMemoryEnabled": False}
 # coders and reviewers calling (their `tool_calls.jsonl`, 2026-08 to 2026-10). `Bash`
 # is unrestricted by this list; the sandbox confines it. `Read` covers reads anywhere;
 # the deny rules above still refuse the credential paths. The `mcp__` entries are whole
-# servers, which the run has today under `bypassPermissions`.
+# servers, which the run has today under `dontAsk`.
 #
 # NEVER THE WHOLE STORY FOR reviewer/security-reviewer (platform/specs/
 # reviewers-run-under-their-allow-list): a review-class dispatch's bare `Bash` grant is
@@ -1303,6 +1339,214 @@ def codex_permission_overrides(profile: str, home: Path, *, worktree: Path,
     return ["-c", f"permissions.{profile}.filesystem={{{table}}}"]
 
 
+# The `mkdtemp` prefix a Codex reviewer's own standalone review clone is named
+# with (`create_codex_review_clone`) — distinct from every other prefix in this
+# module for the same reason they are distinct from each other: a sibling
+# scratch directory must never be mistaken for this one by a glob.
+CODEX_REVIEW_CLONE_PREFIX = "agentctl-codex-review-clone-"
+
+
+def create_codex_review_clone(source: Path, commit: "str | None") -> Path:
+    """A standalone, self-contained clone of `source`'s repository, checked out
+    detached at `commit`, under the system temp root — outside the account
+    home.
+
+    Why: a Codex reviewer's own read-only permission profile denies the
+    account home wholesale and reopens only specific paths. `source` is
+    usually a LINKED worktree, whose `.git` file names a gitdir under the
+    primary checkout's own `.git/worktrees/<name>` — resolving that path's
+    real location means `lstat`-ing every ancestor up through the home, and a
+    live probe (codex-cli 0.161.0, 2026-11-23) found Codex's own sandbox
+    refuses `stat` on a denied ancestor the same way it refuses a read, so
+    git cannot even resolve the gitdir, whatever this profile reopens by
+    name. Cloning `source` to a fresh directory outside the home sidesteps
+    that walk entirely: nothing about the clone's own path crosses into a
+    denied directory, so `:root`="read" already covers it with no reopened
+    ancestor to deny-and-re-add.
+
+    `tempfile.mkdtemp`, mode 0700 (`mkdtemp`'s own default — owner-only),
+    under the resolved system temp root — the same shape
+    `create_eval_scratch_dir` already uses.
+
+    `git clone --no-local --no-hardlinks` into that directory: never
+    `--shared`, never an alternates file, never a hard link into the home,
+    never a shallow or partial-clone filter. The clone is a REAL, independent
+    copy of every object `source`'s repository holds (every branch and tag,
+    not only the one `commit` pins), so the reviewer's own `git merge-base`/
+    `git diff <base>...<head>` against the PR's base branch has whatever
+    history `source` itself holds, and nothing here ever needs to fetch an
+    object back from the home once the review's launch starts.
+
+    That default clone refspec (`+refs/heads/*:refs/remotes/origin/*`) maps
+    SOURCE's own local branches into the clone's `origin/*` — so the clone's
+    `origin/main` would otherwise be `source`'s local `main`, not the fresh
+    upstream `_ensure_commit_present`'s own `fetch_first` path fetches into
+    `source`'s own `refs/remotes/origin/main` before a review dispatch ever
+    reaches this function (`worktrees._ensure_commit_present`'s own
+    docstring). A linked worktree's local branch routinely lags that fetch by
+    days, so a reviewer's `git merge-base origin/main HEAD` in the clone
+    would silently diff against a stale base. Fixed up immediately after the
+    clone: a second fetch, over the same local transport, pulls `source`'s
+    actual `refs/remotes/origin/*` into the clone's own
+    `refs/remotes/origin/*` verbatim, `--prune` so a name the default refspec
+    invented above (when `source` has no real `origin/*` of its own) is
+    removed rather than left standing in as one.
+
+    `commit` is checked out detached once the clone completes, so the
+    clone's own working tree matches exactly what this dispatch was pinned
+    to review. `None` reaches here not only from a direct caller with no
+    commit to pin, but also from a real, unpinned review dispatch: a review
+    agent launched with neither `--review-sha` nor `--pr` only WARNS
+    (ARCH-184) and still proceeds, so `_run_codex_review_session` calls this
+    with `review_sha=None` in that case (`tests/test_codex_review_dispatch.py`'s
+    `test_no_recorded_review_sha_says_so_rather_than_reading_a_branch_head`
+    exercises exactly that path). Either way, `None` leaves the clone checked
+    out on whatever `source`'s own HEAD was at clone time.
+
+    Raises `OSError` (from `mkdtemp`) or `subprocess.CalledProcessError`
+    (from a failed clone, origin resync, or checkout) — the caller's job to
+    turn into an errored run, the same as any other launch failure in that
+    path. The partly-made clone directory is removed before either
+    propagates, so a failed call never leaves one behind for
+    `remove_codex_review_clone` to find later."""
+    root = os.path.realpath(tempfile.gettempdir())
+    dest = Path(tempfile.mkdtemp(prefix=CODEX_REVIEW_CLONE_PREFIX, dir=root))
+    try:
+        subprocess.run(["git", "clone", "--no-local", "--no-hardlinks", "-q", "--",
+                        str(source), str(dest)],
+                       check=True, capture_output=True, text=True)
+        subprocess.run(["git", "-C", str(dest), "fetch", "--prune", "--no-tags", "-q",
+                        "origin", "+refs/remotes/origin/*:refs/remotes/origin/*"],
+                       check=True, capture_output=True, text=True)
+        if commit:
+            subprocess.run(["git", "-C", str(dest), "checkout", "--quiet", "--detach", commit],
+                           check=True, capture_output=True, text=True)
+    except subprocess.CalledProcessError:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise
+    return dest
+
+
+def remove_codex_review_clone(clone_dir: Path) -> None:
+    """Removes `clone_dir` (a `create_codex_review_clone` directory) on every
+    exit path of a Codex reviewer's own launch — a thin wrapper so the
+    dispatcher's own `finally` reads as removing a named resource rather than
+    an inlined `shutil.rmtree`, and so a test can stub creation and removal
+    together without reaching into `shutil` itself."""
+    shutil.rmtree(clone_dir, ignore_errors=True)
+
+
+# Pinned by absolute path, never the bare name `codex_git_path_prefix` and
+# `create_codex_review_git_path_dir` used to run — the same class of bug
+# `kb_audit.py`'s module docstring documents and fixes for `/usr/bin/git`/
+# `/usr/bin/ssh-keygen`: the dispatcher's own inherited PATH puts
+# operator-writable directories (`~/.local/bin`, `/opt/homebrew/bin`) ahead
+# of `/usr/bin`, so a bare `xcode-select` resolves through whichever one of
+# those a planted binary of that name sits in first.
+XCODE_SELECT = "/usr/bin/xcode-select"
+
+
+def _resolve_xcode_select_usr_bin() -> "Path | None":
+    """The active developer directory's own `usr/bin`, resolved fresh via
+    `XCODE_SELECT -p`, run outside any sandbox by the dispatcher itself, right
+    before a Codex launch — never cached, since a later `xcode-select
+    --switch` changes which directory this call resolves. Run under an
+    environment built from nothing rather than this process's own inherited
+    one, so neither a hostile inherited PATH (this function pins
+    `XCODE_SELECT`'s own absolute path, but a child `xcode-select` itself
+    launches could still read one) nor an inherited `DEVELOPER_DIR` — which
+    `xcode-select -p` itself honours, and which `codex_probe.ENV_ALLOW`
+    deliberately keeps off a Codex launch's own environment — can steer which
+    directory this resolves. `None` on any failure (no `xcode-select` on
+    this platform, a non-zero exit, empty output, or a timeout)."""
+    try:
+        result = subprocess.run([XCODE_SELECT, "-p"], capture_output=True, text=True,
+                                timeout=10, stdin=subprocess.DEVNULL,
+                                env={"PATH": "/usr/bin:/bin"})
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    dev_dir = result.stdout.strip()
+    if not dev_dir:
+        return None
+    return Path(dev_dir) / "usr" / "bin"
+
+
+def codex_git_path_prefix() -> "str | None":
+    """The active developer directory's own `usr/bin` (`_resolve_xcode_select_
+    usr_bin`). `None` on any resolution failure or when no `git` sits under
+    the resolved directory's own `usr/bin`; the caller's job is to leave that
+    launch's PATH unchanged and log once, never to refuse the launch over it
+    (CQ·728) — see `codex_probe.probe_env`'s own fallback, the one caller.
+
+    Fixes a Codex reviewer launch's own git invocations (shadow-reviewer
+    run-58efd4b0, 2026-11-24, PR 1269): `git` on a Codex launch's PATH
+    resolves to `/usr/bin/git`, the Command Line Tools' own `xcrun` dispatch
+    stub (`otool -L /usr/bin/git` confirms it links `libxcselect.dylib`; see
+    `kb_audit.py`'s module docstring for the same stub measured against a
+    different threat model). Every git invocation through that stub failed
+    inside the Codex read-only sandbox: the stub's own `confstr
+    (_CS_DARWIN_USER_TEMP_DIR)` lookup failed, `xcrun` fell back to `/tmp` for
+    its own cache file, and the sandbox profile refused that write before the
+    stub ever reached the real binary. `<developer dir>/usr/bin/git` needs no
+    `xcrun` dispatch at all, so prepending it to PATH is the fix."""
+    usr_bin = _resolve_xcode_select_usr_bin()
+    if usr_bin is None:
+        return None
+    if not (usr_bin / "git").is_file():
+        return None
+    return str(usr_bin)
+
+
+# The `mkdtemp` prefix a Codex reviewer's own per-launch git-only PATH entry is
+# named with — distinct from `CODEX_REVIEW_CLONE_PREFIX` above for the same
+# reason that one is distinct from every other prefix in this module: a
+# sibling scratch directory must never be mistaken for this one by a glob.
+CODEX_REVIEW_GIT_PATH_DIR_PREFIX = "agentctl-codex-review-git-path-"
+
+
+def create_codex_review_git_path_dir() -> "Path | None":
+    """A directory, made fresh under the same system temp root
+    `create_codex_review_clone` clones into, holding exactly one entry: a
+    symlink named `git`, pointing at the resolved developer directory's own
+    `usr/bin/git` (`_resolve_xcode_select_usr_bin`). Prepending ONLY this
+    directory to a Codex reviewer launch's PATH, rather than the whole
+    resolved `usr/bin` `codex_git_path_prefix` returns, keeps that
+    directory's own `python3`/`make`/`swift`/`codesign`/`ld`/etc from moving
+    ahead of `/usr/bin` for a reviewer too — a wider change than the git-only
+    failure (CQ·728) needs (reviewer, round 1).
+
+    `None` when resolution fails or no `git` sits under the resolved
+    directory, the same fail-open contract `codex_git_path_prefix` keeps;
+    nothing is created on disk in that case, and the caller's job is to leave
+    that launch's PATH unchanged. Paired with
+    `remove_codex_review_git_path_dir`, which removes exactly the directory
+    this returns — call it on every exit path of the launch this was made
+    for, success or failure alike, the same contract `create_codex_review_
+    clone`/`remove_codex_review_clone` keep for the clone directory beside
+    it."""
+    usr_bin = _resolve_xcode_select_usr_bin()
+    if usr_bin is None:
+        return None
+    git_bin = usr_bin / "git"
+    if not git_bin.is_file():
+        return None
+    root = os.path.realpath(tempfile.gettempdir())
+    path_dir = Path(tempfile.mkdtemp(prefix=CODEX_REVIEW_GIT_PATH_DIR_PREFIX, dir=root))
+    (path_dir / "git").symlink_to(git_bin)
+    return path_dir
+
+
+def remove_codex_review_git_path_dir(path_dir: "Path | None") -> None:
+    """Removes `path_dir` (a `create_codex_review_git_path_dir` directory), if
+    any — mirrors `remove_codex_review_clone`'s own no-op-safe contract so the
+    dispatcher's own `finally` can call both unconditionally, whether or not
+    resolution produced a directory to remove."""
+    if path_dir is not None:
+        shutil.rmtree(path_dir, ignore_errors=True)
+
+
 def _rule_path(path: Path) -> str:
     # Permission rules take `//` for an absolute path (docs: "Read and Edit rules").
     return "//" + str(path).lstrip("/")
@@ -1476,6 +1720,7 @@ def settings(*, home: Path, worktree: Path, runs_root: Path | None = None,
              draft_dir: Path | None = None,
              trial: bool = False,
              run_dir: Path | None = None,
+             extra_read_dirs: "Iterable[Path]" = (),
              web_tools: "tuple[str, ...]" = ()) -> dict:
     """The sandbox and permission settings for one run.
 
@@ -1502,6 +1747,12 @@ def settings(*, home: Path, worktree: Path, runs_root: Path | None = None,
     dispatch's own tool shells need, and `trial`'s whole point is that nothing
     about this dispatch, its own run directory included, is more readable than
     before this parameter existed.
+
+    `extra_read_dirs` (CQ·665 round 2) forwards to `read_allowlist`'s own
+    parameter of the same name — see its docstring for why a caller with a
+    directory to grant inside a run directory it must not open wholesale
+    (`review_launch.main`'s own `run_dir / "inputs"`) passes it here rather
+    than through `run_dir`.
 
     `review_allowed` (platform/specs/reviewers-run-under-their-allow-list) is the
     resolved `tool_policy.resolve(...).allowed` tuple for a `reviewer`/`security-reviewer`/
@@ -1901,7 +2152,8 @@ def settings(*, home: Path, worktree: Path, runs_root: Path | None = None,
     allow_read_list = read_allowlist(
         home=home, worktree=worktree, git_dir=git_dir, linked=linked,
         run_dir=(run_dir if not trial else None),
-        tool_session_marker=tool_session_marker, scratch_roots=scratch_allow_roots)
+        tool_session_marker=tool_session_marker, extra_read_dirs=extra_read_dirs,
+        scratch_roots=scratch_allow_roots)
     # The incident fix itself: a review-class dispatch's whole `permissions.allow`
     # base is its OWN resolved policy, not `TOOL_ALLOW` — see `review_allowed`'s own
     # docstring for why. `ToolSearch` is added on top regardless of what the policy
@@ -2026,13 +2278,15 @@ def settings_json(*, home: Path, worktree: Path, runs_root: Path | None = None,
                   draft_dir: Path | None = None,
                   trial: bool = False,
                   run_dir: Path | None = None,
+                  extra_read_dirs: "Iterable[Path]" = (),
                   web_tools: "tuple[str, ...]" = ()) -> str:
     return json.dumps(settings(home=home, worktree=worktree, runs_root=runs_root, git_dir=git_dir,
                                exclude_user_claude_md=exclude_user_claude_md,
                                eval_scratch_dir=eval_scratch_dir,
                                tool_session_marker=tool_session_marker, repo=repo,
                                review_allowed=review_allowed, draft_dir=draft_dir,
-                               trial=trial, run_dir=run_dir, web_tools=web_tools),
+                               trial=trial, run_dir=run_dir, extra_read_dirs=extra_read_dirs,
+                               web_tools=web_tools),
                       sort_keys=True, separators=(",", ":"))
 
 

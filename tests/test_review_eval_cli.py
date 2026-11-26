@@ -18,6 +18,8 @@ from pathlib import Path
 
 import pytest
 
+from mint_token_lifecycle import RevocationLedger
+
 
 def _git(repo: Path, *args: str) -> None:
     subprocess.run(
@@ -61,7 +63,17 @@ def test_estimate_prices_from_the_real_gateway_config(review_eval_cli, tmp_path,
     assert "$0.00" not in out.splitlines()[0]  # non-trivial corpus prices non-zero
 
 
-def test_replay_run_on_an_empty_corpus_dispatches_nothing(review_eval_cli, tmp_path, capsys):
+def test_replay_run_on_an_empty_corpus_dispatches_nothing(
+        review_eval_cli, tmp_path, capsys, monkeypatch):
+    # deepseek must be enabled for this corpus-emptiness test to isolate what
+    # it means to test (CQ·669, E34): with no model-providers record, an
+    # explicit --models deepseek is refused before dispatch (see
+    # test_replay_run_refuses_an_explicitly_requested_disabled_model_arm
+    # below), which would otherwise mask the "nothing to dispatch" behaviour
+    # this test actually pins.
+    record = tmp_path / "model-providers"
+    record.write_text("deepseek\tprobe-operator\t2026-11-10T05:22:11Z\n")
+    monkeypatch.setattr(review_eval_cli.MP, "_RECORD_PATH", record)
     corpus = tmp_path / "corpus.json"
     corpus.write_text(json.dumps({"confirmed": [], "clean": [], "seed": 0}))
     results_dir = tmp_path / "results"
@@ -79,6 +91,48 @@ def test_replay_run_rejects_an_unknown_model_arm(review_eval_cli, tmp_path, caps
                                "--results-dir", str(tmp_path / "results")])
     assert rc == 2
     assert "unknown model arm" in capsys.readouterr().err
+
+
+def test_replay_run_refuses_an_explicitly_requested_disabled_model_arm(
+        review_eval_cli, tmp_path, capsys, monkeypatch):
+    """CQ·669 (E34): naming a disabled provider's model with --models is a
+    request for exactly that model, so it is refused outright rather than
+    silently skipped — and nothing is dispatched (RER.run_batch is stubbed
+    to prove it is never called)."""
+    monkeypatch.setattr(review_eval_cli.MP, "_RECORD_PATH", tmp_path / "no-such-record")
+    calls = []
+    monkeypatch.setattr(review_eval_cli.RER, "run_batch",
+                        lambda *a, **k: calls.append((a, k)))
+    corpus = tmp_path / "corpus.json"
+    corpus.write_text(json.dumps({"confirmed": [], "clean": [], "seed": 0}))
+    rc = review_eval_cli.main(["replay", "run", "--corpus", str(corpus),
+                               "--models", "deepseek",
+                               "--results-dir", str(tmp_path / "results")])
+    assert rc == 2
+    assert calls == []
+    err = capsys.readouterr().err
+    assert "deepseek" in err and "provider deepseek" in err
+
+
+def test_replay_run_default_skips_a_disabled_gateway_arm_with_a_note(
+        review_eval_cli, tmp_path, capsys, monkeypatch):
+    """CQ·669 (E34): a default run (no --models) replays every STANDARD_ARMS
+    entry; one disabled gateway provider is skipped with a note rather than
+    refusing the whole replay, so the other arms still run."""
+    monkeypatch.setattr(review_eval_cli.MP, "_RECORD_PATH", tmp_path / "no-such-record")
+    seen_arms = []
+    monkeypatch.setattr(review_eval_cli.RER, "run_batch",
+                        lambda entries, arms, **k: seen_arms.extend(arms))
+    corpus = tmp_path / "corpus.json"
+    corpus.write_text(json.dumps({"confirmed": [], "clean": [], "seed": 0}))
+    rc = review_eval_cli.main(["replay", "run", "--corpus", str(corpus),
+                               "--results-dir", str(tmp_path / "results")])
+    assert rc == 0
+    seen_keys = {arm.key for arm in seen_arms}
+    assert "deepseek" not in seen_keys  # the disabled gateway arm is skipped
+    assert "haiku" in seen_keys  # an Anthropic arm still runs
+    err = capsys.readouterr().err
+    assert "skipping arm deepseek" in err
 
 
 def test_score_combines_confirmed_and_clean_into_a_total(
@@ -274,28 +328,31 @@ def test_merged_head_via_gh_threads_the_minted_tokens_env_into_the_gh_call(
     """Drives the real `GA.read_token_pool` (only `GA.installed_app` and
     `GA.mint_token` are stubbed — `GA.gh_env` runs for real): the minted
     token lands in `GH_TOKEN`, and `GH_CONFIG_DIR` is an empty, throwaway
-    directory, on the `gh pr view` call."""
-    from contextlib import contextmanager
+    directory, on the `gh pr view` call.
 
+    The stubbed `mint_token` revokes its token the instant the `with` block
+    that yielded it exits; `fake_run` asserts the token it was handed is
+    still live, catching a `gh` call that ran after that block had already
+    closed (PR #1254's `publish_scan` shape)."""
     monkeypatch.setattr(
         review_eval_cli.GA, "installed_app",
         lambda: review_eval_cli.GA.InstalledApp(
             app_id="1", key_path=Path("/dev/null"), slug=None))
 
-    @contextmanager
-    def fake_mint_token(repo_slug, verb, *, key_path, app_id,
-                        label="the install's GitHub App", opener=None):
+    ledger = RevocationLedger()
+
+    def _check(repo_slug, verb):
         assert repo_slug == "convivy/widget"
         assert verb == "read"
-        yield "ghs_minted_token"
-
-    monkeypatch.setattr(review_eval_cli.GA, "mint_token", fake_mint_token)
+    monkeypatch.setattr(review_eval_cli.GA, "mint_token",
+                        ledger.mint_token_stub(token="ghs_minted_token", check=_check))
 
     captured = []
 
     def fake_run(argv, **kwargs):
         env = kwargs.get("env")
         assert env["GH_TOKEN"] == "ghs_minted_token"
+        ledger.assert_live(env["GH_TOKEN"])
         config_dir = Path(env["GH_CONFIG_DIR"])
         assert config_dir.is_dir()
         assert list(config_dir.iterdir()) == []

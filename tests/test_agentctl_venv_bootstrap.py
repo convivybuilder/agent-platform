@@ -1,10 +1,9 @@
 """Each `kb` subcommand re-executes under its venv ONCE, as its own first
 action, before anything reads stdin, takes the write lock, or journals a row.
 
-`bin/agentctl`'s shebang is `#!/usr/bin/env python3.11`, which on a clean Linux
-install resolves to the system interpreter — no PyYAML, no cryptography.
-`cmd_kb_sync` and `cmd_kb_propose` need `yaml` (`_kb_indexer`); `cmd_kb_apply`
-needs both (`_kb_indexer` and, for `--provenance person`, `deck_signature`).
+`bin/agentctl`'s shebang is `#!/usr/bin/env python3`, which on a clean Linux
+install resolves to the system interpreter — no PyYAML. `cmd_kb_sync`,
+`cmd_kb_propose` and `cmd_kb_apply` all need `yaml` (`_kb_indexer`).
 
 Round 1 called `venv_bootstrap.ensure` lazily, deep inside `_kb_indexer`,
 `_kb_propose_refusal` and `_kb_person_from_stdin`, wherever each subcommand's
@@ -45,7 +44,7 @@ LIB = str(REPO / "lib" / "agent-platform")
 KB_SUBCOMMANDS = [
     ("cmd_kb_sync", ("yaml",)),
     ("cmd_kb_propose", ("yaml",)),
-    ("cmd_kb_apply", ("yaml", "cryptography")),
+    ("cmd_kb_apply", ("yaml",)),
 ]
 
 
@@ -122,15 +121,15 @@ print("prefix=" + sys.prefix)
 
 
 def _make_bare_venv(path: Path) -> Path:
-    """A fresh, isolated venv: no pip, no system site-packages, so it has
-    neither `yaml` nor `cryptography` regardless of what runs pytest."""
+    """A fresh, isolated venv: no pip, no system site-packages, so it has no
+    `yaml` regardless of what runs pytest."""
     venv.EnvBuilder(with_pip=False, symlinks=True).create(path)
     return path
 
 
 def _make_serving_venv(path: Path) -> Path:
     """A venv that inherits whatever runs pytest's own site-packages — real
-    `yaml`/`cryptography`, since agentctl's own tests already need both."""
+    `yaml`, since agentctl's own tests already need it."""
     venv.EnvBuilder(with_pip=False, symlinks=True, system_site_packages=True).create(path)
     return path
 
@@ -178,7 +177,7 @@ def test_kb_subcommand_refuses_clearly_with_no_venv(funcname, requires, tmp_path
 
 
 @pytest.mark.parametrize("funcname,requires", [
-    ("cmd_kb_apply", ("yaml", "cryptography")),
+    ("cmd_kb_apply", ("yaml",)),
     ("cmd_kb_propose", ("yaml",)),
 ])
 def test_kb_subcommand_reexecs_before_touching_its_args(funcname, requires, tmp_path, bare_python):
@@ -186,7 +185,7 @@ def test_kb_subcommand_reexecs_before_touching_its_args(funcname, requires, tmp_
     these subcommands touch `args` in their very next line (`_kb_holder
     (args.holder)`), so the only way to reach that `None`-shaped
     `AttributeError` — rather than a `ModuleNotFoundError` three frames into a
-    lazy `import yaml`/`import cryptography` — is for `ensure` to have already
+    lazy `import yaml` — is for `ensure` to have already
     re-exec'd into a fit interpreter first. `cmd_kb_sync` is covered separately
     below: it does not touch `args` until well after the point this test
     checks, so `args=None` alone would not distinguish the two orderings for
@@ -256,7 +255,8 @@ mod.cmd_kb_sync(None)
 # untruncated stdin payload once its caller bootstraps first — the actual
 # mechanism of the bug this PR fixes — is `test_kb_apply.py`'s
 # `test_kb_apply_bootstraps_before_reading_stdin_for_person_provenance`. It
-# drives the real `cmd_kb_apply`, with a real Deck signature, and asserts on
+# drives the real `cmd_kb_apply`, with a real JSON-object signed-save proof,
+# and asserts on
 # call ORDER rather than on a forced re-exec: a subprocess test that
 # bootstraps the interpreter itself before calling `_kb_person_from_stdin`
 # would pass on `agentctl` before this fix too, since by the time it called

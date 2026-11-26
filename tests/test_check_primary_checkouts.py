@@ -1383,14 +1383,16 @@ def test_the_autoupdate_script_pulls_when_the_check_cannot_RUN(cpc, tmp_path):
 
 def test_the_autoupdate_plist_carries_the_path_its_check_needs(cpc):
     """The script's own paths are absolute; the check it calls is
-    `#!/usr/bin/env python3.11`, and launchd's thin PATH has no /opt/homebrew
-    (ARCH-086). Without this key the guard cannot execute under launchd at all —
-    which review did not catch, because the check is a second hop."""
+    `#!/usr/bin/env python3`, and launchd's thin PATH has no /opt/homebrew
+    (ARCH-086) — the Homebrew python3 that satisfies bin/'s sys.version_info
+    floor lives there, not the system one. Without this key the guard cannot
+    execute under launchd at all — which review did not catch, because the
+    check is a second hop."""
     import plistlib
     d = plistlib.loads((REPO / "launchd" /
                         "com.convivy.primary-checkout-autoupdate.plist").read_bytes())
     path = d["EnvironmentVariables"]["PATH"]
-    assert "/opt/homebrew/bin" in path, "python3.11 lives here"
+    assert "/opt/homebrew/bin" in path, "the python3 that satisfies bin/'s version floor lives here"
     # Templated: install.sh renders __HOME__ to the installing user's $HOME.
     assert "__HOME__/.local/bin" in path, "the check itself lives here"
 

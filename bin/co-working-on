@@ -1,4 +1,4 @@
-#!/usr/bin/env python3.11
+#!/usr/bin/env python3
 """co-working-on — tell Deck's cockpit what this session is doing right now.
 
 Deck's cockpit lists "what we are working on now, populated by the co" as the
@@ -52,6 +52,10 @@ import time
 # since both names bind the one `subprocess` module object.
 import subprocess  # noqa: F401
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib" / "agent-platform"))
+import python_floor  # noqa: E402
+python_floor.ensure_floor("co-working-on", __file__)
 
 # Prefer this checkout's own lib over the installed farm (bin/knowledge-watcher's
 # shape) — a Builder deploy area has bin/ and lib/agent-platform/ together but no

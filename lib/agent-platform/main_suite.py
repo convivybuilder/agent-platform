@@ -20,16 +20,35 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import xml.etree.ElementTree as ET
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
 import git_refs
+import github_app as GA
 import projects
 import registry as R
 from signal_client import post_alert, sanitise, sanitise_body
+
+# Matches the `git@github.com:owner/repo.git` form `_product_configs()` builds
+# (also the https/ssh:// forms, for good measure), capturing `owner/repo` — the
+# same shape `worktrees._GITHUB_REMOTE_RE` and `bin/agentctl`'s
+# `_GITHUB_REMOTE_RE` already parse (E10 S10a, platform/specs/github-
+# credential-seam).
+_GITHUB_REMOTE_RE = re.compile(
+    r"^(?:https://|ssh://git@|git@)github\.com[:/](?P<slug>[^/]+/[^/]+?)(?:\.git)?/?$",
+    re.IGNORECASE)
+
+
+def _github_slug_from_remote(remote_url: str) -> str | None:
+    """`owner/repo` for `remote_url`, or None when it isn't a github.com
+    HTTPS/SSH form `_GITHUB_REMOTE_RE` matches."""
+    m = _GITHUB_REMOTE_RE.match(remote_url.strip())
+    return m.group("slug") if m else None
 
 STATE_DIR = Path.home() / ".local" / "state" / "main-suite"
 
@@ -93,6 +112,45 @@ def _product_configs() -> dict[str, dict]:
     return configs
 
 
+@contextmanager
+def _github_fetch_env(remote_url: str):
+    """Yield the environment for one `git` subprocess against `remote_url`.
+
+    For a non-github.com `remote_url` (every local test fixture), yields
+    `None` — unchanged behaviour, inheriting this process's own environment.
+
+    For a github.com `remote_url`, yields this process's own environment
+    plus a minted convivy-bosun read token's `GIT_CONFIG_*` pairs (E10 S10a,
+    platform/specs/github-credential-seam), so that neither
+    `reset_to_origin_main`'s fetch nor `ensure_checkout`'s clone ever falls
+    back to this process's own ambient ssh key or `gh` login on a failed
+    mint. The one function both call, so the two call sites can never drift
+    onto two shapes of the same token wiring.
+
+    A failed mint raises RuntimeError before the caller's git subprocess
+    ever runs — the same exception class this module's callers (`run_one`)
+    already treat as a harness error for any other failed fetch or
+    checkout.
+    """
+    slug = _github_slug_from_remote(remote_url)
+    if slug is None:
+        yield None
+        return
+    try:
+        app = GA.installed_app()
+        with GA.mint_token(slug, "read", key_path=app.key_path, app_id=app.app_id) as token:
+            env = GA.strip_git_trace_env(dict(os.environ))
+            pairs = GA.run_git_config_pairs(token, slug)
+            for offset, (key, value) in enumerate(pairs):
+                env[f"GIT_CONFIG_KEY_{offset}"] = key
+                env[f"GIT_CONFIG_VALUE_{offset}"] = value
+            env["GIT_CONFIG_COUNT"] = str(len(pairs))
+            yield env
+    except GA.Unreadable as e:
+        raise RuntimeError(
+            f"cannot mint a read-only GitHub token for {slug} ({e})") from e
+
+
 def ensure_checkout(checkout_dir: Path, remote_url: str) -> None:
     """Create a dedicated clone of the product if it does not already exist.
 
@@ -101,29 +159,47 @@ def ensure_checkout(checkout_dir: Path, remote_url: str) -> None:
     <root> (so never discovered as a primary). A git worktree on `main`
     would conflict with the primary checkout's branch; a standalone clone has
     no branch contention.
+
+    The clone authenticates with a minted convivy-bosun read token for a
+    github.com `remote_url`, via `_github_fetch_env` — the same helper
+    `reset_to_origin_main` uses, so a missing checkout can be (re-)created
+    without the operator's own ssh key. The token rides only in the one
+    clone subprocess's environment; the clone's stored `origin` stays
+    `remote_url` as given.
     """
     if checkout_dir.exists():
         return
     checkout_dir.parent.mkdir(parents=True, exist_ok=True)
-    cp = subprocess.run(
-        ["git", "clone", remote_url, str(checkout_dir)],
-        capture_output=True, text=True,
-    )
+    with _github_fetch_env(remote_url) as env:
+        cp = subprocess.run(
+            ["git", "clone", remote_url, str(checkout_dir)],
+            capture_output=True, text=True, env=env,
+        )
     if cp.returncode != 0:
         raise RuntimeError(f"git clone failed: {cp.stderr.strip()}")
 
 
-def reset_to_origin_main(checkout_dir: Path) -> str:
+def reset_to_origin_main(checkout_dir: Path, remote_url: str) -> str:
     """Fetch origin/main and hard-reset to it. Returns the resolved 40-char SHA.
 
     Hard-resetting before each run prevents any state from a previous run
     (a leftover .coverage, a modified file, a failed migration) from leaking
     into the current run.
+
+    The fetch authenticates with a minted convivy-bosun read token when
+    `remote_url` (the same string `_product_configs()` built) names a
+    github.com remote, via `_github_fetch_env` (E10 S10a, platform/specs/
+    github-credential-seam) — never falling back to this process's own
+    ambient ssh key or `gh` login on a failed mint. A failed mint is raised
+    as RuntimeError, the same exception class this function's caller
+    (`run_one`) already treats as a harness error for any other failed
+    fetch.
     """
-    subprocess.run(
-        ["git", "fetch", "origin", "main"],
-        cwd=str(checkout_dir), capture_output=True, check=True,
-    )
+    with _github_fetch_env(remote_url) as fetch_env:
+        subprocess.run(
+            ["git", "fetch", "origin", "main"],
+            cwd=str(checkout_dir), capture_output=True, check=True, env=fetch_env,
+        )
     # The suite runs whatever this commit holds, so the ref is resolved exactly
     # (git_refs) and a missing one refuses rather than resetting to a tag.
     main_sha = git_refs.origin_main_sha(checkout_dir)
@@ -392,7 +468,7 @@ def run_one(
         return 2
 
     try:
-        sha = reset_to_origin_main(checkout_dir)
+        sha = reset_to_origin_main(checkout_dir, remote_url)
     except (subprocess.CalledProcessError, RuntimeError) as e:
         _log(f"HARNESS ERROR: could not reset to origin/main: {e}", run_log)
         _emit_harness_alert(slug, f"could not reset to origin/main: {e}", run_log)

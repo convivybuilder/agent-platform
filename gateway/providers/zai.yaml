@@ -1,0 +1,23 @@
+# Z.ai model groups (CQ·670 / E34). Z.ai is disabled on a fresh install
+# (steward ruling, 2026-10-23) — this fragment is merged into the gateway's
+# active configuration by gateway/render_config.py only when the operator has
+# enabled the `zai` provider. See gateway/README.md.
+
+model_list:
+  - model_name: glm
+    # Z.ai GLM-5.2 (coding-optimized, 1M context, MoE). Trial model for the
+    # `bug-fixer` agent (ARCH-201, replacing deepseek there; watch via the
+    # scorecard). LiteLLM 1.86.2 has a native `zai/` provider (base
+    # https://api.z.ai/api/paas/v4, env ZAI_API_KEY) that preserves cache_control,
+    # so prompt caching works on the adapter path.
+    litellm_params:
+      model: zai/glm-5.2
+      api_key: "os.environ/ZAI_API_KEY"
+    # Pin pricing — glm-5.2 is absent from the installed LiteLLM map (only glm-5 /
+    # glm-4.7 are mapped) → completion_cost() → usd:0. Source: Z.ai published
+    # GLM-5.2 rates (z.ai, June 2026): input cache-miss $1.40/M, cache-hit $0.26/M,
+    # output $4.40/M. Cache-read tier pinned (cache-read-dominated agent loops).
+    model_info:
+      input_cost_per_token: 0.0000014
+      cache_read_input_token_cost: 0.00000026
+      output_cost_per_token: 0.0000044

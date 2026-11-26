@@ -76,10 +76,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shlex
 import shutil
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -334,16 +336,40 @@ REVIEWER_ROLE_ENV = "AGENTCTL_CODEX_REVIEWER"
 # command the model's shell runs.
 PROBE_ROLE_ENV = "AGENTCTL_CODEX_PROBE"
 
+# `probe_env`'s own default for `git_path_dir` — distinct from `None`, which means
+# "a caller resolved one and it failed", so a caller that gives no opinion at all
+# (`cmd_codex_probe`'s call) gets the old whole-`usr/bin` fallback, while a caller
+# that resolved a narrower directory and got `None` back (`_run_codex_review_
+# session`'s call, on a failed `RS.create_codex_review_git_path_dir()`) gets the
+# fail-open "leave PATH unchanged" behaviour instead, never the broader fallback.
+_NO_GIT_PATH_DIR = object()
+
 
 def probe_env(base: dict, home: Path, denial_log: Path | None = None, *,
-              is_probe: bool = False) -> dict:
+              is_probe: bool = False, git_path_dir: "Path | None" = _NO_GIT_PATH_DIR) -> dict:
     """The child's environment: an allowlist. AGENTCTL_RUN_ID is what arms
     block-pr-merge.sh's push-to-main branch (it only binds a dispatched run), and the
     probe's third attempt is exactly that branch. `denial_log` is the file the shim
     records its denials to; it lives outside the run's workdir. `is_probe` sets
     PROBE_ROLE_ENV; only `cmd_codex_probe` passes True — every other caller (the
     dispatched-reviewer launch) leaves it False, so only agentctl's own probe command
-    can mark a launch as the probe."""
+    can mark a launch as the probe.
+
+    PATH gets a directory prepended, when one resolves (CQ·728): plain PATH lookup
+    otherwise resolves `git` to `/usr/bin/git`, the Command Line Tools' own `xcrun`
+    dispatch stub, whose cache write the Codex read-only sandbox refuses — see
+    `RS.codex_git_path_prefix`'s own docstring for the occurrence and the mechanism.
+    Leaving `git_path_dir` at its own default falls back to `RS.codex_git_path_
+    prefix()`'s own resolution, prepending the whole resolved `usr/bin` —
+    `cmd_codex_probe`'s own call, which has no review clone to tie a narrower
+    directory's own lifecycle to. A caller that gives `git_path_dir` explicitly (the
+    dispatched-reviewer launch, the only one that does) gets no fallback: a real
+    directory (`RS.create_codex_review_git_path_dir()`'s own return — one holding
+    only a `git` symlink, so PATH gains just `git` ahead of `/usr/bin`, not that
+    directory's other binaries — reviewer, round 1) is prepended as-is, and `None`
+    (that same resolution having failed) leaves PATH exactly as `base` gave it. A
+    failed resolution, either route, logs one line to stderr; it never refuses this
+    launch."""
     env = {k: v for k, v in base.items()
            if k in ENV_ALLOW or k.startswith(ENV_ALLOW_PREFIX)}
     env["CODEX_HOME"] = str(home)
@@ -353,6 +379,15 @@ def probe_env(base: dict, home: Path, denial_log: Path | None = None, *,
         env[DENIAL_LOG_ENV] = str(denial_log)
     if is_probe:
         env[PROBE_ROLE_ENV] = "1"
+    if git_path_dir is _NO_GIT_PATH_DIR:
+        git_path_dir = RS.codex_git_path_prefix()
+    if git_path_dir is not None:
+        env["PATH"] = str(git_path_dir) + os.pathsep + env.get("PATH", os.defpath)
+    else:
+        print("codex_probe: could not resolve the active developer directory's "
+              "usr/bin via `xcode-select -p`; leaving PATH unchanged for this "
+              "launch (git may resolve to the /usr/bin xcrun dispatch stub)",
+              file=sys.stderr)
     return env
 
 

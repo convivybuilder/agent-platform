@@ -16,11 +16,18 @@
 #      `git archive` (rule 7: an untracked or gitignored file, a credential
 #      included, is invisible to the commit object `git archive` reads).
 #   2. Extracts a COPY of bin/bosun-server and the lib/agent-platform/
-#      modules its import closure reaches (bosun_registration, bosun_authz,
-#      builder_root, vault_plane, forwarding_transport — E12-2 slice S5c:
-#      vault_plane's sessions-only transport switch) plus requirements.txt,
-#      into
-#      ~/.local/deploy/bosun-server/ (rule 2: a copy, never a symlink).
+#      modules its import closure reaches, plus requirements.txt, into
+#      ~/.local/deploy/bosun-server/ (rule 2: a copy, never a symlink). The
+#      closure is COMPUTED at install time via `ast`, from the archived
+#      tree, never named by hand: a hand-kept list silently stops matching
+#      the code the moment any module it names gains a new import of its
+#      own — which is exactly what put bosun_merge_reconcile (and its own
+#      closure: github_app, issue_client, operator_config, projects,
+#      signal_client, crew_key) out of the list this installer carried
+#      until 2026-11-09, when a redeploy from main crashed the server at
+#      startup with "ModuleNotFoundError: No module named
+#      'bosun_merge_reconcile'" and launchd kept respawning it until a
+#      rollback.
 #   3. Builds a fresh venv inside that same deploy area and installs this
 #      repo's pinned requirements.txt into it (rule 4: the interpreter and
 #      its one third-party dependency, `cryptography`, travel with the code
@@ -212,31 +219,97 @@ say "Installing bosun-server from $REF ($SHA) in $REPO"
 # --- stage the release in a sibling dir, never in place ---------------------
 mkdir -p "$(dirname "$DEPLOY_DIR")"
 # Clean staging on ANY exit, success or failure — never the live area, only
-# the staging siblings.
-_cleanup_stage() { rm -rf "$DEPLOY_DIR.new" "$DEPLOY_DIR.new.tar"; }
+# the staging siblings. $DEPLOY_DIR.closure{,.tar} is the scratch copy of the
+# WHOLE lib/agent-platform/ tree the closure walk below reads; it never
+# becomes part of the deploy area itself.
+_cleanup_stage() {
+  rm -rf "$DEPLOY_DIR.new" "$DEPLOY_DIR.new.tar" "$DEPLOY_DIR.closure" "$DEPLOY_DIR.closure.tar"
+}
 trap _cleanup_stage EXIT
 trap '_cleanup_stage; exit 130' INT
 trap '_cleanup_stage; exit 143' TERM
 STAGE="$DEPLOY_DIR.new"
 rm -rf "$STAGE"
-mkdir -p "$STAGE"
+mkdir -p "$STAGE/bin" "$STAGE/lib/agent-platform"
 
 # Staged through a file rather than piped: /bin/sh has no `pipefail`, so in
 # `git archive ... | tar -x` a failing archive is invisible — tar exits 0 on
 # empty input. As two commands, `set -e` catches the archive itself.
-ARCHIVE="$STAGE.tar"
-rm -f "$ARCHIVE"
+#
+# The closure walk needs every module's source to read, so the WHOLE
+# lib/agent-platform/ tree from this ref is archived into a scratch sibling
+# first — not into the deploy area; only the modules the walk below actually
+# reaches are copied into $STAGE.
+CLOSURE_SCRATCH="$DEPLOY_DIR.closure"
+rm -rf "$CLOSURE_SCRATCH"
+mkdir -p "$CLOSURE_SCRATCH"
+CLOSURE_ARCHIVE="$CLOSURE_SCRATCH.tar"
+rm -f "$CLOSURE_ARCHIVE"
 git -C "$REPO" archive "$SHA" -- \
     bin/bosun-server \
-    lib/agent-platform/bosun_registration.py \
-    lib/agent-platform/bosun_authz.py \
-    lib/agent-platform/builder_root.py \
-    lib/agent-platform/vault_plane.py \
-    lib/agent-platform/forwarding_transport.py \
+    lib/agent-platform \
     requirements.txt \
-  > "$ARCHIVE"
-tar -x -C "$STAGE" -f "$ARCHIVE"
-rm -f "$ARCHIVE"
+  > "$CLOSURE_ARCHIVE"
+tar -x -C "$CLOSURE_SCRATCH" -f "$CLOSURE_ARCHIVE"
+rm -f "$CLOSURE_ARCHIVE"
+
+# ast only, no third-party import: the stock interpreter macOS ships at
+# /usr/bin/python3 is enough (same idiom as install-individuator's JSON
+# heredoc) — this walk runs before python3.11/the venv even exist.
+CLOSURE_MODULES="$(/usr/bin/python3 -I - \
+    "$CLOSURE_SCRATCH/bin/bosun-server" "$CLOSURE_SCRATCH/lib/agent-platform" <<'PYEOF'
+import ast
+import sys
+from pathlib import Path
+
+entry = Path(sys.argv[1])
+lib_dir = Path(sys.argv[2])
+available = {p.stem for p in lib_dir.glob("*.py")}
+
+
+def local_imports(path):
+    tree = ast.parse(path.read_text(), filename=str(path))
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".")[0]
+                if top in available:
+                    names.add(top)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:  # a relative import never names a sibling module
+                continue
+            if node.module:
+                top = node.module.split(".")[0]
+                if top in available:
+                    names.add(top)
+    return names
+
+
+seen = set()
+frontier = local_imports(entry)
+while frontier:
+    mod = frontier.pop()
+    if mod in seen:
+        continue
+    seen.add(mod)
+    frontier |= local_imports(lib_dir / f"{mod}.py") - seen
+
+for name in sorted(seen):
+    print(name)
+PYEOF
+)"
+
+[ -n "$CLOSURE_MODULES" ] || {
+  echo "install-bosun-server: computed import closure is empty — refusing to deploy" >&2
+  exit 1
+}
+
+cp "$CLOSURE_SCRATCH/bin/bosun-server" "$STAGE/bin/bosun-server"
+cp "$CLOSURE_SCRATCH/requirements.txt" "$STAGE/requirements.txt"
+for mod in $CLOSURE_MODULES; do
+  cp "$CLOSURE_SCRATCH/lib/agent-platform/$mod.py" "$STAGE/lib/agent-platform/$mod.py"
+done
 chmod +x "$STAGE/bin/bosun-server"
 
 if [ "$SKIP_VENV" -eq 1 ]; then
@@ -277,6 +350,11 @@ if [ -d "$DEPLOY_DIR" ]; then
 fi
 mv "$STAGE" "$DEPLOY_DIR"
 [ -n "$OLD" ] && rm -rf "$OLD"
+
+# The disarmed trap above no longer removes this on a successful run, so the
+# whole-library scratch directory is removed here instead, once the swap it
+# must not race has finished.
+rm -rf "$CLOSURE_SCRATCH"
 
 say "Deployed: $DEPLOY_DIR (commit $SHA)"
 

@@ -118,6 +118,71 @@ co_root_config() {
     printf '%s\n' "$1/session-agent.env"
 }
 
+# co_link_real_lib <fake-home> -> prints the redirected model-providers record
+# path. Wires <fake-home>/Convivy/agent-platform/lib/agent-platform so bin/co's
+# gateway model lane (-m deepseek|kimi|gpt5), which execs
+# "$_co_crews_root/agent-platform/lib/agent-platform/..." helpers by that
+# absolute path under a fake CREWS_ROOT, finds the REAL model-gate code it
+# exists to prove — but a STUB gateway-vkey, never the real one: the real one
+# reads this machine's actual Keychain or credential file, which a hermetic
+# test has neither of, and a test that symlinked it in would see every `-m
+# deepseek` call fail for that unrelated reason, on EITHER side of the gate.
+# The stub always succeeds with a synthetic key, so a request the gate does
+# not refuse reaches `claude` for real.
+#
+# model_providers.py's `_RECORD_PATH` has no environment override, by design
+# (the module's own docstring: a session cannot point the check at a record it
+# wrote itself), so a plain symlink would read THIS MACHINE'S REAL
+# /opt/builder/config/model-providers — a refusal test built on that symlink
+# passes only while that file happens to be absent on the host running it, and
+# starts reading real, live enablement state the moment the operator runs
+# `model-provider enable` there (the exact next step E34's build plan schedules
+# after this slice). A COPY with that one line rewritten, under this fixture's
+# own <fake-home>, is the only way a test moves it — the same idiom
+# `model_provider_copy` (tests/bash/test_model_provider.sh) uses for
+# sbin/model-provider's `RECORD=` and `co_launch_config_copy` uses for bin/co's
+# own launch-config path. The rewrite is checked rather than trusted: if a
+# later rename of `_RECORD_PATH` ever made the pattern match nothing, the copy
+# would silently keep reading the real path and this test would start failing
+# on exactly the host state it exists to be independent of — so an unmatched
+# rewrite fails loudly here instead.
+#
+# model-gate ALSO has to be a COPY here, not a symlink, with no content
+# change: CPython resolves sys.path[0] — where `import model_providers`
+# looks first — against the SYMLINK'S REAL TARGET directory, not the
+# directory the symlink sits in, so a symlinked model-gate would still
+# import the real lib/agent-platform's model_providers.py, bypassing the
+# rewritten copy beside it entirely regardless of what that copy says
+# (verified: a symlinked model-gate kept reading the real
+# /opt/builder/config/model-providers after the rewrite above). Copying it
+# unmodified puts it in the fake dir for real, so sys.path[0] is the fake
+# dir and `import model_providers` finds the rewritten copy right beside it.
+co_link_real_lib() { # <fake-home>
+    local dir="$1/Convivy/agent-platform/lib/agent-platform"
+    local record_path="$1/model-providers-record"
+    mkdir -p "$dir"
+    cp "$REPO_ROOT/lib/agent-platform/model-gate" "$dir/model-gate"
+    chmod +x "$dir/model-gate"
+    cp "$REPO_ROOT/lib/agent-platform/model_providers.py" "$dir/model_providers.py"
+    sed -i.bak "s#^_RECORD_PATH = .*#_RECORD_PATH = Path(\"$record_path\")#" \
+        "$dir/model_providers.py"
+    rm -f "$dir/model_providers.py.bak"
+    if ! grep -qF "_RECORD_PATH = Path(\"$record_path\")" "$dir/model_providers.py"; then
+        echo "co_link_real_lib: the _RECORD_PATH rewrite matched nothing in the" \
+             "model_providers.py copy — it would silently fall back to reading" \
+             "this machine's real /opt/builder/config/model-providers" >&2
+        exit 1
+    fi
+    if [ ! -e "$dir/gateway-vkey" ]; then
+        cat > "$dir/gateway-vkey" <<'EOF'
+#!/bin/sh
+printf 'synthetic-virtual-key\n'
+EOF
+        chmod +x "$dir/gateway-vkey"
+    fi
+    printf '%s\n' "$record_path"
+}
+
 # write_private_registry <path> <slug> <display>: a registry naming exactly one
 # active, `private: true` crew, for a test that exercises bin/co's private-crew
 # wall (`_co_private_crew`, the transport wall at platform/decisions/0043) without
@@ -210,6 +275,63 @@ fi
 echo "kb sync: up to date, verified"
 EOF
     chmod +x "$1/agentctl"
+}
+
+# co_launch_config_copy <dest-dir> <config-path> <trusted-uid> -> prints the
+# path of a bin/co copy with _co_launch_config_path and
+# _co_launch_config_trusted_uid rewritten to <config-path> and <trusted-uid>.
+# THE ONLY WAY A TEST CAN MOVE EITHER CONSTANT — real bin/co takes neither
+# from the environment or the command line (the security review: an override
+# would let a session point co at a file it wrote). Every test exercising
+# CO_PERMISSION_MODE/CO_REMOTE_CONTROL or the ownership checks around them
+# runs THIS COPY, never the real bin/co, which keeps pointing at
+# /usr/local/etc/convivy/co-launch.env and uid 0
+# (test_co_launch_config_constants.sh pins that).
+co_launch_config_copy() { # <dest-dir> <config-path> <trusted-uid>
+    local dest=$1 config_path=$2 trusted_uid=$3
+    local copy="$dest/co"
+    mkdir -p "$dest"
+    cp "$REPO_ROOT/bin/co" "$copy"
+    sed -i.bak "s#^_co_launch_config_path=.*#_co_launch_config_path=$config_path#" "$copy"
+    sed -i.bak "s/^_co_launch_config_trusted_uid=.*/_co_launch_config_trusted_uid=$trusted_uid/" "$copy"
+    rm -f "$copy.bak"
+    chmod +x "$copy"
+    # co resolves `${0:A:h}/builder-root` (its own real directory, never
+    # PATH) — this copy needs builder-root beside it, the same way the real
+    # bin/co does. A SYMLINK, not a copy: builder-root resolves its own lib/
+    # import path from `Path(__file__).resolve()`, which follows a symlink
+    # back to the real bin/builder-root, landing on the real repo's lib/
+    # agent-platform; a copy would resolve to this fixture directory instead.
+    [ -e "$dest/builder-root" ] || ln -s "$REPO_ROOT/bin/builder-root" "$dest/builder-root"
+    # co also resolves `${0:A:h}/../lib/agent-platform` directly (the
+    # walled-off-crew check, the Sonnet-tier read, the private-crew wall) —
+    # <dest>/../lib must exist for the SAME reason builder-root does.
+    [ -e "$dest/../lib" ] || ln -s "$REPO_ROOT/lib" "$dest/../lib"
+    printf '%s\n' "$copy"
+}
+
+# co_launch_config_user_fixture <dir> <content>: writes <dir>/co-launch.env
+# with <content>, owned by this test process's own uid by construction — no
+# chown, no root. Pairs with a co copy whose _co_launch_config_trusted_uid is
+# rewritten to `id -u` (co_launch_config_copy's third argument): bin/co's
+# ownership check accepts uid 0 OR the trusted uid, so a fixture this test
+# itself owns is accepted, with every real ancestor above it (root-owned,
+# the production shape) passing through the uid-0 arm.
+#
+# <dir> must be a FRESH directory this call creates (never an existing one a
+# test still needs under its own ownership) — a plain `mktemp -d` result,
+# NEVER anywhere under /tmp: on macOS /tmp is a symlink to /private/tmp,
+# mode 1777, and the check's ancestor walk follows it (zsh's zstat resolves
+# the symlink the same as stat(2) does), so a fixture path that passes
+# through /tmp would refuse on that bit no matter who owns the leaf. A
+# plain `mktemp -d` result does not: confirmed by walking zsh's own zstat up
+# from one on this machine, which lands under the per-user Darwin temp
+# directory (/var/folders/.../T, outside /tmp entirely) with root- or
+# user-owned 0755/0700 directories the whole way up.
+co_launch_config_user_fixture() { # <dir> <content>
+    local dir=$1 content=$2
+    mkdir -p "$dir"
+    printf '%s' "$content" > "$dir/co-launch.env"
 }
 
 assert_eq() { # <expected> <actual> <msg>

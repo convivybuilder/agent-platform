@@ -1,0 +1,8 @@
+{
+  "ok": false,
+  "error": {
+    "kind": "unauthenticated",
+    "message": "no resolvable identity",
+    "detail": {}
+  }
+}

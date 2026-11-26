@@ -41,8 +41,21 @@ def _load(name):
 
 
 @pytest.fixture
-def SI():
-    return _load("session_input")
+def SI(monkeypatch):
+    """A fresh `session_input` module.
+
+    Defaults `TT.claude_pid_for_pane_id` to "no process found" (`None`), the
+    same answer `_read_input_box` already treated an unparseable
+    `pane_current_command` as before it could fall back to a claude process's
+    own executable. Without this, every test here whose stubbed
+    `pane_current_command` is not itself a version (the default `tmux`
+    fixture's `""` included) would send `_read_input_box` into a REAL `tmux
+    display-message` call looking for that process. Tests covering the
+    co-shaped-pane lookup itself override this explicitly.
+    """
+    mod = _load("session_input")
+    monkeypatch.setattr(mod.TT, "claude_pid_for_pane_id", lambda pane_id: None)
+    return mod
 
 
 @pytest.fixture
@@ -450,6 +463,56 @@ def test_parse_input_box_returns_none_with_nothing_between_the_borders(SI):
     assert SI._parse_input_box(f"{border}\n{border}\n") is None
 
 
+# CQ-683, issue_01M7672SRP2D2P7NQPC6QWCKJ9. CONSTRUCTED from the hex-digit
+# -redacted capture attached to the bug report, taken live against Claude
+# Code 2.1.322 on three `co` panes: the top border carries the session's own
+# name as a label (`──────────────── Harbor ─`), with a single trailing
+# `─`, while the bottom border stays bare — this is why round 1's bare-only
+# `_BOX_BORDER` found one border, not two, and every read returned None.
+# *name* is synthetic in every test below; no real crew or machine name.
+def _capture_with_labelled_top_border(text, name="Harbor", border_fg="38;5;245", ghost=None):
+    top = f"\x1b[{border_fg}m" + "─" * 70 + f" {name} ─"
+    bottom = f"\x1b[{border_fg}m" + "─" * 30
+    box = _render_box(text)
+    if ghost is not None:
+        box[0] += f"\x1b[2m{ghost}\x1b[0m"
+    return "\n".join(["welcome banner", top, *box, bottom, "footer status"]) + "\n"
+
+
+def test_parse_input_box_reads_an_empty_box_behind_a_labelled_top_border(SI):
+    """THE BUG. A box holding only dim ghost text behind a labelled top
+    border parses to the empty string, not None."""
+    assert SI._parse_input_box(
+        _capture_with_labelled_top_border("", ghost="try something")) == ""
+
+
+def test_parse_input_box_reads_typed_text_behind_a_labelled_top_border(SI):
+    assert SI._parse_input_box(
+        _capture_with_labelled_top_border("a message someone typed")
+    ) == "a message someone typed"
+
+
+def test_parse_input_box_rejects_a_labelled_top_border_in_the_wrong_colour(SI):
+    """The colour guard applies to a labelled border exactly as it does to a
+    bare one — the shape alone is forgeable, see `_BOX_BORDER_FG_CODES`."""
+    assert SI._parse_input_box(
+        _capture_with_labelled_top_border("hello", border_fg="38;5;241")) is None
+
+
+def test_parse_input_box_rejects_a_border_row_with_two_labels(SI):
+    two_labels = "\x1b[38;5;245m" + "─" * 10 + " one ─── two ───"
+    bare = "\x1b[38;5;245m" + "─" * 40
+    capture = "\n".join([two_labels, "❯\xa0x", bare]) + "\n"
+    assert SI._parse_input_box(capture) is None
+
+
+def test_parse_input_box_rejects_a_border_row_with_text_after_the_trailing_rule(SI):
+    trailing = "\x1b[38;5;245m" + "─" * 40 + " label ─── extra"
+    bare = "\x1b[38;5;245m" + "─" * 40
+    capture = "\n".join([trailing, "❯\xa0x", bare]) + "\n"
+    assert SI._parse_input_box(capture) is None
+
+
 def test_visible_clears_dim_on_an_explicit_22_reset(SI):
     """`22` is SGR's dim/bold-off, distinct from a full reset (`0`). Real
     text following it must not still read as a ghost."""
@@ -574,6 +637,66 @@ def test_read_input_box_logs_unavailable_once_per_process(SI, monkeypatch, caplo
         assert SI._read_input_box("%9") is None
     warnings = [r for r in caplog.records if r.name == SI._LOG.name]
     assert len(warnings) == 1
+
+
+# --- CO-SHAPED PANES: pane_current_command is the launching shell -----------
+#
+# agent-platform issue_01M7672SRP2D2P7NQPC6QWCKJ9. A `co` session's launcher
+# starts a shell and runs claude as an ordinary child of it rather than
+# replacing itself with claude, so tmux's `pane_current_command` — the
+# PANE's own foreground process — reports `zsh`, never a version, on every
+# installed build. `_read_input_box` used to treat that exactly like an
+# unrecognised Claude Code version and give up; it now falls back to the one
+# claude process's own executable path.
+
+
+def test_read_input_box_reads_a_co_shaped_pane_via_its_claude_childs_executable(
+        SI, monkeypatch):
+    """THE FIX, reproduced directly: `pane_current_command` reads `zsh`, but
+    the pane's one claude child's executable names a build at the floor or
+    above, so the box is still read."""
+    capture = _capture_with_box("synthetic draft text")
+    monkeypatch.setattr(SI.TT, "run", _run_against_capture(capture, "zsh"))
+    monkeypatch.setattr(SI.TT, "claude_pid_for_pane_id", lambda pane_id: 4242)
+    monkeypatch.setattr(SI.TT, "claude_executable_version", lambda pid: "2.1.322")
+    assert SI._read_input_box("%9") == "synthetic draft text"
+
+
+def test_read_input_box_returns_none_for_a_co_shaped_panes_child_below_the_floor(
+        SI, monkeypatch):
+    """The same co-shaped lookup, but the child's own build predates the
+    floor: unavailable, the same answer a too-old `pane_current_command`
+    reading already gave."""
+    capture = _capture_with_box("synthetic draft text")
+    monkeypatch.setattr(SI.TT, "run", _run_against_capture(capture, "zsh"))
+    monkeypatch.setattr(SI.TT, "claude_pid_for_pane_id", lambda pane_id: 4242)
+    monkeypatch.setattr(SI.TT, "claude_executable_version", lambda pid: "2.1.100")
+    assert SI._read_input_box("%9") is None
+
+
+def test_read_input_box_skips_the_process_walk_when_the_pane_reports_its_own_version(
+        SI, monkeypatch):
+    """A pane whose `pane_current_command` is itself a parseable version is
+    read exactly as before this change — the claude-process lookup never
+    runs at all, since the pane already answered the question."""
+    capture = _capture_with_box("synthetic draft text")
+    monkeypatch.setattr(SI.TT, "run", _run_against_capture(capture, "2.1.322"))
+
+    def boom(pane_id):
+        raise AssertionError(
+            "the claude-process walk must not run when the pane reports its own version")
+    monkeypatch.setattr(SI.TT, "claude_pid_for_pane_id", boom)
+    assert SI._read_input_box("%9") == "synthetic draft text"
+
+
+def test_read_input_box_returns_none_with_no_claude_process_in_the_pane(
+        SI, monkeypatch):
+    """A pane whose foreground command is not a version and which has no
+    identifiable claude process beneath it (none found, or more than one) is
+    unavailable, not a crash — and the capture is never even attempted."""
+    monkeypatch.setattr(SI.TT, "run", _run_against_capture("irrelevant", "zsh"))
+    monkeypatch.setattr(SI.TT, "claude_pid_for_pane_id", lambda pane_id: None)
+    assert SI._read_input_box("%9") is None
 
 
 def test_normalize_box_text_tolerates_a_soft_wrap(SI):
@@ -704,6 +827,127 @@ def test_the_retry_is_not_sent_when_something_else_is_in_the_box(SI, tmux, box_s
     with pytest.raises(SI.InputError, match="something other than"):
         SI.send_message("deck", "hello")
     assert _keys(tmux).count("Enter") == 1, "no keystroke should answer for the user"
+
+
+# MARK: - Delivering a merge notice (`deliver_notice`, slice S3)
+#
+# `deliver_notice` is `send_message` with both its dangerous defaults
+# reversed: no leading clear (a notice must never erase a draft), and a
+# trailing `Enter` only when a re-read proves the line still holds exactly
+# what was pasted. The tests below pin that contract and, for the collision
+# case, show it is a real difference from `send_message` rather than a
+# cosmetic one.
+
+
+def test_deliver_notice_sends_the_notice_and_one_enter_on_an_empty_line(
+        SI, tmux, box_states):
+    """The ordinary path: nothing else landed in the line, so the paste is
+    read back unchanged and `Enter` follows."""
+    text = "[keel merged] org/repo#1 merged 2026-11-10T00:00:00Z, merge commit " + "a" * 40
+    box_states(text)
+    result = SI.deliver_notice("deck", "%9", text)
+    assert result == "sent"
+    assert _keys(tmux) == ["Enter"]
+    assert "C-u" not in _keys(tmux), "a notice must never clear what was there first"
+
+
+def test_deliver_notice_sends_no_clear(SI, tmux, box_states):
+    """`deliver_notice` must never carry `send_message`'s leading `C-u` run
+    — a notice is pasted onto the line exactly as it stands. Two
+    display-message/capture-pane pairs: one from `_await_paste_landed`'s own
+    check, one from `deliver_notice`'s further verifying read."""
+    box_states("hello")
+    SI.deliver_notice("deck", "%9", "hello")
+    assert _verbs(tmux) == ["load-buffer", "paste-buffer", "delete-buffer",
+                            "display-message", "capture-pane",
+                            "display-message", "capture-pane", "send-keys"]
+
+
+def test_deliver_notice_returns_collided_and_sends_no_enter_on_a_mismatch(
+        SI, tmux, box_states):
+    """THE RACE THIS VERB EXISTS FOR. The caller's own empty-line check and
+    this paste are two separate tmux round trips; something else can land in
+    the gap. `deliver_notice` must detect that on its own verifying read and
+    must not press `Enter` — the one keystroke that would submit the
+    collision as if it were the notice."""
+    box_states("something the operator typed")
+    result = SI.deliver_notice("deck", "%9", "the notice text")
+    assert result == "collided"
+    assert "Enter" not in _keys(tmux)
+
+
+def test_the_collided_case_fails_against_a_send_message_based_delivery(
+        SI, tmux, box_states):
+    """PROOF THE DISTINCTION IS REAL, not cosmetic: the exact scenario above,
+    driven through `send_message` instead, DOES send `Enter` — because
+    `send_message` presses it unconditionally once the paste settles and only
+    checks the box AFTER, to decide whether to retry, never before. A test
+    asserting "no Enter on a mismatch" against `send_message` fails; the one
+    above, against `deliver_notice`, passes."""
+    box_states("something the operator typed")
+    # `send_message` raises once it cannot confirm submission — AFTER it has
+    # already sent the unconditional Enter this test is about, so the raise
+    # is expected and the keystroke is the thing under test.
+    with pytest.raises(SI.InputError):
+        SI.send_message("deck", "the notice text", pane_id="%9", skip_blocked_check=True)
+    assert "Enter" in _keys(tmux), (
+        "send_message sends Enter even when the box holds something other than "
+        "what was sent — this is the behaviour deliver_notice exists to avoid")
+
+
+def test_deliver_notice_treats_an_unreadable_box_as_collided(SI, tmux, monkeypatch):
+    """No history to fall back to, unlike every OBSERVED-ABSENT reader
+    elsewhere in this module: a box this build cannot read is not proof the
+    notice landed alone, so `Enter` is withheld."""
+    def fake_run(argv, stdin=None):
+        tmux.append((tuple(argv), stdin))
+        if len(argv) > 1 and argv[1] == "display-message":
+            return None  # an unrecognised build: no version to check
+        return ""
+    monkeypatch.setattr(SI.TT, "run", fake_run)
+    result = SI.deliver_notice("deck", "%9", "the notice text")
+    assert result == "collided"
+    assert "Enter" not in _keys(tmux)
+
+
+def test_deliver_notice_refuses_an_empty_notice(SI, tmux):
+    with pytest.raises(SI.InputError):
+        SI.deliver_notice("deck", "%9", "   ")
+    assert tmux == []
+
+
+def test_deliver_notice_forwards_a_given_claude_pid_to_its_own_verifying_read(
+        SI, tmux, monkeypatch):
+    """Round-3 review suggestion: `deliver_queued_for_crew` already holds the
+    claude_pid `resolve_pane` returned, so `deliver_notice`'s own verifying
+    read should not re-walk the pane's process tree for one it was already
+    given. `_await_paste_landed`'s OWN read, upstream of that verifying read,
+    has no claude_pid of its own to forward and still looks one up — so the
+    walk is seen exactly once here, not zero times."""
+    text = "the notice text"
+    capture = _capture_with_box(text)
+    lookups: list[str] = []
+
+    def fake_run(argv, stdin=None):
+        tmux.append((tuple(argv), stdin))
+        if argv[1] == "display-message":
+            return "zsh"  # co-shaped pane: forces the claude-pid lookup path
+        if argv[1] == "capture-pane":
+            return capture
+        return ""
+    monkeypatch.setattr(SI.TT, "run", fake_run)
+
+    def lookup(pane_id):
+        lookups.append(pane_id)
+        return 4242
+    monkeypatch.setattr(SI.TT, "claude_pid_for_pane_id", lookup)
+    monkeypatch.setattr(SI.TT, "claude_executable_version", lambda pid: "2.1.322")
+
+    result = SI.deliver_notice("deck", "%9", text, claude_pid=4242)
+    assert result == "sent"
+    assert lookups == ["%9"], (
+        "exactly one re-walk, from _await_paste_landed; deliver_notice's own "
+        "verifying read must use the claude_pid it was given instead of a second one")
 
 
 def test_poll_box_content_reports_unavailable_on_a_mid_poll_none(SI, monkeypatch):

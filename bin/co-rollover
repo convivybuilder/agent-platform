@@ -1,4 +1,4 @@
-#!/usr/bin/env python3.11
+#!/usr/bin/env python3
 """co-rollover — hand this tmux session to a successor (ADR-0069 Slice 5).
 
 Replaces the `/rollover` skill's inline bash. The skill still writes
@@ -109,6 +109,10 @@ from pathlib import Path
 _SELF = Path(__file__).resolve()
 _LIB_DIR = _SELF.parent.parent / "lib" / "agent-platform"
 sys.path.insert(0, str(_LIB_DIR))
+
+import python_floor  # noqa: E402
+python_floor.ensure_floor("co-rollover", __file__)
+
 import co_rollover as CR  # noqa: E402
 import signal_client as SC  # noqa: E402
 import rollover_policy as RP  # noqa: E402

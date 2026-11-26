@@ -1,0 +1,468 @@
+#!/bin/sh
+# install-kb-document-api — deploy-pin bin/kb-document-api, the service that
+# gives Orient's account a read and a write route onto a knowledge document
+# over a Unix socket, without Orient running `agentctl` itself (CQ·657,
+# platform/specs/kb-document-api-plan, Decision 5).
+#
+# WHY. Same hazard install-run-register-api closes for its own daemon
+# (ADR-0059 rules 1, 8): launchd re-reads a job's program on every restart,
+# including an unattended crash-restart, so a symlink into this checkout
+# would make whatever branch is checked out here the code an unattended
+# restart serves next. kb-document-api never had such a symlink to begin
+# with — this installer exists so it never gets one.
+#
+# WHAT THIS DOES, per ADR-0059 rules 1, 2, 4, 6, 7, 8:
+#   1. Reads a git REF (default main), never the live working tree, via
+#      `git archive` (rule 7: an untracked or gitignored file, a credential
+#      included, is invisible to the commit object `git archive` reads).
+#   2. Extracts a COPY of bin/kb-document-api and its one lib/agent-platform/
+#      dependency, lib/agent-platform/kb_writes.py (its whole import closure:
+#      kb_writes.py imports nothing else under lib/agent-platform/, which
+#      tests/bash/test_install_kb_document_api.sh's closure check — the same
+#      shape as tests/bash/test_install_run_register_api.sh:467-470 — proves
+#      against the real file rather than trusting this comment), into
+#      ~/.local/deploy/kb-document-api/ (rule 2: a copy, never a symlink).
+#   3. Builds a fresh venv inside that same deploy area, so the interpreter
+#      travels with the code rather than depending on the checkout's own
+#      .venv or launchd's inherited PATH (rule 4). Nothing here `pip
+#      install`s into it: both files above are stdlib-only, exactly like
+#      install-run-register-api's own venv step.
+#   4. Copies (never symlinks) the plist template out of the repo into
+#      ~/Library/LaunchAgents/, refusing to clobber a live plist that has
+#      drifted from the template unless --force is given — same idiom as
+#      install.sh phase 4 and install-run-register-api (rule 8).
+#
+# THE SOCKET DIRECTORY IS NOT CREATED HERE. Orient's account and this
+# service's own account both need to reach
+# /var/db/convivy-kb-documents/kb-documents.sock (the plan's Decision 1), a
+# path outside anything this account can chown or create on its own — making
+# that directory needs root. This script loads nothing and runs no `sudo`
+# (same posture as the Individuator's socket directory, which
+# install-individuator's own --socket-dir pre-creates as root, not this
+# account); it only PRINTS the root commands an operator runs by hand,
+# below, for each of the two job shapes the plan names: a per-user
+# LaunchAgent (what this script itself renders and copies, for local
+# testing under an interactive account) and a LaunchDaemon with UserName,
+# GroupName and Umask 027 for the headless `agents` account a production
+# install actually runs as, which has no desktop login domain to bootstrap
+# a LaunchAgent into at all.
+#
+# --client-group is required on every real install (not --status): the
+# printed root commands chown the socket directory to it, so a wrong or
+# missing group here is a wrong or missing permission on the one thing that
+# lets Orient's account connect at all. Resolved through Directory Services
+# (by name or by numeric GID — either spelling an operator might reach for
+# after running `id agents`) to its canonical (name, GID) pair, and refused
+# by GID: staff (20), everyone (12), localaccounts (61) and admin (80) are
+# every macOS account's default group memberships, so any of them — under
+# any spelling, case, or GID an operator could type — would leave the
+# socket reachable by far more than Orient's account.
+#
+# Idempotent and re-run-safe: each run replaces the whole deploy area
+# atomically (old directory renamed aside, new one moved into place, old one
+# removed) — never a partial merge of two commits' files.
+#
+# Does NOT load, unload, or kickstart the job. Re-run this after a merge to
+# refresh the deploy area, then bootstrap by hand using the commands this
+# script prints at the end.
+#
+# Must stay POSIX sh / bash-3.2-safe: tests/bash/lint.sh parses every bin/
+# script with a bash-or-/bin/sh shebang under /bin/bash -n on macOS 3.2.57.
+set -eu
+
+usage() {
+  cat >&2 <<'EOF'
+usage: install-kb-document-api --client-group=<group> [--ref=<git-ref>]
+                                [--repo=<path>] [--allow-non-main] [--force]
+                                [--status]
+
+  --client-group=<group> The group Orient's account belongs to, that the
+                          socket directory's group is set to by the root
+                          commands this script prints (plan Decision 1). A
+                          name or a numeric GID; resolved through Directory
+                          Services to its canonical (name, GID) pair.
+                          Required unless --status. Refused if it resolves
+                          to staff (20), everyone (12), localaccounts (61)
+                          or admin (80) — every macOS account's default
+                          group memberships, which would defeat the
+                          socket's whole access control.
+  --ref=<git-ref>     Ref to install from (default: main).
+  --repo=<path>       Checkout to read the ref from (default: this script's
+                       own repo — resolved from argv[0], not the caller's cwd).
+  --allow-non-main    Required to install anything other than main (rule 6:
+                       the deploy area is installed from main).
+  --force             Overwrite a live plist that differs from the template.
+  --status            Print what commit is currently deployed and exit.
+EOF
+  exit 2
+}
+
+# Never derived from argv[0]: install.sh symlinks this script into ~/.local/bin
+# like any other tool (it is not in DEPLOY_PINNED_BINS), and through that
+# symlink `dirname "$0"/..` lands on ~/.local rather than a checkout. Same
+# convention as install-run-register-api and install-bosun-server.
+REPO=""
+ROOT_CONFIG=""
+REF="main"
+ALLOW_NON_MAIN=0
+PLIST_FORCE=0
+STATUS_ONLY=0
+CLIENT_GROUP=""
+
+for arg in "$@"; do
+  case "$arg" in
+    --client-group=*) CLIENT_GROUP="${arg#--client-group=}" ;;
+    --ref=*) REF="${arg#--ref=}" ;;
+    --repo=*) REPO="${arg#--repo=}" ;;
+    --allow-non-main) ALLOW_NON_MAIN=1 ;;
+    --force) PLIST_FORCE=1 ;;
+    --status) STATUS_ONLY=1 ;;
+    # FOR TESTS ONLY: a session-agent.env naming the machine's root, the one way a
+    # test moves the default checkout (company/decisions/0008).
+    --root-config=*) ROOT_CONFIG="${arg#--root-config=}" ;;
+    -h|--help) usage ;;
+    *) echo "install-kb-document-api: unknown option: $arg" >&2; usage ;;
+  esac
+done
+
+DEPLOY_DIR="$HOME/.local/deploy/kb-document-api"
+LAUNCH_AGENTS="$HOME/Library/LaunchAgents"
+PLIST_NAME="com.convivy.kb-document-api.plist"
+# The plan's Decision 1 path, exactly as bin/kb-document-api's own
+# _default_socket_path() falls back to it. Named once here so the printed
+# root commands and the plist's --socket argument can never read differently
+# from each other, even though they are two separate files.
+SOCKET_PATH="/var/db/convivy-kb-documents/kb-documents.sock"
+SOCKET_DIR="/var/db/convivy-kb-documents"
+
+say() { printf '\033[1;34m▸\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m!\033[0m %s\n' "$*" >&2; }
+
+# --- --status: answer "what commit is this service serving", per ADR-0059's
+# closing requirement, and exit. No install side effects. -------------------
+if [ "$STATUS_ONLY" -eq 1 ]; then
+  if [ -f "$DEPLOY_DIR/DEPLOYED_COMMIT" ]; then
+    cat "$DEPLOY_DIR/DEPLOYED_COMMIT"
+    exit 0
+  fi
+  echo "install-kb-document-api: nothing deployed yet at $DEPLOY_DIR" >&2
+  exit 1
+fi
+
+# --- --client-group is required, resolved through Directory Services to its
+# canonical (name, GID) pair, and refused BY GID before any other work (plan
+# Decision 1: the installer refuses staff, everyone, localaccounts and
+# admin). Refusing by GID rather than by the spelling the operator typed is
+# what makes the refusal hold for a numeric GID, a differently-cased name, or
+# any other alias Directory Services resolves to the same group. -----------
+if [ -z "$CLIENT_GROUP" ]; then
+  echo "install-kb-document-api: --client-group is required (the group the printed" >&2
+  echo "  root commands chown the socket directory to — plan Decision 1)." >&2
+  exit 2
+fi
+
+command -v dscl >/dev/null 2>&1 || {
+  echo "install-kb-document-api: dscl not found on PATH; cannot resolve --client-group" >&2
+  echo "  through Directory Services." >&2
+  exit 1
+}
+
+# $1: a candidate /Groups record name. Prints its PrimaryGroupID on success;
+# exits 1 (nothing on stdout) if no such record exists. dscl's own record
+# lookup is case-insensitive, same as Directory Services generally, which is
+# exactly why the refusal below checks the resolved GID and not this input.
+_group_gid_by_name() {
+  _dgbn_out="$(dscl . -read "/Groups/$1" PrimaryGroupID 2>/dev/null)" || return 1
+  _dgbn_gid="$(printf '%s\n' "$_dgbn_out" | sed -n 's/^PrimaryGroupID: *//p' | head -n 1)"
+  [ -n "$_dgbn_gid" ] || return 1
+  printf '%s\n' "$_dgbn_gid"
+}
+
+# $1: a GID. Prints the ONE record's canonical name whose PrimaryGroupID is
+# exactly that value; exits 1 (nothing on stdout) if no record carries it.
+_group_name_by_gid() {
+  _dnbg_name="$(dscl . -list /Groups PrimaryGroupID 2>/dev/null \
+    | awk -v want="$1" '$NF == want { $NF=""; sub(/[ \t]+$/, ""); print; exit }')"
+  [ -n "$_dnbg_name" ] || return 1
+  printf '%s\n' "$_dnbg_name"
+}
+
+# A value typed in a numeric FORM but not a bare non-negative integer (a
+# leading sign, an embedded space, a decimal point) is refused here, before
+# any lookup: it is not what an operator types for a GID, and falling
+# through to the name path would run a dscl lookup on text nobody typed as
+# a name either.
+case "$CLIENT_GROUP" in
+  *[0-9]*)
+    case "$CLIENT_GROUP" in
+      *[!0-9]*)
+        case "$CLIENT_GROUP" in
+          *[!0-9\ +.-]*) ;; # some other character present: a real name candidate
+          *)
+            echo "install-kb-document-api: --client-group=$CLIENT_GROUP is not a valid" >&2
+            echo "  group name or GID (a GID is digits only — no sign, space, or" >&2
+            echo "  decimal point)." >&2
+            exit 2
+            ;;
+        esac
+        ;;
+    esac
+    ;;
+esac
+
+case "$CLIENT_GROUP" in
+  ''|*[!0-9]*) _client_group_is_gid=0 ;;
+  *) _client_group_is_gid=1 ;;
+esac
+
+if [ "$_client_group_is_gid" -eq 1 ]; then
+  # Forced base 10: shell arithmetic reads a leading-zero literal like "020"
+  # as octal unless told otherwise, and a GID is always decimal.
+  _client_group_gid="$((10#$CLIENT_GROUP))"
+else
+  # Restricted to a safe character class before it reaches dscl as a record
+  # path component, or (further below) a printed root command / plist value.
+  case "$CLIENT_GROUP" in
+    *[!A-Za-z0-9_.-]*)
+      echo "install-kb-document-api: --client-group=$CLIENT_GROUP is not a valid group name." >&2
+      exit 2
+      ;;
+  esac
+  _client_group_gid="$(_group_gid_by_name "$CLIENT_GROUP")" || {
+    echo "install-kb-document-api: --client-group=$CLIENT_GROUP does not resolve to any" >&2
+    echo "  group (checked Directory Services by name)." >&2
+    exit 1
+  }
+fi
+
+CLIENT_GROUP_NAME="$(_group_name_by_gid "$_client_group_gid")" || {
+  echo "install-kb-document-api: --client-group=$CLIENT_GROUP resolves to GID" >&2
+  echo "  $_client_group_gid, which no group record carries as its canonical GID." >&2
+  exit 1
+}
+
+# The refusal below checks the GID read back from the RESOLVED RECORD
+# ITSELF — a fresh dscl -read on its canonical name — never the GID used to
+# find it. That earlier value can be the operator's own unnormalized text
+# (e.g. "020"), and round 2's bug was comparing exactly that text against a
+# shell `case` pattern, which is a literal match ("020" != "20") where the
+# lookup that found the record used a numeric one. _group_gid_by_name parses
+# dscl's own PrimaryGroupID line with sed, not an awk numeric-string
+# comparison, so this is Directory Services' own answer for
+# $CLIENT_GROUP_NAME, forced to base 10 for the same reason as above.
+_canonical_gid_raw="$(_group_gid_by_name "$CLIENT_GROUP_NAME")" || {
+  echo "install-kb-document-api: --client-group=$CLIENT_GROUP resolved to" >&2
+  echo "  $CLIENT_GROUP_NAME, but re-reading that record's own PrimaryGroupID failed." >&2
+  exit 1
+}
+_canonical_gid="$((10#$_canonical_gid_raw))"
+
+case "$_canonical_gid" in
+  20|12|61|80)
+    echo "install-kb-document-api: REFUSING --client-group=$CLIENT_GROUP (resolves to" >&2
+    echo "  $CLIENT_GROUP_NAME, GID $_canonical_gid)." >&2
+    echo "  staff (20), everyone (12), localaccounts (61) and admin (80) are every" >&2
+    echo "  macOS account's default group memberships (plan Decision 1), so any of" >&2
+    echo "  them would leave the socket directory's access control admitting far" >&2
+    echo "  more than Orient's account. Name Orient's own group instead." >&2
+    exit 1
+    ;;
+esac
+
+# Everywhere below reads the canonical name resolved above, never the
+# operator's original spelling — settling the numeric-GID and case-variant
+# bypasses together with how the group text reaches the printed root
+# commands and the rendered plist.
+CLIENT_GROUP="$CLIENT_GROUP_NAME"
+
+# The default checkout is agent-platform under the machine's root
+# (company/decisions/0008), printed by bin/builder-root beside this file's
+# real path (one hop through the ~/.local/bin link); HOME does not move it.
+if [ -z "$REPO" ]; then
+  _self_path="$0"; [ -L "$_self_path" ] && _self_path="$(readlink "$_self_path")"
+  if [ -n "$ROOT_CONFIG" ]; then
+    _root="$("$(dirname "$_self_path")/builder-root" --root --config "$ROOT_CONFIG")" || _root=""
+  else
+    _root="$("$(dirname "$_self_path")/builder-root" --root)" || _root=""
+  fi
+  if [ -z "$_root" ]; then
+    echo "install-kb-document-api: cannot resolve the machine's root (bin/builder-root --root); pass --repo" >&2
+    exit 2
+  fi
+  REPO="$_root/agent-platform"
+fi
+
+git -C "$REPO" rev-parse --git-dir >/dev/null 2>&1 || {
+  echo "install-kb-document-api: $REPO is not a git checkout" >&2
+  exit 1
+}
+
+SHA="$(git -C "$REPO" rev-parse "$REF" 2>/dev/null)" || {
+  echo "install-kb-document-api: '$REF' does not resolve to a commit in $REPO" >&2
+  exit 1
+}
+
+if [ "$REF" != "main" ] && [ "$ALLOW_NON_MAIN" -ne 1 ]; then
+  echo "install-kb-document-api: REFUSING to install ref '$REF' (resolves to $SHA)." >&2
+  echo "  ADR-0059 rule 6: the deploy area installs from main. Pass --allow-non-main" >&2
+  echo "  to install a different ref anyway (e.g. to verify a branch before merge)." >&2
+  exit 1
+fi
+
+command -v python3.11 >/dev/null 2>&1 || {
+  echo "install-kb-document-api: python3.11 not found on PATH" >&2
+  exit 1
+}
+
+say "Installing kb-document-api from $REF ($SHA) in $REPO"
+
+# --- stage the release in a sibling dir, never in place ---------------------
+# git archive reads the commit object, not the working tree, so an untracked
+# or gitignored file on disk (credentials, scratch state) is invisible to it —
+# this is what makes it safe where `cp -r`/`rsync` would not be (rule 7).
+mkdir -p "$(dirname "$DEPLOY_DIR")"
+# Clean staging on ANY exit, success or failure. Without this a failed install
+# leaves .new/ (and now .new.tar) beside the live deploy area, which the next
+# run must clear and which reads to a human as a half-deployed state. The
+# live area is never touched here — only the staging siblings.
+_cleanup_stage() { rm -rf "$DEPLOY_DIR.new" "$DEPLOY_DIR.new.tar"; }
+# A signal handler that does not exit is a shell trap in both senses: sh runs the
+# body and then RESUMES at the next command. So INT/TERM exit explicitly.
+trap _cleanup_stage EXIT
+trap '_cleanup_stage; exit 130' INT
+trap '_cleanup_stage; exit 143' TERM
+STAGE="$DEPLOY_DIR.new"
+rm -rf "$STAGE"
+mkdir -p "$STAGE"
+
+# Staged through a file rather than piped: /bin/sh has no `pipefail`, so in
+# `git archive ... | tar -x` a failing archive is invisible — tar exits 0 on
+# empty input and only a LATER command failing on the missing files catches it.
+# That is fail-closed by accident. As two commands, `set -e` catches the
+# archive itself (same fix install-run-register-api already made).
+ARCHIVE="$STAGE.tar"
+rm -f "$ARCHIVE"
+# bin/kb-document-api's WHOLE import closure: it imports kb_writes, which
+# imports nothing else under lib/agent-platform/ (stdlib only) — so this
+# two-entry list IS the closure, not a guess at it. The bash suite's closure
+# check computes the real closure from the archived file and asserts it
+# matches this exact list, the same way test_install_run_register_api.sh
+# does for its own hand-kept list.
+git -C "$REPO" archive "$SHA" -- \
+    bin/kb-document-api \
+    lib/agent-platform/kb_writes.py \
+  > "$ARCHIVE"
+tar -x -C "$STAGE" -f "$ARCHIVE"
+rm -f "$ARCHIVE"
+chmod +x "$STAGE/bin/kb-document-api"
+
+say "Building pinned interpreter (python3.11 -m venv)"
+python3.11 -m venv "$STAGE/venv"
+
+{
+  echo "ref: $REF"
+  echo "commit: $SHA"
+  echo "installed_at: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "installed_from: $REPO"
+} > "$STAGE/DEPLOYED_COMMIT"
+
+# --- swap: the deploy area is replaced as one unit, never merged with the
+# previous release, so a partial file mix across two commits can't happen. --
+# DISARM BEFORE THE SWAP, same reasoning as install-run-register-api: between
+# the two `mv` calls below the live path does not exist and $STAGE IS the
+# release, so a cleanup trap firing there would delete the only thing that
+# can complete the swap forward.
+trap - EXIT INT TERM
+
+OLD=""
+if [ -d "$DEPLOY_DIR" ]; then
+  OLD="$DEPLOY_DIR.old.$$"
+  mv "$DEPLOY_DIR" "$OLD"
+fi
+mv "$STAGE" "$DEPLOY_DIR"
+[ -n "$OLD" ] && rm -rf "$OLD"
+
+say "Deployed: $DEPLOY_DIR (commit $SHA)"
+
+# --- plist: rendered from the same ref, never the working tree, and never
+# clobbering a live plist that has drifted from the template (ARCH-342 idiom,
+# same as install.sh phase 4 and install-run-register-api). The template
+# carries __HOME__ where install.sh substitutes $HOME at install time; this
+# script is install.sh's own render step for its one deploy-pinned plist,
+# same substitution. ----------------------------------------------------------
+mkdir -p "$LAUNCH_AGENTS"
+PLIST_STAGE="$LAUNCH_AGENTS/$PLIST_NAME.new"
+git -C "$REPO" show "$SHA:launchd/$PLIST_NAME" | sed "s|__HOME__|$HOME|g" > "$PLIST_STAGE"
+
+# --- a LaunchDaemon variant of this SAME freshly rendered content, built
+# before the drift check below can discard or replace $PLIST_STAGE — never
+# from whatever is live, which might be a prior drifted plist a human wrote
+# by hand (or nothing at all, on a first install) and is not necessarily
+# well-formed. For the operator to copy into /Library/LaunchDaemons by hand
+# (printed below, never written there by this script — that needs root, and
+# this script runs no sudo). Three keys appended inside the outer <dict>,
+# before its own closing tag and </plist> — the template's last two lines
+# are exactly those two tags, so the body is every line before them. --------
+SERVICE_ACCOUNT="$(id -un)"
+DAEMON_PLIST="$DEPLOY_DIR/com.convivy.kb-document-api.daemon-example.plist"
+_plist_total_lines="$(wc -l < "$PLIST_STAGE" | tr -d ' ')"
+_plist_body_lines=$((_plist_total_lines - 2))
+{
+  sed -n "1,${_plist_body_lines}p" "$PLIST_STAGE"
+  printf '    <key>UserName</key>\n    <string>%s</string>\n' "$SERVICE_ACCOUNT"
+  printf '    <key>GroupName</key>\n    <string>%s</string>\n' "$CLIENT_GROUP"
+  # 23 decimal is octal 027 (plist Umask values are decimal numbers whose
+  # digits read as octal — launchd.plist(5)) — the plan's Decision 5 names
+  # this value because a hidden `agents` account has no desktop login
+  # domain to bootstrap a LaunchAgent into at all.
+  printf '    <key>Umask</key>\n    <integer>23</integer>\n'
+  printf '</dict>\n</plist>\n'
+} > "$DAEMON_PLIST"
+
+PLIST_LIVE="$LAUNCH_AGENTS/$PLIST_NAME"
+if [ -f "$PLIST_LIVE" ] && ! diff -q "$PLIST_LIVE" "$PLIST_STAGE" >/dev/null 2>&1 && [ "$PLIST_FORCE" -ne 1 ]; then
+  warn "live plist differs from the template — NOT overwritten (--force to replace):"
+  diff -u "$PLIST_LIVE" "$PLIST_STAGE" | sed 's/^/    /' || true
+  rm -f "$PLIST_STAGE"
+else
+  mv "$PLIST_STAGE" "$PLIST_LIVE"
+  say "Plist installed: $PLIST_LIVE"
+fi
+
+cat <<EOF
+
+Install complete. Nothing was loaded, unloaded, or kickstarted, and nothing
+above ran as root.
+
+The socket directory does not exist yet and needs root to create (plan
+Decision 1). Run, as root, once:
+
+  sudo mkdir -p $SOCKET_DIR
+  sudo chown $SERVICE_ACCOUNT:$CLIENT_GROUP $SOCKET_DIR
+  sudo chmod 2750 $SOCKET_DIR
+
+Then load the job, in ONE of these two shapes:
+
+  Shape A — a per-user LaunchAgent, for local testing under an interactive
+  account (the plist this run just installed, at $PLIST_LIVE):
+
+    launchctl bootout "gui/\$(id -u)/com.convivy.kb-document-api" 2>/dev/null || true
+    launchctl bootstrap "gui/\$(id -u)" "$PLIST_LIVE"
+
+  Shape B — a LaunchDaemon, for the headless $SERVICE_ACCOUNT account a
+  production install actually runs as, which has no desktop session to
+  bootstrap a LaunchAgent into. An example plist with UserName, GroupName
+  and Umask 027 added is staged at $DAEMON_PLIST — read it, then, as root:
+
+    sudo cp $DAEMON_PLIST /Library/LaunchDaemons/com.convivy.kb-document-api.plist
+    sudo launchctl bootout system/com.convivy.kb-document-api 2>/dev/null || true
+    sudo launchctl bootstrap system /Library/LaunchDaemons/com.convivy.kb-document-api.plist
+
+This service shells out to agentctl at
+$HOME/.local/deploy/agent-platform-shared/bin/agentctl (plan Decision 5) —
+install-agent-platform-shared must have deployed that area first, under
+$SERVICE_ACCOUNT, or every call this service makes fails closed.
+
+To check what commit is currently deployed:
+  $0 --status
+EOF

@@ -10,6 +10,15 @@ rule that each local request gets its own upstream connection. The response
 is read by its declared framing, `Content-Length` or chunked
 `Transfer-Encoding`, never by waiting for the peer to close.
 
+Every request this module sends gets a `Host` header and, when it carries a
+non-empty body, a `Content-Length` header, filled in when the caller gave
+neither: the forwarding daemon's upstream (uvicorn) refuses a `Host`-less
+request outright, and the daemon's own framing check reads a body with no
+`Content-Length` and no `Transfer-Encoding` as having no body, so the body
+bytes are read as the start of a second, pipelined request and the whole
+exchange is refused (`ForwardingFramingCheck.swift`,
+`pipelinedSecondRequest`).
+
 The whole exchange — connect, write the request, and every read of the
 response — is bounded by ONE absolute deadline, computed once and
 recomputed before each socket operation, the same shape
@@ -154,6 +163,41 @@ def request(
         sock.close()
 
 
+def _with_host(headers: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """`headers` with exactly one `Host` header present: the caller's own,
+    unchanged, if it gave one (compared case-insensitively), or else
+    `Host: localhost` appended — uvicorn (what the forwarding socket's
+    upstream runs) answers an HTTP/1.1 request carrying no `Host` with a
+    bare 400 and no JSON body, which is what every `_card_call` request got
+    before this, since it never set one itself. `localhost` matches what
+    `vault_plane._forward_via_socket` already sends for its own socket URLs;
+    the daemon forwards to its configured upstream regardless of the value."""
+    if any(name.lower() == "host" for name, _ in headers):
+        return headers
+    return headers + [("Host", "localhost")]
+
+
+def _with_content_length(
+    headers: list[tuple[str, str]], body: bytes,
+) -> list[tuple[str, str]]:
+    """`headers` with a `Content-Length` added when `body` is non-empty and
+    the caller gave neither `Content-Length` nor `Transfer-Encoding`
+    (compared case-insensitively) — the Individuator daemon's own framing
+    check reads a request with no length and no `Transfer-Encoding` as
+    having no body at all, so a POST's body bytes are read as the start of a
+    second, pipelined request and the daemon refuses the whole exchange with
+    400 "bytes after the first complete request begin a second request"
+    (`ForwardingFramingCheck.swift`, `pipelinedSecondRequest`; confirmed live
+    against the forwarding socket on 2026-11-15). A caller-supplied
+    `Content-Length` is kept unchanged, and an empty body (every GET) gets
+    no header added, matching HTTP/1.1's own framing rules."""
+    if not body:
+        return headers
+    if any(name.lower() in ("content-length", "transfer-encoding") for name, _ in headers):
+        return headers
+    return headers + [("Content-Length", str(len(body)))]
+
+
 def _build_request_bytes(
     method: str, target: str, headers: list[tuple[str, str]], body: bytes,
 ) -> bytes:
@@ -168,6 +212,7 @@ def _exchange(
     sock: socket.socket, *, method: str, target: str, headers: list[tuple[str, str]],
     body: bytes, deadline: float,
 ) -> ForwardResult:
+    headers = _with_content_length(_with_host(headers), body)
     request_bytes = _build_request_bytes(method, target, headers, body)
     remaining = deadline - time.monotonic()
     if remaining <= 0:

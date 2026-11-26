@@ -279,4 +279,153 @@ case "$(cat "$MARKER" 2>/dev/null)" in
 esac
 rm -rf "$H"
 
+# --- 7. a github.com origin pulls through `agentctl git -R`, never the
+#        ambient origin remote (E10 S10a, platform/specs/github-credential-
+#        seam) -----------------------------------------------------------
+# A stub `agentctl` stands in at $H/.local/bin/agentctl (the absolute path the
+# script itself resolves, AGENTCTL=$HOME/.local/bin/agentctl); it never
+# touches a real token, only records how it was invoked AND its own working
+# directory (`pwd -P`) — the script is expected to `cd` into the checkout
+# itself rather than pass `-C` to agentctl, which takes no `-C` of its own.
+# When the fourth argument (the first one after `-R <repo>`) begins with
+# `-`, the stub refuses exactly like the real parser: `-C` is not folded
+# into `git_args` (`argparse.REMAINDER` right after `-R`), so the real
+# agentctl exits 2 with "unrecognized arguments: -C" before any mint.
+_write_github_pull_agentctl_stub() { # <bin-dir>
+    cat > "$1/agentctl" <<'EOF'
+#!/bin/bash
+echo "PWD=$(pwd -P) ARGS=$*" >> "$AGENTCTL_LOG"
+if [ "$1" != "git" ] || [ "$2" != "-R" ]; then
+    echo "agentctl stub: only 'git -R' is stubbed, got: $*" >&2
+    exit 99
+fi
+case "$4" in
+    -*)
+        echo "agentctl: error: unrecognized arguments: $4" >&2
+        exit 2
+        ;;
+esac
+if [ "${AGENTCTL_PULL_MODE:-ok}" = "mint-fail" ]; then
+    echo "git: cannot mint a read-only GitHub token for $3 (no App key configured)." >&2
+    exit 2
+fi
+exit 0
+EOF
+    chmod +x "$1/agentctl"
+}
+
+_write_passing_check_stub() { # <path>
+    cat > "$1" <<'EOF'
+#!/bin/bash
+exit 0
+EOF
+    chmod +x "$1"
+}
+
+H=$(mktemp -d)
+git init -q -b main "$H/Convivy/$TEST_REPO"
+git -C "$H/Convivy/$TEST_REPO" remote add origin "git@github.com:convivy/$TEST_REPO.git"
+mkdir -p "$H/deploy/bin" "$H/.local/bin"
+cp "$SCRIPT" "$H/deploy/bin/primary-checkout-autoupdate"
+chmod +x "$H/deploy/bin/primary-checkout-autoupdate"
+_write_passing_check_stub "$H/deploy/bin/check-primary-checkouts"
+_write_root_stub "$H/deploy/bin" "$H/Convivy"
+_link_lib "$H/deploy/bin"
+_write_github_pull_agentctl_stub "$H/.local/bin"
+REGISTRY="$H/registry.json"
+_write_autoupdate_registry "$REGISTRY"
+AGENTCTL_LOG="$H/agentctl.log"
+rc=0
+HOME="$H" AGENTCTL_LOG="$AGENTCTL_LOG" PROJECTS_JSON="$REGISTRY" \
+    bash "$H/deploy/bin/primary-checkout-autoupdate" >"$H/out.log" 2>&1 || rc=$?
+assert_rc 0 "$rc" "a github.com origin: the tick still exits 0"
+expected_pwd=$(cd "$H/Convivy/$TEST_REPO" && pwd -P)
+assert_contains "$(cat "$AGENTCTL_LOG" 2>/dev/null)" \
+    "ARGS=git -R convivy/$TEST_REPO pull --ff-only" \
+    "a github.com origin: the pull runs through agentctl git -R, never the ambient origin, and never passes -C (the real parser refuses it before any mint)"
+assert_contains "$(cat "$AGENTCTL_LOG" 2>/dev/null)" \
+    "PWD=$expected_pwd" \
+    "a github.com origin: agentctl runs with its cwd already inside the checkout, not via a -C it cannot take"
+rm -rf "$H"
+
+# --- 8. a failed mint pulls nothing — never falls back to the ambient origin
+#        remote or an ssh key -------------------------------------------------
+H=$(mktemp -d)
+git init -q -b main "$H/Convivy/$TEST_REPO"
+git -C "$H/Convivy/$TEST_REPO" remote add origin "git@github.com:convivy/$TEST_REPO.git"
+before=$(git -C "$H/Convivy/$TEST_REPO" rev-parse HEAD)
+mkdir -p "$H/deploy/bin" "$H/.local/bin"
+cp "$SCRIPT" "$H/deploy/bin/primary-checkout-autoupdate"
+chmod +x "$H/deploy/bin/primary-checkout-autoupdate"
+_write_passing_check_stub "$H/deploy/bin/check-primary-checkouts"
+_write_root_stub "$H/deploy/bin" "$H/Convivy"
+_link_lib "$H/deploy/bin"
+_write_github_pull_agentctl_stub "$H/.local/bin"
+REGISTRY="$H/registry.json"
+_write_autoupdate_registry "$REGISTRY"
+AGENTCTL_LOG="$H/agentctl.log"
+rc=0
+HOME="$H" AGENTCTL_LOG="$AGENTCTL_LOG" AGENTCTL_PULL_MODE=mint-fail PROJECTS_JSON="$REGISTRY" \
+    bash "$H/deploy/bin/primary-checkout-autoupdate" >"$H/out.log" 2>&1 || rc=$?
+assert_rc 2 "$rc" "a failed mint propagates its own exit code as the job's worst"
+assert_eq "$before" "$(git -C "$H/Convivy/$TEST_REPO" rev-parse HEAD)" "a failed mint does not move HEAD"
+assert_contains "$(cat "$H/out.log")" "cannot mint a read-only GitHub token" \
+    "a failed mint logs a line naming the mint failure"
+assert_eq "1" "$(wc -l < "$AGENTCTL_LOG" | tr -d ' ')" \
+    "a failed mint means agentctl git was invoked exactly once — no retry over the ambient origin"
+rm -rf "$H"
+
+# --- 9. a github.com origin's slug is parsed from the origin URL, never
+#        through the registry (E10 S10a revise round 2 — round 1 left this
+#        site calling `projects.repo_github_slug($repo)`, a Library network
+#        call this per-repo pull has no business needing just to name the
+#        repo it is already pointed at) --------------------------------------
+# A stub `python3`, prepended onto PATH ahead of any real one, answers the
+# ONE legitimate registry read (which repos are opted in) and REFUSES every
+# other invocation — standing in for "no PROJECTS_JSON, no Library
+# reachable" for anything past that point. A slug lookup still going through
+# `projects.repo_github_slug` fails loudly (and the pull never runs) under
+# this stub; a slug parsed straight off the origin URL needs no python3 at
+# all, so it is unaffected.
+_write_no_registry_python_stub() { # <bin-dir> <repo>
+    cat > "$1/python3" <<EOF
+#!/bin/bash
+case "\$2" in
+    *primary_checkout_autoupdate_repos*)
+        echo "$2"
+        ;;
+    *)
+        echo "python3 stub: no registry available (no PROJECTS_JSON, no Library reachable)" >&2
+        exit 1
+        ;;
+esac
+EOF
+    chmod +x "$1/python3"
+}
+
+H=$(mktemp -d)
+git init -q -b main "$H/Convivy/$TEST_REPO"
+git -C "$H/Convivy/$TEST_REPO" remote add origin "git@github.com:convivy/$TEST_REPO.git"
+mkdir -p "$H/deploy/bin" "$H/.local/bin" "$H/stub-path"
+cp "$SCRIPT" "$H/deploy/bin/primary-checkout-autoupdate"
+chmod +x "$H/deploy/bin/primary-checkout-autoupdate"
+_write_passing_check_stub "$H/deploy/bin/check-primary-checkouts"
+_write_root_stub "$H/deploy/bin" "$H/Convivy"
+_write_github_pull_agentctl_stub "$H/.local/bin"
+_write_no_registry_python_stub "$H/stub-path" "$TEST_REPO"
+AGENTCTL_LOG="$H/agentctl.log"
+rc=0
+HOME="$H" AGENTCTL_LOG="$AGENTCTL_LOG" PATH="$H/stub-path:$PATH" \
+    env -u PROJECTS_JSON \
+    bash "$H/deploy/bin/primary-checkout-autoupdate" >"$H/out.log" 2>&1 || rc=$?
+assert_rc 0 "$rc" "a github.com origin: the slug resolves (and the pull succeeds) with no registry and no PROJECTS_JSON reachable for it"
+expected_pwd=$(cd "$H/Convivy/$TEST_REPO" && pwd -P)
+assert_contains "$(cat "$AGENTCTL_LOG" 2>/dev/null)" \
+    "ARGS=git -R convivy/$TEST_REPO pull --ff-only" \
+    "the slug is parsed from the origin URL, not read through python3/the registry, and no -C is passed to agentctl"
+assert_contains "$(cat "$AGENTCTL_LOG" 2>/dev/null)" \
+    "PWD=$expected_pwd" \
+    "agentctl runs with its cwd already inside the checkout, not via a -C it cannot take"
+rm -rf "$H"
+
 finish

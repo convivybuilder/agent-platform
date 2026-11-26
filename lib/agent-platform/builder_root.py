@@ -92,6 +92,47 @@ def configured_raw(config: Path | None = None, *, key: str = KEY) -> str | None:
     return None
 
 
+# vault_plane's own key, parsed here rather than in vault_plane, so that reading
+# it never has to go through vault_plane's import (platform-coder, PR #1267
+# round 1): vault_plane imports builder_root at module level and raises on an
+# unparseable SESSIONS_ONLY in ITS OWN CONFIG the moment it is imported, so a
+# caller that only wants to read SOME OTHER file (`bin/sessions-only-mode
+# --config`) must never import vault_plane to do it — that import's own
+# module-level read of the real account's file would crash first, regardless of
+# which file the caller asked for.
+SESSIONS_ONLY_KEY = "SESSIONS_ONLY"
+
+
+def sessions_only_from_config(config: Path | None = None) -> bool:
+    """Whether `SESSIONS_ONLY_KEY` is `1` in `config` (default this module's own
+    CONFIG, the calling account's own session-agent.env).
+
+    Unset means no. `1` means yes and `0` means no. Every other value raises: a
+    value nobody can read is not a default, and guessing it would route every
+    Library call either over a network nothing is listening on, or past the
+    Individuator's forwarding socket when nothing told this host to use it.
+
+    THE ONE PARSER for this key — `vault_plane._sessions_only_from_config` calls
+    this rather than parsing its own copy, and so does `bin/sessions-only-mode`.
+    Reads only `config` (or this module's CONFIG when `config` is None); never
+    both, and never any other file.
+    """
+    source = CONFIG if config is None else config
+    raw = configured_raw(config, key=SESSIONS_ONLY_KEY)
+    if raw is None:
+        return False
+    value = raw.strip()
+    if value == "1":
+        return True
+    if value == "0":
+        return False
+    raise RuntimeError(
+        f"{SESSIONS_ONLY_KEY}={raw!r} in {source} is neither '1' nor '0'. "
+        f"Refusing to guess whether this host reaches the Keel directly or "
+        f"only through the Individuator's forwarding socket: remove the line "
+        f"for the default (not sessions-only).")
+
+
 def expanded(raw: str, home: Path | None = None) -> Path:
     """`raw` with a leading `~` expanded against the PASSWD home.
 

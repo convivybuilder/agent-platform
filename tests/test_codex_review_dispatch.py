@@ -16,10 +16,21 @@ from pathlib import Path
 
 import pytest
 
+import run_sandbox as _RS
+
 ROOT = Path(__file__).resolve().parent.parent
 TOOLS = ROOT / "tools"
 
 MODEL = "gpt-6-astra"
+
+# Captured at import time, before the autouse `_stub_review_clone` fixture below
+# ever stands in for either — `agentctl.RS` and this file's own `RS` fixture are
+# the SAME module object, so reading `RS.create_codex_review_clone` from inside a
+# test body would read back whatever the autouse fixture already put there, not
+# the real function (the same hazard test_run_sandbox.py's own `_inside_dispatched_
+# run` capture avoids, for the same reason).
+_REAL_CREATE_CODEX_REVIEW_CLONE = _RS.create_codex_review_clone
+_REAL_REMOVE_CODEX_REVIEW_CLONE = _RS.remove_codex_review_clone
 
 
 @pytest.fixture
@@ -51,6 +62,19 @@ def _codex_version(CP, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_real_xcode_select(CP, monkeypatch):
+    """CQ·728: `_run_codex_review_session` resolves `RS.create_codex_review_git_
+    path_dir()` on every launch (round 1 narrowed this from the whole-`usr/bin`
+    `RS.codex_git_path_prefix()`, still stubbed here too since `probe_env`'s own
+    default falls back to it). Both stubbed to None by default so no test here
+    shells out to a real `xcode-select`, nor leaves a real one's symlink
+    directory behind. The PATH-prepend tests below override the git-path-dir stub
+    back to a real directory to exercise the real behaviour."""
+    monkeypatch.setattr(CP.RS, "codex_git_path_prefix", lambda: None)
+    monkeypatch.setattr(CP.RS, "create_codex_review_git_path_dir", lambda: None)
+
+
+@pytest.fixture(autouse=True)
 def _no_real_ci_read(agentctl, monkeypatch):
     """Every launch through `_run_codex_review_session` now reads CI for its
     prompt (`_codex_review_ci_section`), which calls `agentctl._gh_api_json`.
@@ -58,6 +82,30 @@ def _no_real_ci_read(agentctl, monkeypatch):
     shells out to a real `gh` unless it overrides this stub itself to exercise
     that read directly (the file's own "NO TEST HERE CALLS GITHUB" rule)."""
     monkeypatch.setattr(agentctl, "_gh_api_json", lambda path, env=None: None)
+
+
+@pytest.fixture(autouse=True)
+def _stub_review_clone(agentctl, monkeypatch):
+    """`_run_codex_review_session` now launches Codex against a standalone clone
+    of `worktree` (`RS.create_codex_review_clone`), never `worktree` itself — but
+    every test in this file builds its own `worktree` as a plain `tmp_path / "wt"`
+    directory, usually not even a git repository, and pins `review_sha` to a
+    fixed placeholder (`"a" * 40`, `"b" * 40`, ...) that names no real commit. A
+    real `git clone`/`checkout` of either would fail every one of them for a
+    reason that has nothing to do with what they test.
+
+    Stubbed here to identity — `create_codex_review_clone` returns `worktree`
+    unchanged, `remove_codex_review_clone` is a no-op — so the launch mechanics
+    this file already tests (its `-C`/cwd, the permissions profile's reopened
+    `worktree`, the prompt's worktree directive) stay exactly as they were before
+    this fix. The clone mechanism's own real behaviour is tested directly against
+    `run_sandbox.py` (`tests/test_run_sandbox.py`) and once, end to end with a
+    real git repository, below (`test_the_launch_runs_against_a_standalone_clone_
+    not_the_worktree_itself`), which overrides this stub back to the real
+    functions."""
+    monkeypatch.setattr(agentctl.RS, "create_codex_review_clone",
+                        lambda source, commit: Path(source))
+    monkeypatch.setattr(agentctl.RS, "remove_codex_review_clone", lambda clone_dir: None)
 
 
 def _trust(home):
@@ -142,7 +190,7 @@ def _fake_post(calls, *, returncode=0, stdout="posted", stderr=""):
 
 def _dispatch(agentctl, tmp_path, runs_root, monkeypatch, codex_bin, home, *,
              pr=42, repo="agent-platform", review_sha="a" * 40, task="review this",
-             agent_name="reviewer"):
+             agent_name="reviewer", issue=None):
     """Drive `_run_session` the way `_spawn_dispatch` does for a `--pr`-pinned
     review-class dispatch: `review_sha`/`pr` already resolved, `run_dir`/`worktree`
     already allocated. Bypasses the worktree/profile machinery `test_spawn_sandbox.
@@ -151,7 +199,13 @@ def _dispatch(agentctl, tmp_path, runs_root, monkeypatch, codex_bin, home, *,
 
     `agent_name` is the dispatched role (CQ·526's `shadow-reviewer` as well as
     the two gating roles) — the Codex launch path itself does not branch on
-    which review-class role it is, so one helper drives both."""
+    which review-class role it is, so one helper drives both.
+
+    `issue` (platform/specs/library-card-client-plan PR 5, S7): `_run_session`'s
+    `is_codex_model` branch returns into `_run_codex_review_session` BEFORE the
+    card step is ever reached (that step lives further down `_run_session`'s own
+    body, past the slot-reservation retry loop a Codex dispatch never reaches) —
+    `None` (every pre-existing caller) is unchanged."""
     import telemetry as T
 
     monkeypatch.setattr(T, "RUNS_ROOT", runs_root)
@@ -162,7 +216,7 @@ def _dispatch(agentctl, tmp_path, runs_root, monkeypatch, codex_bin, home, *,
     worktree = tmp_path / "wt"
     worktree.mkdir(exist_ok=True)
     args = types.SimpleNamespace(agent=agent_name, task=task, parent=None, dry_run=False,
-                                 label=None, model=None, issue=None, reason=None)
+                                 label=None, model=None, issue=issue, reason=None)
     agent = {"body": "You are the reviewer.", "model_alias": MODEL, "source": "roster"}
     rc = agentctl._run_session(
         args=args, agent=agent, run_id=run_id, run_dir=run_dir, worktree=worktree,
@@ -268,6 +322,38 @@ def test_registration_skipped_for_a_codex_dispatch_still_launches_codex(
     meta = json.loads((run_dir / "meta.json").read_text())
     assert meta["individuator_registered"] is False
     assert meta["individuator_skipped"] == "not_installed"
+
+
+def test_a_codex_dispatch_given_issue_takes_no_card_step(
+        agentctl, CP, home, tmp_path, runs_root, monkeypatch):
+    """platform/specs/library-card-client-plan PR 5 (S7): `is_codex_model`'s
+    own branch returns into `_run_codex_review_session` before `_run_session`
+    ever reaches the card step (which lives further down that function's own
+    body, past the slot-reservation retry loop a Codex dispatch never runs) —
+    so a Codex dispatch given `--issue` sends no checkout, calls neither
+    `card_status` nor `_checkout_and_redeem_card`, and still records `issue`
+    on meta.json exactly as before this slice."""
+    def _unreached_status(**_kw):
+        raise AssertionError("card_status must never be called for a codex dispatch")
+    monkeypatch.setattr(agentctl.IC, "card_status", _unreached_status)
+
+    def _unreached_checkout(*_a, **_kw):
+        raise AssertionError("_checkout_and_redeem_card must never be called for a codex dispatch")
+    monkeypatch.setattr(agentctl, "_checkout_and_redeem_card", _unreached_checkout)
+
+    _probe_passed(CP, home)
+    codex_bin, launch_path = _stub_codex(
+        tmp_path, last_message=json.dumps({"verdict": "APPROVE", "body": "ok"}))
+    monkeypatch.setattr(agentctl.RV, "post", _fake_post([]))
+
+    rc, _run_id, run_dir = _dispatch(agentctl, tmp_path, runs_root, monkeypatch,
+                                     codex_bin, home, issue="issue_test_codex_card")
+
+    assert rc == 0
+    assert launch_path.exists()
+    meta = json.loads((run_dir / "meta.json").read_text())
+    assert meta["issue"] == "issue_test_codex_card"
+    assert "library_card" not in meta
 
 
 def test_the_verdict_schema_constant_satisfies_strict_mode(agentctl):
@@ -421,6 +507,95 @@ def test_the_launch_is_read_only_with_the_allowlisted_env_and_the_real_run_id(
     assert len(calls) == 1
 
 
+def test_the_launch_prepends_a_git_only_directory_to_path(
+        agentctl, CP, CB, RS, home, tmp_path, runs_root, monkeypatch):
+    """CQ·728 round 1: a Codex reviewer launch's PATH gets a directory holding
+    only a `git` symlink prepended, ahead of everything else already on PATH,
+    so `git` resolves to the real binary there rather than the `/usr/bin`
+    xcrun dispatch stub (shadow-reviewer run-58efd4b0, 2026-11-24) — its own
+    cache write fails inside this launch's read-only sandbox. Narrower than
+    the whole resolved `usr/bin`: the prepended directory holds nothing else
+    (round 1 review — a wider prepend moves that directory's own `python3`/
+    `make`/`swift`/etc ahead of `/usr/bin` too, for no reason the failure
+    needs)."""
+    _probe_passed(CP, home)
+    git_path_dir = tmp_path / "git-path-dir"
+    git_path_dir.mkdir()
+    (git_path_dir / "git").write_text("#!/bin/sh\n")
+    monkeypatch.setattr(CP.RS, "create_codex_review_git_path_dir", lambda: git_path_dir)
+    codex_bin, launch_path = _stub_codex(
+        tmp_path, last_message=json.dumps({"verdict": "APPROVE", "body": "Looks good."}))
+    calls = []
+    monkeypatch.setattr(agentctl.RV, "post", _fake_post(calls))
+
+    rc, run_id, run_dir = _dispatch(agentctl, tmp_path, runs_root, monkeypatch,
+                                    codex_bin, home)
+
+    env = json.loads(launch_path.read_text())["env"]
+    assert Path(env["PATH"].split(os.pathsep)[0]) == git_path_dir
+    assert rc == 0
+    assert len(calls) == 1
+
+
+def test_a_failed_developer_dir_resolution_leaves_path_unchanged_and_logs_once(
+        agentctl, CP, CB, RS, home, tmp_path, runs_root, monkeypatch, capsys):
+    """CQ·728: when the active developer directory cannot be resolved, the
+    launch's PATH is exactly what it would otherwise have been, and the
+    dispatcher logs one line about it — the launch itself is never refused
+    over this (`codex_probe.probe_env`'s own fallback)."""
+    _probe_passed(CP, home)
+    monkeypatch.setattr(CP.RS, "create_codex_review_git_path_dir", lambda: None)
+    codex_bin, launch_path = _stub_codex(
+        tmp_path, last_message=json.dumps({"verdict": "APPROVE", "body": "Looks good."}))
+    calls = []
+    monkeypatch.setattr(agentctl.RV, "post", _fake_post(calls))
+    expected_path = f"{codex_bin.parent}:{os.environ.get('PATH', '')}"
+
+    rc, run_id, run_dir = _dispatch(agentctl, tmp_path, runs_root, monkeypatch,
+                                    codex_bin, home)
+
+    env = json.loads(launch_path.read_text())["env"]
+    assert env["PATH"] == expected_path
+    err = capsys.readouterr().err
+    assert "could not resolve" in err
+    assert rc == 0
+    assert len(calls) == 1
+
+
+def test_the_git_path_dir_is_removed_after_the_launch_on_success_and_failure(
+        agentctl, CP, CB, RS, home, tmp_path, runs_root, monkeypatch):
+    """CQ·728 round 1: `RS.create_codex_review_git_path_dir()`'s own directory is
+    removed on every exit path of the launch it was made for, the same contract
+    `review_clone_dir` already keeps — proven here on both a successful verdict
+    and a `codex exec` launch failure (`OSError` from `subprocess.Popen`)."""
+    _probe_passed(CP, home)
+    git_path_dir = tmp_path / "git-path-dir"
+    git_path_dir.mkdir()
+    (git_path_dir / "git").write_text("#!/bin/sh\n")
+    monkeypatch.setattr(CP.RS, "create_codex_review_git_path_dir", lambda: git_path_dir)
+    codex_bin, launch_path = _stub_codex(
+        tmp_path, last_message=json.dumps({"verdict": "APPROVE", "body": "Looks good."}))
+    calls = []
+    monkeypatch.setattr(agentctl.RV, "post", _fake_post(calls))
+
+    _dispatch(agentctl, tmp_path, runs_root, monkeypatch, codex_bin, home)
+
+    assert not git_path_dir.exists()
+
+    git_path_dir2 = tmp_path / "git-path-dir-2"
+    git_path_dir2.mkdir()
+    (git_path_dir2 / "git").write_text("#!/bin/sh\n")
+    monkeypatch.setattr(CP.RS, "create_codex_review_git_path_dir", lambda: git_path_dir2)
+
+    def boom(*a, **kw):
+        raise OSError("no such codex binary")
+    monkeypatch.setattr(agentctl.subprocess, "Popen", boom)
+
+    _dispatch(agentctl, tmp_path, runs_root, monkeypatch, codex_bin, home)
+
+    assert not git_path_dir2.exists()
+
+
 def test_the_shadow_reviewer_dispatch_resolves_to_gpt_6_astra_on_the_codex_path(
         agentctl, CP, CB, home, tmp_path, runs_root, monkeypatch):
     """CQ·526: `shadow-reviewer` is review-class (`_is_review_agent`), so a
@@ -508,6 +683,125 @@ def test_the_launch_threads_the_worktrees_git_dir_to_the_read_allowlist(
     git_dir = RS.git_common_dir(worktree)
     assert git_dir is not None
     assert f'{json.dumps(str(git_dir))}={json.dumps("read")}' in overrides
+
+
+# --- the standalone review clone (issue_01M8518JBVEHAQ6Y3Y4PJ97CPH) --------------
+#
+# Every test above uses `_stub_review_clone`'s identity stub (autouse), so none of
+# them exercises a real `git clone`. These three override that stub back to the
+# real `RS.create_codex_review_clone`/`remove_codex_review_clone` and give
+# `worktree` a real git repository, so the clone mechanism itself is pinned
+# end to end through the dispatch path (the function's own unit tests, in
+# tests/test_run_sandbox.py, cover the "outside the home"/"no alternates" shape
+# directly).
+
+def _real_git_repo(worktree, *, commit=True):
+    """A real, tiny git repository at `worktree`, with one commit on `main` when
+    `commit` is True (the common case: a clone needs something to check out).
+    Returns the commit sha, or None when `commit` is False."""
+    worktree.mkdir(exist_ok=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(worktree)], check=True)
+    subprocess.run(["git", "-C", str(worktree), "config", "user.email", "t@example.invalid"],
+                   check=True)
+    subprocess.run(["git", "-C", str(worktree), "config", "user.name", "Test"], check=True)
+    if not commit:
+        return None
+    (worktree / "f.txt").write_text("hello\n")
+    subprocess.run(["git", "-C", str(worktree), "add", "f.txt"], check=True)
+    subprocess.run(["git", "-C", str(worktree), "commit", "-q", "-m", "c1"], check=True)
+    return subprocess.run(["git", "-C", str(worktree), "rev-parse", "HEAD"],
+                          check=True, capture_output=True, text=True).stdout.strip()
+
+
+def _unstub_review_clone(agentctl, monkeypatch):
+    monkeypatch.setattr(agentctl.RS, "create_codex_review_clone",
+                        _REAL_CREATE_CODEX_REVIEW_CLONE)
+    monkeypatch.setattr(agentctl.RS, "remove_codex_review_clone",
+                        _REAL_REMOVE_CODEX_REVIEW_CLONE)
+
+
+def test_the_launch_runs_against_a_standalone_clone_not_the_worktree_itself(
+        agentctl, CP, RS, home, tmp_path, runs_root, monkeypatch):
+    """A linked worktree's own `.git` file names a gitdir under the primary
+    checkout's `.git/worktrees/<name>`, and resolving that real path means
+    `lstat`-ing every ancestor up through the account home — which Codex's own
+    read-only sandbox refuses the same way it refuses a read (live findings,
+    codex-cli 0.161.0, 2026-11-23). The fix: Codex never runs against `worktree`
+    directly. It runs against a standalone clone of it, so this launch's own
+    `-C`/cwd and the directory `read_allowlist` reopens are neither `worktree`
+    nor anything nested inside it — and that clone is gone once the run ends."""
+    _unstub_review_clone(agentctl, monkeypatch)
+    _probe_passed(CP, home)
+    worktree = tmp_path / "wt"
+    sha = _real_git_repo(worktree)
+    codex_bin, launch_path = _stub_codex(
+        tmp_path, last_message=json.dumps({"verdict": "APPROVE", "body": "ok"}))
+    monkeypatch.setattr(agentctl.RV, "post", _fake_post([]))
+
+    rc, run_id, run_dir = _dispatch(agentctl, tmp_path, runs_root, monkeypatch,
+                                    codex_bin, home, review_sha=sha)
+
+    assert rc == 0
+    launch = json.loads(launch_path.read_text())
+    clone_dir = Path(launch["cwd"])
+    assert launch["argv"][launch["argv"].index("-C") + 1] == str(clone_dir)
+    assert clone_dir != worktree
+    assert not clone_dir.is_relative_to(worktree)
+    assert not worktree.is_relative_to(clone_dir)
+    overrides = next(a for a in launch["argv"] if a.startswith("permissions."))
+    assert f'{json.dumps(str(clone_dir))}={json.dumps("read")}' in overrides, (
+        "the clone, not the worktree, is what read_allowlist reopens now")
+    assert f'{json.dumps(str(worktree))}={json.dumps("read")}' not in overrides
+    assert launch["env"]["GIT_CONFIG_GLOBAL"] == "/dev/null"
+    assert not clone_dir.exists(), "the clone must be removed once the run ends"
+
+
+def test_the_review_clone_is_removed_even_when_the_launch_itself_errors(
+        agentctl, CP, RS, home, tmp_path, runs_root, monkeypatch):
+    """The clone is made inside the function's own `try`, cleaned up in its
+    `finally` — so a launch that runs but ends in an errored outcome (here: no
+    parseable verdict) still leaves no clone behind, not only the happy path
+    the previous test covers."""
+    _unstub_review_clone(agentctl, monkeypatch)
+    _probe_passed(CP, home)
+    worktree = tmp_path / "wt"
+    sha = _real_git_repo(worktree)
+    codex_bin, launch_path = _stub_codex(tmp_path, last_message=None, stream="")
+    monkeypatch.setattr(agentctl.RV, "post", _fake_post([]))
+
+    rc, run_id, run_dir = _dispatch(agentctl, tmp_path, runs_root, monkeypatch,
+                                    codex_bin, home, review_sha=sha)
+
+    assert rc == 1
+    outcome = json.loads((run_dir / "outcome.json").read_text())
+    assert outcome["exit_status"] == "errored"
+    launch = json.loads(launch_path.read_text())
+    clone_dir = Path(launch["cwd"])
+    assert clone_dir != worktree
+    assert not clone_dir.exists(), "the clone must be removed even on an errored outcome"
+
+
+def test_a_review_sha_absent_from_the_worktree_errors_before_any_codex_launch(
+        agentctl, CP, RS, home, tmp_path, runs_root, monkeypatch):
+    """`review_sha` names no commit the clone's own checkout can find: the clone
+    step itself fails, Codex is never launched, and the run errors with a reason
+    naming the clone rather than an opaque git failure."""
+    _unstub_review_clone(agentctl, monkeypatch)
+    _probe_passed(CP, home)
+    worktree = tmp_path / "wt"
+    _real_git_repo(worktree)
+    codex_bin, launch_path = _stub_codex(
+        tmp_path, last_message=json.dumps({"verdict": "APPROVE", "body": "ok"}))
+    monkeypatch.setattr(agentctl.RV, "post", _fake_post([]))
+
+    rc, run_id, run_dir = _dispatch(agentctl, tmp_path, runs_root, monkeypatch,
+                                    codex_bin, home, review_sha="f" * 40)
+
+    assert rc == 2
+    assert not launch_path.exists(), "codex must never be launched"
+    outcome = json.loads((run_dir / "outcome.json").read_text())
+    assert outcome["exit_status"] == "errored"
+    assert "could not prepare the Codex review clone" in outcome["error_reason"]
 
 
 def test_the_launch_threads_the_runs_own_run_dir_to_the_read_allowlist(

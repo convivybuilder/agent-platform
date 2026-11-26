@@ -32,6 +32,7 @@ from pathlib import Path
 import pytest
 
 import publish_scan
+from mint_token_lifecycle import RevocationLedger
 
 
 # A fake publish-engine, controlled entirely by env vars this file sets, so each
@@ -1279,35 +1280,60 @@ def test_private_and_machine_names_files_honour_operator_config_keys(tmp_path, m
 
 # --- a dispatched run's own git object-store redirect must never reach Shipwright -----
 
-def _real_shipwright_checkout(root: Path) -> Path:
-    """A real git repository under `root`, with `origin/main` naming a commit that holds
-    a real `bin/publish-engine` file — built with real git commands so the tests below
-    exercise `_export_shipwright_tree`'s actual `git archive` subprocess, never a stub.
+def _shipwright_origin_repo(root: Path, *, engine_text: str = "#!/usr/bin/env python3\n") -> Path:
+    """A bare repository standing in for Shipwright's real GitHub `origin`, with a
+    `main` branch holding a real `bin/publish-engine` file — the thing
+    `_fetch_shipwright_main` now fetches into this scan's own mirror, and the ONLY
+    repository whose content `_export_shipwright_tree` ever ends up exporting."""
+    origin = root / "shipwright-origin.git"
+    sp.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+    push_from = root / "shipwright-push-from"
+    sp.run(["git", "init", "-q", "-b", "main", str(push_from)], check=True)
+    engine = push_from / "bin" / "publish-engine"
+    engine.parent.mkdir(parents=True)
+    engine.write_text(engine_text)
+    engine.chmod(engine.stat().st_mode | stat.S_IEXEC)
+    sp.run(["git", "-C", str(push_from), "add", "-A"], check=True)
+    sp.run(["git", "-C", str(push_from), "-c", "user.email=t@t.example", "-c", "user.name=t",
+            "commit", "-q", "-m", "x"], check=True)
+    sp.run(["git", "-C", str(push_from), "push", "-q", str(origin), "main:main"], check=True)
+    return origin
 
-    `origin` is a real remote, added pointing at the checkout itself, with `refs/heads/main`
-    set to the same commit as `refs/remotes/origin/main` below — `_export_shipwright_tree`
-    now fetches `origin`'s `main` before archiving (this work item), so a caller exercising
-    its `git archive` alone, with no interest in the fetch, needs that fetch to find a real
-    `origin` remote with a real `main` branch to succeed against, even though fetching a
-    checkout from itself changes nothing it already has."""
+
+def _push_an_update(push_from_parent: Path, origin: Path, engine_text: str) -> None:
+    """Advances `origin`'s own `main` by one commit, through a FRESH clone (never the
+    `push_from` tree `_shipwright_origin_repo` already discarded) — the shape that
+    makes a re-fetch of the mirror the only way to see the update."""
+    push_from = push_from_parent / "shipwright-push-from-2"
+    sp.run(["git", "clone", "-q", str(origin), str(push_from)], check=True)
+    (push_from / "bin" / "publish-engine").write_text(engine_text)
+    sp.run(["git", "-C", str(push_from), "add", "-A"], check=True)
+    sp.run(["git", "-C", str(push_from), "-c", "user.email=t@t.example", "-c", "user.name=t",
+            "commit", "-q", "-m", "updated main"], check=True)
+    sp.run(["git", "-C", str(push_from), "push", "-q", str(origin), "main:main"], check=True)
+
+
+def _real_shipwright_checkout(root: Path, origin: Path) -> Path:
+    """A real git repository under `root`, on branch `trunk` — never `main`, and never
+    holding `bin/publish-engine` at all — with its own `origin` remote pointed at
+    `origin`. `_fetch_shipwright_main` reads this checkout ONLY for its `origin` URL
+    (`_shipwright_origin_url`), so the checkout's own branch, history and content have
+    nothing to do with what `_export_shipwright_tree` ends up exporting; this fixture
+    is deliberately built to hold none of it, so a test that still passes proves the
+    checkout itself was never read for anything else."""
     checkout = root / "shipwright"
     sp.run(["git", "init", "-q", "-b", "trunk", str(checkout)], check=True)
-    engine = checkout / "bin" / "publish-engine"
-    engine.parent.mkdir(parents=True)
-    engine.write_text("#!/usr/bin/env python3\n")
+    (checkout / "unrelated.txt").write_text("checkout content; the scan must never read this\n")
     sp.run(["git", "-C", str(checkout), "add", "-A"], check=True)
     sp.run(["git", "-C", str(checkout), "-c", "user.email=t@t.example", "-c", "user.name=t",
             "commit", "-q", "-m", "x"], check=True)
-    sp.run(["git", "-C", str(checkout), "update-ref", "refs/remotes/origin/main", "HEAD"],
-           check=True)
-    sp.run(["git", "-C", str(checkout), "update-ref", "refs/heads/main", "HEAD"], check=True)
-    sp.run(["git", "-C", str(checkout), "remote", "add", "origin", str(checkout)], check=True)
+    sp.run(["git", "-C", str(checkout), "remote", "add", "origin", str(origin)], check=True)
     return checkout
 
 
 @pytest.mark.parametrize("var", ["GIT_DIR", "GIT_OBJECT_DIRECTORY"])
 def test_export_shipwright_tree_strips_a_dispatched_runs_object_redirect(
-        tmp_path, monkeypatch, var):
+        tmp_path, monkeypatch, var, _shipwright_mirror_off_the_real_account_home):
     """`tests/conftest.py` strips the fixed three-variable redirect set from
     `os.environ` once, at collection time, so a test that wants to exercise
     `_clean_git_env`'s OWN stripping has to set one back, past that — this
@@ -1321,28 +1347,33 @@ def test_export_shipwright_tree_strips_a_dispatched_runs_object_redirect(
     bug found by hand while building this module, where a dispatched run's environment
     redirected git against Shipwright into agent-platform's own object store and read back
     no objects. `_clean_git_env` strips both (along with every other var `git rev-parse
-    --local-env-vars` names) before `_export_shipwright_tree`'s subprocess call, so this
-    must still succeed with either one set."""
-    checkout = _real_shipwright_checkout(tmp_path)
+    --local-env-vars` names) before `_export_shipwright_tree`'s subprocess calls (the fetch
+    into the mirror, and the archive out of it), so this must still succeed with either
+    one set."""
+    monkeypatch.delenv("AGENTCTL_RUN_ID", raising=False)
+    origin = _shipwright_origin_repo(tmp_path)
+    checkout = _real_shipwright_checkout(tmp_path, origin)
     monkeypatch.setenv(var, str(tmp_path / "not-shipwrights-objects"))
     dest = publish_scan._export_shipwright_tree(checkout)
     assert (dest / "bin" / "publish-engine").is_file()
 
 
 def test_export_shipwright_tree_is_unaffected_by_alternate_object_directories_alone(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, _shipwright_mirror_off_the_real_account_home):
     """`GIT_ALTERNATE_OBJECT_DIRECTORIES` is consulted only AFTER git's own default object
     store, never instead of it — unlike `GIT_DIR` and `GIT_OBJECT_DIRECTORY`, which each
     override discovery outright, setting this alone (confirmed by hand against this exact
     fixture, pointed at a directory holding none of Shipwright's objects) still lets `git
-    archive` succeed, because Shipwright's checkout's own `.git/objects` already has
-    everything the archive needs. `_clean_git_env` strips it anyway, for symmetry with every
-    other variable `git rev-parse --local-env-vars` names — not because an occurrence was
+    archive` succeed, because the mirror's own `.git/objects` already has everything the
+    archive needs. `_clean_git_env` strips it anyway, for symmetry with every other
+    variable `git rev-parse --local-env-vars` names — not because an occurrence was
     found where this module's own git calls break without that strip: removing this one
     variable from `_clean_git_env`'s strip set does NOT turn this test red. The two tests
     above are the ones that catch a regression; this one records why a third, parallel test
     for this variable would not."""
-    checkout = _real_shipwright_checkout(tmp_path)
+    monkeypatch.delenv("AGENTCTL_RUN_ID", raising=False)
+    origin = _shipwright_origin_repo(tmp_path)
+    checkout = _real_shipwright_checkout(tmp_path, origin)
     monkeypatch.setenv("GIT_ALTERNATE_OBJECT_DIRECTORIES", str(tmp_path / "not-shipwrights-objects"))
     dest = publish_scan._export_shipwright_tree(checkout)
     assert (dest / "bin" / "publish-engine").is_file()
@@ -1352,26 +1383,29 @@ def test_export_shipwright_tree_is_unaffected_by_alternate_object_directories_al
 # ships 3.11.2; the keyword arrived in 3.11.4) -------------------------------
 
 def test_export_shipwright_tree_extracts_a_real_archive_when_the_data_filter_is_unsupported(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, _shipwright_mirror_off_the_real_account_home):
     """Python 3.11.2 — Debian 12's own packaged Python, and the minimum this gate
     supports — has no `tarfile.data_filter`: the `filter` keyword `extractall` needs to
     request it arrived only in 3.11.4, and passing it anyway raises `TypeError` before
     extraction starts. `_export_shipwright_tree` must still extract a real, ordinary
     archive end to end on such a Python."""
+    monkeypatch.delenv("AGENTCTL_RUN_ID", raising=False)
     monkeypatch.delattr(tarfile, "data_filter", raising=False)
-    checkout = _real_shipwright_checkout(tmp_path)
+    origin = _shipwright_origin_repo(tmp_path)
+    checkout = _real_shipwright_checkout(tmp_path, origin)
     dest = publish_scan._export_shipwright_tree(checkout)
     assert (dest / "bin" / "publish-engine").is_file()
 
 
 def test_export_shipwright_tree_never_passes_the_filter_keyword_when_unsupported(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, _shipwright_mirror_off_the_real_account_home):
     """A stricter check than the test above: rather than merely observing that
     extraction succeeds (which it would on THIS Python even if `filter` were passed,
     since this Python actually has `data_filter`), this makes `TarFile.extractall`
     itself raise exactly the `TypeError` Python 3.11.2 raises when handed a `filter` it
     does not understand, so the test only passes if `_export_shipwright_tree`'s fallback
     branch truly never passes the keyword at all."""
+    monkeypatch.delenv("AGENTCTL_RUN_ID", raising=False)
     monkeypatch.delattr(tarfile, "data_filter", raising=False)
     real_extractall = tarfile.TarFile.extractall
 
@@ -1381,7 +1415,8 @@ def test_export_shipwright_tree_never_passes_the_filter_keyword_when_unsupported
         return real_extractall(self, path, members, numeric_owner=numeric_owner)
 
     monkeypatch.setattr(tarfile.TarFile, "extractall", rejects_filter_kwarg)
-    checkout = _real_shipwright_checkout(tmp_path)
+    origin = _shipwright_origin_repo(tmp_path)
+    checkout = _real_shipwright_checkout(tmp_path, origin)
     dest = publish_scan._export_shipwright_tree(checkout)
     assert (dest / "bin" / "publish-engine").is_file()
 
@@ -1394,7 +1429,9 @@ def test_export_shipwright_tree_refuses_a_member_that_escapes_the_destination_wh
     whose name is a `../` escape, and confirms the gate refuses it and removes its own
     temp directory, rather than extracting it outside the destination."""
     monkeypatch.delattr(tarfile, "data_filter", raising=False)
-    monkeypatch.setattr(publish_scan, "_fetch_shipwright_main", lambda checkout: None)
+    mirror = tmp_path / "mirror.git"
+    mirror.mkdir()
+    monkeypatch.setattr(publish_scan, "_fetch_shipwright_main", lambda checkout: mirror)
 
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tar:
@@ -1408,7 +1445,7 @@ def test_export_shipwright_tree_refuses_a_member_that_escapes_the_destination_wh
     checkout.mkdir()
 
     def fake_git_archive(args, **kwargs):
-        assert args[:4] == ["git", "-C", str(checkout), "archive"]
+        assert args[:4] == ["git", "-C", str(mirror), "archive"]
         return sp.CompletedProcess(args, 0, stdout=tar_bytes, stderr=b"")
 
     monkeypatch.setattr(publish_scan.subprocess, "run", fake_git_archive)
@@ -1573,16 +1610,20 @@ def test_a_clean_scan_runs_with_no_unchecked_words_and_no_registry_forwarded(
     assert lines["HAS_BUILDER_MACHINE_NAMES"] == "True"
 
 
-# --- `_export_shipwright_tree` fetches Shipwright's own origin/main before --
-# --- archiving it (2026-10-31: after a Shipwright merge at 15:43:07Z, every
-# --- `agentctl publish` refused for hours on a finding that merge had already
-# --- fixed, because nothing here ever fetched this checkout). A fake `git`
-# --- binary, prepended onto PATH, forwards every command to the real `git`
+# --- `_export_shipwright_tree` fetches Shipwright's own main, into this scan's own --
+# --- bare mirror, before archiving it (2026-10-31: after a Shipwright merge at
+# --- 15:43:07Z, every `agentctl publish` refused for hours on a finding that merge
+# --- had already fixed, because nothing here ever fetched this checkout; 2026-11-18:
+# --- fetching straight into Shipwright's SHARED checkout then let an unrelated
+# --- dispatched run's own leftover branch ref there fail the fetch's post-fetch
+# --- connectivity check and refuse every publish on the machine — this work item
+# --- moved the fetch destination to a mirror no crew ever writes a ref into). A fake
+# --- `git` binary, prepended onto PATH, forwards every command to the real `git`
 # --- except `fetch`, which it records and can fail or hang on cue — the same
-# --- env-var-controlled-fake pattern `_FAKE_ENGINE` above uses for
-# --- publish-engine, applied to git itself so these tests see the exact argv
-# --- `_fetch_shipwright_main` sends a real subprocess, never a canned
-# --- `subprocess.run` return value standing in for one. ---------------------
+# --- env-var-controlled-fake pattern `_FAKE_ENGINE` above uses for publish-engine,
+# --- applied to git itself so these tests see the exact argv `_fetch_shipwright_main`
+# --- sends a real subprocess, never a canned `subprocess.run` return value standing
+# --- in for one. ---------------------------------------------------------------------
 
 _FAKE_GIT = textwrap.dedent('''\
     #!/usr/bin/env python3
@@ -1654,34 +1695,29 @@ def _install_fake_git(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
 
 
-def _real_shipwright_checkout_with_scan_engine(root: Path) -> Path:
-    """Like `_real_shipwright_checkout`, but `bin/publish-engine` is the real,
-    env-var-driven `_FAKE_ENGINE` script rather than an empty stand-in, so a
-    test can run `scan_commits` itself end to end against this checkout
-    instead of stubbing `_export_shipwright_tree` outright."""
-    checkout = root / "shipwright"
-    sp.run(["git", "init", "-q", "-b", "trunk", str(checkout)], check=True)
-    engine = checkout / "bin" / "publish-engine"
-    engine.parent.mkdir(parents=True)
-    engine.write_text(_FAKE_ENGINE)
-    engine.chmod(engine.stat().st_mode | stat.S_IEXEC)
-    sp.run(["git", "-C", str(checkout), "add", "-A"], check=True)
-    sp.run(["git", "-C", str(checkout), "-c", "user.email=t@t.example", "-c", "user.name=t",
-            "commit", "-q", "-m", "x"], check=True)
-    sp.run(["git", "-C", str(checkout), "update-ref", "refs/remotes/origin/main", "HEAD"],
-           check=True)
-    sp.run(["git", "-C", str(checkout), "update-ref", "refs/heads/main", "HEAD"], check=True)
-    sp.run(["git", "-C", str(checkout), "remote", "add", "origin", str(checkout)], check=True)
-    return checkout
+def _real_shipwright_checkout_with_scan_engine(root: Path, origin: Path) -> Path:
+    """Like `_real_shipwright_checkout`, but `origin`'s own `main` carries the real,
+    env-var-driven `_FAKE_ENGINE` script rather than an empty stand-in, so a test can
+    run `scan_commits` itself end to end against this checkout instead of stubbing
+    `_export_shipwright_tree` outright."""
+    return _real_shipwright_checkout(root, origin)
 
 
-def test_agentctl_run_id_skips_the_fetch_and_the_engine_still_runs(tmp_path, monkeypatch, names_files):
-    """A dispatched run's own sandbox denies a write into the Shipwright checkout
-    (`run_sandbox.py`), so `_fetch_shipwright_main` must not even try the fetch
-    when `AGENTCTL_RUN_ID` names one — but the scan itself must still run,
-    against `origin/main` exactly as this checkout already has it."""
+def test_agentctl_run_id_skips_the_fetch_and_the_engine_still_runs(
+        tmp_path, monkeypatch, names_files, _shipwright_mirror_off_the_real_account_home):
+    """A dispatched run's own sandbox denies a write anywhere under
+    `.local/state/agent-platform` — this scan's own mirror included
+    (`run_sandbox.py`) — so `_fetch_shipwright_main` must not even try the fetch when
+    `AGENTCTL_RUN_ID` names one — but the scan itself must still run, against `main`
+    exactly as the mirror already has it. The mirror is seeded here by one ordinary
+    (non-dispatched) export first, so there is something for the dispatched export to
+    read."""
+    monkeypatch.delenv("AGENTCTL_RUN_ID", raising=False)
+    origin = _shipwright_origin_repo(tmp_path, engine_text=_FAKE_ENGINE)
+    checkout = _real_shipwright_checkout_with_scan_engine(tmp_path, origin)
+    publish_scan._export_shipwright_tree(checkout)  # seeds the mirror
+
     monkeypatch.setenv("AGENTCTL_RUN_ID", "run-test-skip-fetch")
-    checkout = _real_shipwright_checkout_with_scan_engine(tmp_path)
     _install_fake_git(tmp_path, monkeypatch)
     order_log = tmp_path / "order.log"
     monkeypatch.setenv("FAKE_GIT_ORDER_LOG", str(order_log))
@@ -1698,11 +1734,13 @@ def test_agentctl_run_id_skips_the_fetch_and_the_engine_still_runs(tmp_path, mon
     assert order_log.read_text().splitlines() == ["archive"]
 
 
-def test_without_agentctl_run_id_the_fetch_runs(tmp_path, monkeypatch, names_files):
+def test_without_agentctl_run_id_the_fetch_runs(
+        tmp_path, monkeypatch, names_files, _shipwright_mirror_off_the_real_account_home):
     """The counterpart of the test above: with `AGENTCTL_RUN_ID` unset, the fetch
     still runs before the archive, same as before this work item."""
     monkeypatch.delenv("AGENTCTL_RUN_ID", raising=False)
-    checkout = _real_shipwright_checkout_with_scan_engine(tmp_path)
+    origin = _shipwright_origin_repo(tmp_path, engine_text=_FAKE_ENGINE)
+    checkout = _real_shipwright_checkout_with_scan_engine(tmp_path, origin)
     _install_fake_git(tmp_path, monkeypatch)
     order_log = tmp_path / "order.log"
     monkeypatch.setenv("FAKE_GIT_ORDER_LOG", str(order_log))
@@ -1719,60 +1757,132 @@ def test_without_agentctl_run_id_the_fetch_runs(tmp_path, monkeypatch, names_fil
     assert order_log.read_text().splitlines() == ["fetch", "archive"]
 
 
-def _real_shipwright_checkout_with_remote(root: Path) -> tuple[Path, Path]:
-    """A real Shipwright checkout (`_real_shipwright_checkout`'s own shape, on branch
-    `trunk`) plus a SEPARATE bare repository standing in for its `origin`, with a
-    `main` branch the checkout's own `origin/main` has not seen yet — the shape that
-    makes `_fetch_shipwright_main`'s own fetch the only thing that can bring the
-    checkout's `origin/main` up to date."""
-    checkout = _real_shipwright_checkout(root)
-    remote = root / "shipwright-origin.git"
-    sp.run(["git", "init", "-q", "--bare", "-b", "main", str(remote)], check=True)
-    push_from = root / "shipwright-push-from"
-    sp.run(["git", "clone", "-q", str(checkout), str(push_from)], check=True)
-    sp.run(["git", "-C", str(push_from), "checkout", "-q", "-b", "main"], check=True)
-    (push_from / "bin" / "publish-engine").write_text("#!/usr/bin/env python3\n# updated\n")
-    sp.run(["git", "-C", str(push_from), "add", "-A"], check=True)
-    sp.run(["git", "-C", str(push_from), "-c", "user.email=t@t.example", "-c", "user.name=t",
-            "commit", "-q", "-m", "updated main"], check=True)
-    sp.run(["git", "-C", str(push_from), "push", "-q", str(remote), "main:main"], check=True)
-    sp.run(["git", "-C", str(checkout), "remote", "set-url", "origin", str(remote)], check=True)
-    return checkout, remote
+def _real_git(real_git: str, checkout: Path, *args: str) -> sp.CompletedProcess:
+    """A verification-only git call against `checkout`, always the REAL binary
+    (its path captured before `_install_fake_git` touches `PATH`) — so a test
+    confirming the checkout's own state is never itself routed through the
+    fetch stub."""
+    return sp.run([real_git, "-C", str(checkout), *args], capture_output=True, text=True, check=True)
 
 
-def test_fetch_shipwright_main_runs_the_exact_refspec_before_archive(tmp_path, monkeypatch):
+def test_fetch_shipwright_main_runs_the_exact_refspec_into_its_own_mirror(
+        tmp_path, monkeypatch, _shipwright_mirror_off_the_real_account_home):
     monkeypatch.delenv("AGENTCTL_RUN_ID", raising=False)
-    checkout, _remote = _real_shipwright_checkout_with_remote(tmp_path)
+    origin = _shipwright_origin_repo(tmp_path)
+    checkout = _real_shipwright_checkout(tmp_path, origin)
     _install_fake_git(tmp_path, monkeypatch)
     call_log = tmp_path / "fetch-calls.log"
     order_log = tmp_path / "order.log"
     monkeypatch.setenv("FAKE_GIT_FETCH_CALL_LOG", str(call_log))
     monkeypatch.setenv("FAKE_GIT_ORDER_LOG", str(order_log))
 
+    mirror = publish_scan.shipwright_mirror_dir()
     dest = publish_scan._export_shipwright_tree(checkout)
 
     lines = call_log.read_text().splitlines()
     assert lines[0] == (
-        f"-C {checkout} fetch --no-tags origin "
-        f"refs/heads/main:refs/remotes/origin/main"
+        f"-C {mirror} fetch --no-tags {origin} "
+        f"refs/heads/main:refs/heads/main"
     )
     assert lines[1] == "GIT_TERMINAL_PROMPT=0"
     assert order_log.read_text().splitlines() == ["fetch", "archive"]
-    # The fetch actually ran for real (via the fake's own deferral to the real git),
-    # so the archive below reads the UPDATED main the fetch just brought in.
-    assert "# updated" in (dest / "bin" / "publish-engine").read_text()
+    assert (dest / "bin" / "publish-engine").is_file()
+
+
+def test_fetch_shipwright_main_re_fetches_an_update_to_main_on_a_later_call(
+        tmp_path, monkeypatch, _shipwright_mirror_off_the_real_account_home):
+    """The 2026-10-31 bug this fetch exists to fix, replayed against the mirror: a
+    SECOND `_export_shipwright_tree` call, after `origin`'s own `main` has moved on,
+    must read the UPDATED content — proving the mirror is re-fetched, not merely
+    created once and reused stale."""
+    monkeypatch.delenv("AGENTCTL_RUN_ID", raising=False)
+    origin = _shipwright_origin_repo(tmp_path)
+    checkout = _real_shipwright_checkout(tmp_path, origin)
+
+    first = publish_scan._export_shipwright_tree(checkout)
+    assert "updated" not in (first / "bin" / "publish-engine").read_text()
+
+    _push_an_update(tmp_path, origin, "#!/usr/bin/env python3\n# updated\n")
+
+    second = publish_scan._export_shipwright_tree(checkout)
+    assert "# updated" in (second / "bin" / "publish-engine").read_text()
+
+
+def test_a_shipwright_checkout_with_a_dangling_local_branch_still_exports_main(
+        tmp_path, monkeypatch, _shipwright_mirror_off_the_real_account_home):
+    """The 2026-11-18 incident, reproduced directly: a local branch ref in Shipwright's
+    checkout pointing at an object that does not exist anywhere (written straight to
+    the ref file, standing in for a dispatched run's branch whose commit lived only in
+    that run's own private object store) must not stop the scan from fetching and
+    archiving `main` — because `_fetch_shipwright_main` never fetches INTO this
+    checkout at all, so this checkout's own dangling ref is never in any repository
+    git's post-fetch connectivity check ever walks."""
+    monkeypatch.delenv("AGENTCTL_RUN_ID", raising=False)
+    origin = _shipwright_origin_repo(tmp_path)
+    checkout = _real_shipwright_checkout(tmp_path, origin)
+    dangling_ref = checkout / ".git" / "refs" / "heads" / "agent" / "coder-dangling-branch"
+    dangling_ref.parent.mkdir(parents=True)
+    dangling_ref.write_text("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n")
+
+    dest = publish_scan._export_shipwright_tree(checkout)
+    assert (dest / "bin" / "publish-engine").is_file()
+
+
+def _refs_snapshot(checkout: Path) -> dict[str, bytes]:
+    """Every file under `checkout`'s `.git/refs`, plus `packed-refs` when present, as
+    `{relative path: raw bytes}` — read straight off the filesystem rather than
+    through any git command, since `git for-each-ref`/`show-ref` both refuse outright
+    (exit 128, "bad ref"/"missing object") the moment ONE ref in the repository
+    names an object that does not exist, which is exactly the shape the dangling ref
+    below reproduces."""
+    git_dir = checkout / ".git"
+    snapshot: dict[str, bytes] = {}
+    refs_dir = git_dir / "refs"
+    if refs_dir.is_dir():
+        for path in refs_dir.rglob("*"):
+            if path.is_file():
+                snapshot[str(path.relative_to(git_dir))] = path.read_bytes()
+    packed = git_dir / "packed-refs"
+    if packed.is_file():
+        snapshot["packed-refs"] = packed.read_bytes()
+    return snapshot
+
+
+def test_a_scan_leaves_the_shipwright_checkouts_refs_and_config_unchanged(
+        tmp_path, monkeypatch, _shipwright_mirror_off_the_real_account_home):
+    """The checkout is read only for its `origin` URL; it is never fetched into or
+    written, so every ref it already has (including a dangling one of a crew's own)
+    and its own `.git/config` must read back byte-for-byte identical after a scan."""
+    monkeypatch.delenv("AGENTCTL_RUN_ID", raising=False)
+    origin = _shipwright_origin_repo(tmp_path)
+    checkout = _real_shipwright_checkout(tmp_path, origin)
+    dangling_ref = checkout / ".git" / "refs" / "heads" / "agent" / "coder-dangling-branch"
+    dangling_ref.parent.mkdir(parents=True)
+    dangling_ref.write_text("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n")
+
+    refs_before = _refs_snapshot(checkout)
+    config_before = (checkout / ".git" / "config").read_text()
+
+    publish_scan._export_shipwright_tree(checkout)
+
+    refs_after = _refs_snapshot(checkout)
+    config_after = (checkout / ".git" / "config").read_text()
+    assert refs_before == refs_after
+    assert config_before == config_after
 
 
 def test_fetch_shipwright_main_pins_config_regardless_of_the_callers_own_env(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, _shipwright_mirror_off_the_real_account_home):
     """A caller's own `GIT_CONFIG_GLOBAL`, pointed at a config file that could
-    redirect `origin`, must never reach the fetch: `_fetch_shipwright_main` forces
+    redirect the fetch, must never reach it: `_fetch_shipwright_main` forces
     its own `GIT_CONFIG_NOSYSTEM=1` and `GIT_CONFIG_GLOBAL=os.devnull` on top of
     whatever the caller's environment already set, same as `primary_guard.py`'s
     `_SAFE_GIT_ENV` and `dispatch_env.py`'s `git_credential_guard_env` already do
-    for this exact reason."""
+    for this exact reason — unchanged by this work item's move of the fetch
+    destination from Shipwright's checkout to this scan's own mirror."""
     monkeypatch.delenv("AGENTCTL_RUN_ID", raising=False)
-    checkout, _remote = _real_shipwright_checkout_with_remote(tmp_path)
+    origin = _shipwright_origin_repo(tmp_path)
+    checkout = _real_shipwright_checkout(tmp_path, origin)
     _install_fake_git(tmp_path, monkeypatch)
     call_log = tmp_path / "fetch-calls.log"
     monkeypatch.setenv("FAKE_GIT_FETCH_CALL_LOG", str(call_log))
@@ -1790,13 +1900,15 @@ def test_fetch_shipwright_main_pins_config_regardless_of_the_callers_own_env(
 
 
 def test_fetch_shipwright_main_drops_the_callers_ssh_and_proxy_overrides(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, _shipwright_mirror_off_the_real_account_home):
     """A caller's own `GIT_SSH_COMMAND`/`GIT_SSH` or `GIT_PROXY_COMMAND` could run
     an arbitrary command in place of ssh, or route the fetch through a proxy
     that rewrites what `origin` answers; none of the three must reach the
-    fetch."""
+    fetch — unchanged by this work item's move of the fetch destination to this
+    scan's own mirror."""
     monkeypatch.delenv("AGENTCTL_RUN_ID", raising=False)
-    checkout, _remote = _real_shipwright_checkout_with_remote(tmp_path)
+    origin = _shipwright_origin_repo(tmp_path)
+    checkout = _real_shipwright_checkout(tmp_path, origin)
     _install_fake_git(tmp_path, monkeypatch)
     call_log = tmp_path / "fetch-calls.log"
     monkeypatch.setenv("FAKE_GIT_FETCH_CALL_LOG", str(call_log))
@@ -1814,18 +1926,19 @@ def test_fetch_shipwright_main_drops_the_callers_ssh_and_proxy_overrides(
 
 
 def test_fetch_shipwright_main_drops_an_inherited_protocol_limit(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, _shipwright_mirror_off_the_real_account_home):
     """`agentctl publish`'s own push sets `GIT_ALLOW_PROTOCOL=https` on itself
     (`github_app.py`'s `push_env`, scoped to that push's own HTTPS remote); when
     `bin/push-content-gate` runs this module from inside that push's pre-push
     hook, this process inherits that `https`-only value as plain environment.
-    This test's own remote is a local path, which git reaches over its own
+    This test's own origin is a local path, which git reaches over its own
     `file` transport — refused by the inherited `https`-only value just as it
     would be by Shipwright's real SSH origin, and allowed only once the fetch
     drops the variable and runs under git's own default protocol policy, the
     same policy a plain `git push`'s own hook fetch would run under."""
     monkeypatch.delenv("AGENTCTL_RUN_ID", raising=False)
-    checkout, _remote = _real_shipwright_checkout_with_remote(tmp_path)
+    origin = _shipwright_origin_repo(tmp_path)
+    checkout = _real_shipwright_checkout(tmp_path, origin)
     monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "https")
     real_run = sp.run
     fetch_envs = []
@@ -1840,39 +1953,29 @@ def test_fetch_shipwright_main_drops_an_inherited_protocol_limit(
     dest = publish_scan._export_shipwright_tree(checkout)
 
     assert "GIT_ALLOW_PROTOCOL" not in fetch_envs[0]
-    # The fetch actually ran, for real, against the local origin above, so the
-    # archive below reads the UPDATED main the fetch just brought in.
-    assert "# updated" in (dest / "bin" / "publish-engine").read_text()
+    assert (dest / "bin" / "publish-engine").is_file()
 
 
-def _real_git(real_git: str, checkout: Path, *args: str) -> sp.CompletedProcess:
-    """A verification-only git call against `checkout`, always the REAL binary
-    (its path captured before `_install_fake_git` touches `PATH`) — so a test
-    confirming the checkout's own state is never itself routed through the
-    fetch stub."""
-    return sp.run([real_git, "-C", str(checkout), *args], capture_output=True, text=True, check=True)
-
-
-def test_a_failing_fetch_refuses_and_runs_no_engine(tmp_path, monkeypatch, names_files):
+def test_a_failing_fetch_refuses_and_runs_no_engine(
+        tmp_path, monkeypatch, names_files, _shipwright_mirror_off_the_real_account_home):
     monkeypatch.delenv("AGENTCTL_RUN_ID", raising=False)
-    real_git = shutil.which("git")
-    checkout, _remote = _real_shipwright_checkout_with_remote(tmp_path)
+    origin = _shipwright_origin_repo(tmp_path)
+    checkout = _real_shipwright_checkout(tmp_path, origin)
     _install_fake_git(tmp_path, monkeypatch)
     monkeypatch.setenv("FAKE_GIT_FETCH_FAIL", "1")
     private, machine = names_files
     monkeypatch.setattr(publish_scan, "shipwright_checkout", lambda wt: checkout)
     monkeypatch.setattr(publish_scan, "private_names_file", lambda: private)
     monkeypatch.setattr(publish_scan, "machine_names_file", lambda: machine)
-    head_before = _real_git(real_git, checkout, "rev-parse", "HEAD").stdout
     with pytest.raises(publish_scan.PublishScanRefused, match="could not fetch"):
         publish_scan.scan_commits("agent-platform", tmp_path, ["abc123"], skip_unknown_repo=True)
-    head_after = _real_git(real_git, checkout, "rev-parse", "HEAD").stdout
-    assert head_before == head_after
 
 
-def test_a_timed_out_fetch_refuses_and_runs_no_engine(tmp_path, monkeypatch, names_files):
+def test_a_timed_out_fetch_refuses_and_runs_no_engine(
+        tmp_path, monkeypatch, names_files, _shipwright_mirror_off_the_real_account_home):
     monkeypatch.delenv("AGENTCTL_RUN_ID", raising=False)
-    checkout, _remote = _real_shipwright_checkout_with_remote(tmp_path)
+    origin = _shipwright_origin_repo(tmp_path)
+    checkout = _real_shipwright_checkout(tmp_path, origin)
     _install_fake_git(tmp_path, monkeypatch)
     monkeypatch.setattr(publish_scan, "_SHIPWRIGHT_FETCH_TIMEOUT_S", 0.2)
     monkeypatch.setenv("FAKE_GIT_FETCH_HANG", "1")
@@ -1885,10 +1988,137 @@ def test_a_timed_out_fetch_refuses_and_runs_no_engine(tmp_path, monkeypatch, nam
         publish_scan.scan_commits("agent-platform", tmp_path, ["abc123"], skip_unknown_repo=True)
 
 
-def test_a_failing_fetch_leaves_the_checkouts_working_tree_untouched(tmp_path, monkeypatch):
+# --- the GitHub credential seam reaching Shipwright's own fetch too (E10
+# S10a revise round 2): once `checkout`'s origin resolves to github.com,
+# `_fetch_shipwright_main` authenticates with a minted convivy-bosun read
+# token rather than this process's own ambient ssh key or `gh` login -------
+
+
+def _github_origin_shipwright_checkout(tmp_path: Path) -> Path:
+    """A real git repository under `tmp_path`, on branch `trunk`, with its own
+    `origin` remote pointed at Shipwright's real GitHub slug
+    (`git@github.com:convivy/shipwright.git`) — never actually fetched from,
+    since every test here stubs `subprocess.run` for the `fetch` call."""
+    checkout = tmp_path / "shipwright"
+    sp.run(["git", "init", "-q", "-b", "trunk", str(checkout)], check=True)
+    sp.run(["git", "-C", str(checkout), "remote", "add", "origin",
+            "git@github.com:convivy/shipwright.git"], check=True)
+    return checkout
+
+
+def test_fetch_shipwright_main_mints_a_token_for_a_github_origin(
+        tmp_path, monkeypatch, _shipwright_mirror_off_the_real_account_home):
+    """Drives the real `GA.run_git_config_pairs` (only `GA.installed_app` and
+    `GA.mint_token` are stubbed): the fetch against a github.com origin gets
+    the token's extraHeader and an empty credential.helper in `GIT_CONFIG_*`,
+    and the token never appears in argv — the same pairs
+    `worktrees._github_fetch` and `cmd_git` (`bin/agentctl`) already build.
+
+    The stubbed `mint_token` revokes its token the instant the `with` block
+    that yielded it exits (`RevocationLedger`), and `fake_run` asserts the
+    token it was handed is still live — catching PR #1254's live defect,
+    where the `git fetch` ran AFTER that block had already closed."""
+    import base64
+    from pathlib import Path as _P
+
+    monkeypatch.delenv("AGENTCTL_RUN_ID", raising=False)
+    checkout = _github_origin_shipwright_checkout(tmp_path)
+    monkeypatch.setattr(
+        publish_scan.GA, "installed_app",
+        lambda: publish_scan.GA.InstalledApp(app_id="1", key_path=_P("/dev/null"), slug=None))
+
+    ledger = RevocationLedger()
+
+    def _check(repo_slug, verb):
+        assert repo_slug == "convivy/shipwright"
+        assert verb == "read"
+
+    monkeypatch.setattr(publish_scan.GA, "mint_token",
+                        ledger.mint_token_stub(token="ghs_minted_token", check=_check))
+
+    captured: dict = {}
+    real_run = sp.run
+
+    def fake_run(args, **kwargs):
+        if "fetch" in args:
+            env = kwargs.get("env") or {}
+            pairs = {
+                env[k]: env[f"GIT_CONFIG_VALUE_{k.rsplit('_', 1)[-1]}"]
+                for k in env if k.startswith("GIT_CONFIG_KEY_")
+            }
+            header_key = "http.https://github.com/convivy/shipwright.git.extraHeader"
+            basic = pairs[header_key].rsplit(" ", 1)[-1]
+            token = base64.b64decode(basic).decode().split(":", 1)[-1]
+            ledger.assert_live(token)
+            captured["args"] = list(args)
+            captured["env"] = env
+            return sp.CompletedProcess(args, 0, "", "")
+        return real_run(args, **kwargs)
+
+    monkeypatch.setattr(publish_scan.subprocess, "run", fake_run)
+
+    mirror = publish_scan._fetch_shipwright_main(checkout)
+
+    assert mirror == publish_scan.shipwright_mirror_dir()
+    assert "ghs_minted_token" not in captured["args"]
+    env = captured["env"]
+    pairs = {
+        env[k]: env[f"GIT_CONFIG_VALUE_{k.rsplit('_', 1)[-1]}"]
+        for k in env if k.startswith("GIT_CONFIG_KEY_")
+    }
+    assert pairs.get("credential.helper") == ""
+    header_key = "http.https://github.com/convivy/shipwright.git.extraHeader"
+    assert header_key in pairs
+    basic = pairs[header_key].rsplit(" ", 1)[-1]
+    assert base64.b64decode(basic).decode() == "x-access-token:ghs_minted_token"
+
+
+def test_fetch_shipwright_main_refuses_on_a_failed_mint_and_fetches_nothing(
+        tmp_path, monkeypatch, _shipwright_mirror_off_the_real_account_home):
+    """A failed mint must fail the scan closed — the same severity this
+    function already gives an unreadable Shipwright checkout or a failed
+    fetch — never falling back to this process's own ambient ssh key."""
+    from contextlib import contextmanager
+    from pathlib import Path as _P
+
+    monkeypatch.delenv("AGENTCTL_RUN_ID", raising=False)
+    checkout = _github_origin_shipwright_checkout(tmp_path)
+    monkeypatch.setattr(
+        publish_scan.GA, "installed_app",
+        lambda: publish_scan.GA.InstalledApp(app_id="1", key_path=_P("/dev/null"), slug=None))
+
+    @contextmanager
+    def failing_mint_token(repo_slug, verb, *, key_path, app_id,
+                           label="the install's GitHub App", opener=None):
+        raise publish_scan.GA.Unreadable("no App key configured at .../app.pem")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(publish_scan.GA, "mint_token", failing_mint_token)
+
+    calls: list = []
+    real_run = sp.run
+
+    def fake_run(args, **kwargs):
+        if "fetch" in args:
+            calls.append(list(args))
+            return sp.CompletedProcess(args, 0, "", "")
+        return real_run(args, **kwargs)
+
+    monkeypatch.setattr(publish_scan.subprocess, "run", fake_run)
+
+    with pytest.raises(publish_scan.PublishScanRefused,
+                        match="cannot mint a read-only GitHub token"):
+        publish_scan._fetch_shipwright_main(checkout)
+
+    assert calls == [], "a failed mint must never fall back to running git fetch"
+
+
+def test_a_failing_fetch_leaves_the_checkouts_working_tree_untouched(
+        tmp_path, monkeypatch, _shipwright_mirror_off_the_real_account_home):
     monkeypatch.delenv("AGENTCTL_RUN_ID", raising=False)
     real_git = shutil.which("git")
-    checkout, _remote = _real_shipwright_checkout_with_remote(tmp_path)
+    origin = _shipwright_origin_repo(tmp_path)
+    checkout = _real_shipwright_checkout(tmp_path, origin)
     _install_fake_git(tmp_path, monkeypatch)
     monkeypatch.setenv("FAKE_GIT_FETCH_FAIL", "1")
     status_before = _real_git(real_git, checkout, "status", "--porcelain").stdout
@@ -1898,4 +2128,23 @@ def test_a_failing_fetch_leaves_the_checkouts_working_tree_untouched(tmp_path, m
     status_after = _real_git(real_git, checkout, "status", "--porcelain").stdout
     branch_after = _real_git(real_git, checkout, "rev-parse", "--abbrev-ref", "HEAD").stdout
     assert status_before == status_after == ""
-    assert branch_before == branch_after == "trunk\n"
+    assert branch_before == branch_after
+
+
+def test_a_failing_fetch_leaves_the_mirror_without_a_main_ref(
+        tmp_path, monkeypatch, _shipwright_mirror_off_the_real_account_home):
+    """A failed first-ever fetch must not leave the mirror looking like a successful
+    one: with no prior successful fetch, the mirror's own `main` must still not
+    resolve to anything after the refusal."""
+    monkeypatch.delenv("AGENTCTL_RUN_ID", raising=False)
+    real_git = shutil.which("git")
+    origin = _shipwright_origin_repo(tmp_path)
+    checkout = _real_shipwright_checkout(tmp_path, origin)
+    _install_fake_git(tmp_path, monkeypatch)
+    monkeypatch.setenv("FAKE_GIT_FETCH_FAIL", "1")
+    with pytest.raises(publish_scan.PublishScanRefused, match="could not fetch"):
+        publish_scan._export_shipwright_tree(checkout)
+    mirror = publish_scan.shipwright_mirror_dir()
+    result = sp.run([real_git, "-C", str(mirror), "rev-parse", "--verify", "refs/heads/main"],
+                     capture_output=True, text=True)
+    assert result.returncode != 0

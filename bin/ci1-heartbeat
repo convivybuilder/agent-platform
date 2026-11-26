@@ -1,4 +1,4 @@
-#!/usr/bin/env python3.11
+#!/usr/bin/env python3
 """ci1-heartbeat — logs one alert signal when ci1 stops taking Linux CI jobs, and a second when it recovers.
 
 Runs every five minutes from launchd (launchd/com.convivy.ci1-heartbeat.plist). The operator is often away
@@ -78,6 +78,10 @@ from pathlib import Path
 from typing import Callable, NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib" / "agent-platform"))
+
+import python_floor  # noqa: E402
+python_floor.ensure_floor("ci1-heartbeat", __file__)
+
 
 import builder_root as BR  # noqa: E402
 import github_app as GA  # noqa: E402

@@ -36,7 +36,15 @@ import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path.home() / ".local" / "lib" / "agent-platform"))
+# ITS OWN DIRECTORY, not `~/.local/lib/agent-platform`. The farm is a per-file
+# symlink into a checkout; run-register-api is deploy-pinned
+# (platform/decisions/0059) and puts its own deploy copy of this module's
+# directory on sys.path first, so reaching for the farm here overrides that
+# with whatever the checkout happens to be on and makes the deploy daemon
+# load its siblings (session_state, tmux_transcript) from the live checkout
+# instead of its own pinned copies. Same fix session_state.py and
+# session_input.py already carry.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import claude_trust as CTR  # noqa: E402
 import session_input as SI  # noqa: E402
 import tmux_transcript as TT  # noqa: E402
@@ -290,7 +298,9 @@ KEEPER_POLL_SECONDS = 0.2
 
 
 class TmuxServerError(LifecycleError):
-    """The default tmux server is not running and could not be started from the GUI."""
+    """The default tmux server is not running and this code could not start it:
+    kickstarting the keeper job from the GUI session on macOS, or forking the
+    server directly off macOS."""
 
 
 def _probe_default_server() -> tuple[list[str] | None, str]:

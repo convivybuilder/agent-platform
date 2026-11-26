@@ -56,7 +56,7 @@ def test_validate_registry_admits_a_well_formed_colour(color_field):
     assert projects.validate_registry(doc) is None
 
 
-# --- co_badge (non-empty string, same rule as co_label/co_deck_theme) ------
+# --- co_badge (non-empty string, same rule as co_label) --------------------
 
 
 def test_validate_registry_refuses_an_empty_co_badge():
@@ -69,6 +69,20 @@ def test_validate_registry_refuses_an_empty_co_badge():
 def test_validate_registry_admits_a_well_formed_co_badge():
     doc = _valid_doc()
     doc["widget"]["co_badge"] = "W"
+    assert projects.validate_registry(doc) is None
+
+
+# --- co_deck_theme: no longer checked (CQ-695) ------------------------------
+
+
+def test_validate_registry_admits_any_co_deck_theme_value():
+    """A crew's Deck colour now comes from its crews.d `theme` field, not
+    `co_deck_theme` — this field is validated by nobody any more. An empty
+    string used to be refused by the same rule as `co_badge`; it must not be
+    now, or `render-co-style`'s `_skip_invalid_units` would drop a live
+    unit's whole style until the Library removes the field from its row."""
+    doc = _valid_doc()
+    doc["widget"]["co_deck_theme"] = ""
     assert projects.validate_registry(doc) is None
 
 

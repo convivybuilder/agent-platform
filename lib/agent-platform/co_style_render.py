@@ -3,8 +3,8 @@ the registry's `co_*` styling fields (CQ-590 / E36 slice 5).
 
 WHY THIS EXISTS. The Builder release name scan refuses a registered crew,
 product, project or organization name in a committed file. `iterm/co-*.json`
-(one per crew) and `deck/theme.json`'s `sessions`/`railNames` maps named every
-styled crew directly, so they are generated at install time instead, from the
+(one per crew) and `deck/theme.json`'s `railNames` map named every styled
+crew directly, so they are generated at install time instead, from the
 registry, into a directory outside any repository — nothing in this module
 writes a file; `bin/render-co-style` does that, from what these functions
 return.
@@ -15,16 +15,18 @@ consumers. A unit's iTerm profile file name and its `SetProfile` target take
 (`style_id_for`) — mirroring `projects.co_style()`, which `bin/co`'s
 `_apply_co_style` calls to pick that same name for the escape it sends.
 
-Deck's `sessions` and `railNames` maps take a different key: Deck matches
-both against the crew's own LIVE tmux session name, which is the unit's own
-`tmux_session` field when it sets one, else its `crew` field — never its
-`co_style_id` — a unit `widget-secondary-repo`, for example, runs its live
-tmux session as `widget-crew` (its `crew` field) while its `co_style_id` is
-`widget`; no session named `widget` exists. A unit whose `crew` runs more
-than one tmux session (`ssh_config_render`'s own `tmux_session` field, read
-the same way there) needs `tmux_session` to tell its own entry apart from
-its crewmate's. `deck_key_for` is the one place that choice is made,
-falling back to the slug when neither is set.
+Deck's `railNames` map takes a different key: Deck matches it against the
+crew's own LIVE tmux session name, which is the unit's own `tmux_session`
+field when it sets one, else its `crew` field — never its `co_style_id` — a
+unit `widget-secondary-repo`, for example, runs its live tmux session as
+`widget-crew` (its `crew` field) while its `co_style_id` is `widget`; no
+session named `widget` exists. A unit whose `crew` runs more than one tmux
+session (`ssh_config_render`'s own `tmux_session` field, read the same way
+there) needs `tmux_session` to tell its own entry apart from its crewmate's.
+`deck_key_for` is the one place that choice is made, falling back to the
+slug when neither is set. A crew's Deck session COLOUR, unlike its rail
+label, does not render from this module at all: it is served from its
+crews.d spec's `theme` field by `session-agent crews` (CQ-693).
 
 A PROFILE'S Guid IS A SEPARATE IDENTITY FROM ITS NAME. iTerm matches a
 DynamicProfiles entry across runs by `Guid`, not by `Name` or file path, so
@@ -136,14 +138,14 @@ def _color_component(hex_color: str, *, alpha: float = 1.0) -> dict[str, Any]:
 def style_id_for(slug: str, unit: dict[str, Any]) -> str:
     """The key a unit's profile file and iTerm `SetProfile` target take —
     `co_style_id` when the unit sets one, its own registry slug otherwise.
-    Mirrors `projects.co_style()`. Not the key Deck's `sessions`/`railNames`
-    entries take — see `deck_key_for`."""
+    Mirrors `projects.co_style()`. Not the key Deck's `railNames` entry
+    takes — see `deck_key_for`."""
     return unit.get("co_style_id") or slug
 
 
 def deck_key_for(slug: str, unit: dict[str, Any]) -> str:
-    """The key a unit's Deck `sessions`/`railNames` entry takes — the unit's
-    own `tmux_session` field (the actual live tmux session name, when it
+    """The key a unit's Deck `railNames` entry takes — the unit's own
+    `tmux_session` field (the actual live tmux session name, when it
     differs from `crew`) when set, else its `crew` field, else its own
     registry slug. Unlike `style_id_for`, never `co_style_id`: a unit's
     `co_style_id` can name an iTerm profile with no live tmux session behind
@@ -257,25 +259,24 @@ def render_profiles(registry: dict[str, dict[str, Any]]) -> dict[str, dict[str, 
 def render_deck_theme(registry: dict[str, dict[str, Any]],
                        committed: dict[str, Any]) -> dict[str, Any]:
     """`committed` (today's `deck/theme.json`, carrying only non-per-crew keys
-    such as `appearance`) plus `sessions` and `railNames` rendered from the
-    registry: `sessions[deck_key] = co_deck_theme`, `railNames[deck_key] =
-    co_label`, for every active unit that sets the field — `deck_key` the
-    unit's own `tmux_session` field when set, else its `crew` field
-    (`deck_key_for`), never its `co_style_id`, since Deck matches both maps
-    against the live tmux session name. A unit with
-    neither gets no entry in either map, the same as it has none in the
-    committed file until an operator or the Library sets one."""
-    sessions: dict[str, str] = {}
+    such as `appearance`) plus `railNames` rendered from the registry:
+    `railNames[deck_key] = co_label`, for every active unit that sets the
+    field — `deck_key` the unit's own `tmux_session` field when set, else
+    its `crew` field (`deck_key_for`), never its `co_style_id`, since Deck
+    matches `railNames` against the live tmux session name. A unit with no
+    `co_label` gets no entry, the same as it has none in the committed file
+    until an operator sets one.
+
+    Writes no `sessions` key (CQ-695): a crew's Deck session colour comes
+    from its crews.d spec's `theme` field, served by `session-agent crews`
+    (CQ-693), not from the registry's `co_deck_theme` — this function reads
+    neither."""
     rail_names: dict[str, str] = {}
     for slug, unit in _styled_units(registry):
         deck_key = deck_key_for(slug, unit)
-        deck_theme = unit.get("co_deck_theme")
-        if deck_theme:
-            sessions[deck_key] = deck_theme
         label = unit.get("co_label")
         if label:
             rail_names[deck_key] = label
     seed = dict(committed)
-    seed["sessions"] = sessions
     seed["railNames"] = rail_names
     return seed

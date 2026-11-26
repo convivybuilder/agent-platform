@@ -468,7 +468,13 @@ def main() -> int:
             return 0
 
         if args.verb == "crews":
-            _emit(SCR.crews())
+            # The same tmux read `sessions` uses, not a second one: exact
+            # session name -> live `#{session_id}`, for `crews()` to prefer
+            # over a spec's recorded id when the two name the same session
+            # (issue_01M2XGVY221MG0Z0YFZBRPHC8N).
+            live = {row["name"]: row["sessionId"] for row in SL.sessions()["sessions"]
+                   if row["sessionId"]}
+            _emit(SCR.crews(live))
             return 0
 
         if args.verb == "crews-root":

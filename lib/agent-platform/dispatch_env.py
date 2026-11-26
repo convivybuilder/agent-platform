@@ -174,6 +174,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+import github_app as GA
+
 # The two vars that name the dispatcher's own tmux server + pane. Nothing else
 # is stripped — every other ambient var still reaches the child as before.
 _STRIP = ("TMUX", "TMUX_PANE")
@@ -190,6 +192,16 @@ _STRIP = ("TMUX", "TMUX_PANE")
 # lives in, so a dispatched run cannot read it either. Kept apart from _STRIP because
 # that tuple's reason is the tmux identity.
 _CO_ONLY = ("ORIENT_OPS_CREW_TOKEN_FILE",)
+
+# `ORIENT_OPS_TOKEN`/`LIBRARY_TOKEN` (platform/specs/library-card-client-plan
+# PR 5, S7's own CQ·676): the raw credential values a hand export could put
+# in the calling shell's environment, same risk `_CO_ONLY` closes for the
+# crew file PATH one line up — `agentctl spawn` builds a run's env from the
+# calling process's own environ, so either reaching this dict would reach
+# every dispatched run. Neither is ever set by anything in this repo today;
+# stripped anyway, for the same reason `_CO_ONLY` strips a path nothing in
+# this repo exports either.
+_LIBRARY_CARD_STRIP = ("ORIENT_OPS_TOKEN", "LIBRARY_TOKEN")
 
 # A URL scheme with no registered `git-remote-<scheme>` helper, so a push
 # rewritten to it fails immediately with "unable to find remote helper" —
@@ -858,12 +870,18 @@ def dispatch_env(base: dict | None = None, *, deny_push: bool = False,
                  private_object_dir: Path | None = None,
                  shared_object_dir: Path | None = None,
                  github_token: str | None = None,
+                 github_repo_slug: str | None = None,
+                 agent_name: str | None = None,
                  worktree: Path | None = None) -> dict:
     """A copy of *base* (default the current `os.environ`) with the
     dispatcher's tmux identity removed: `TMUX`/`TMUX_PANE` stripped, and
     `TMUX_TMPDIR` pointed at a private directory so an unqualified `tmux` in
     the child can't fall back to the operator's default socket either. Also
-    carries `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` and
+    strips `ORIENT_OPS_CREW_TOKEN_FILE` (`_CO_ONLY`) and `ORIENT_OPS_TOKEN`/
+    `LIBRARY_TOKEN` (`_LIBRARY_CARD_STRIP`) unconditionally, for the same
+    reason: a value a hand export put in the calling shell's own environment
+    must never reach a dispatched run through this copy. Also carries
+    `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` and
     `BASH_DEFAULT_TIMEOUT_MS=600000`, overwriting any value *base* already
     has for either key — see the module docstring for the incident and the
     measurement behind both.
@@ -953,9 +971,42 @@ def dispatch_env(base: dict | None = None, *, deny_push: bool = False,
     the identical "no identity anywhere" case. An account with an identity
     (`_git_identity_resolves` true, the operator's own Mac included) gets no
     override at all: this block changes nothing about `env` for it.
+
+    A SEVENTH gap (CQ·506 slice S8, platform/specs/github-credential-seam — the
+    same 2026-10-17 ruling the sixth gap's `GH_TOKEN`/`GITHUB_TOKEN` already
+    closes for `gh`, now closed for `git` itself): most checkouts' `origin` is an
+    ssh remote (`git@github.com:owner/repo.git`), so a run's own `git fetch` went
+    to `github.com:22` — now refused outright by `run_sandbox`'s `deniedDomains:
+    ["*:22"]`, where it used to just run unauthenticated as nobody. `github_repo_slug`
+    ("owner/repo"), when given, gets `GA.run_git_config_pairs(github_token,
+    github_repo_slug)` appended onto `env`'s own `GIT_CONFIG_*` pairs (the same
+    read-after-existing-count discipline `deny_push_env` and `GA.push_env` both
+    already follow, so a count either of them already advanced is never reused):
+    an `http.<url>.extraHeader` carrying `github_token` when one was minted, the
+    `url.https://github.com/.insteadOf=git@github.com:` rewrite that sends an
+    ssh-shaped remote through that same https URL, and an empty
+    `credential.helper`. `github_repo_slug=None` (a dispatch with no git_dir at
+    all) adds none of the three. When BOTH `github_token` and `github_repo_slug`
+    are given, so the header pair above is actually added, this also calls
+    `GA.strip_git_trace_env` on `env`: `dispatch_env`'s base defaults to the
+    dispatcher's own `os.environ`, and a `GIT_TRACE`/`GIT_TRACE_PACKET`/
+    `GIT_TRACE_CURL`/`GIT_CURL_VERBOSE` set in the shell that runs `agentctl
+    spawn` would otherwise make the run's first `git fetch` print the header,
+    token included, into the run's own saved transcript — the same leak CQ·418
+    already closed for the publish path's `push_env`, which calls the same
+    helper. `agent_name` ("platform-coder", as dispatched),
+    when given, OVERRIDES the sixth gap's own identity probe above rather than
+    running it: a dispatched run's commit must be attributed to the agent that
+    made it, never to whatever identity happens to resolve on the host (the
+    sixth gap's own fallback was for an account with NO identity at all, not for
+    replacing a real one) — `GIT_AUTHOR_NAME`/`GIT_COMMITTER_NAME` become
+    `agent_name` and `GIT_AUTHOR_EMAIL`/`GIT_COMMITTER_EMAIL` become
+    `GA.RUN_COMMIT_EMAIL`. `agent_name=None` (the default; every caller but the
+    dispatch lane) leaves the sixth gap's own probe-and-fallback exactly as it
+    was.
     """
     env = dict(os.environ if base is None else base)
-    for key in _STRIP + _CO_ONLY:
+    for key in _STRIP + _CO_ONLY + _LIBRARY_CARD_STRIP:
         env.pop(key, None)
     env["TMUX_TMPDIR"] = _private_tmux_tmpdir()
     # Overwritten unconditionally: a dispatched run must never inherit an
@@ -971,11 +1022,34 @@ def dispatch_env(base: dict | None = None, *, deny_push: bool = False,
     # will. `None` when this dispatch has no worktree of its own (a non-repo
     # agent, or a test) — the probe then runs in whatever directory this process
     # itself is in, which is never a repo this dispatch's commit will use either.
-    if not _git_identity_resolves(env, str(worktree) if worktree is not None else None):
+    if agent_name is not None:
+        # Seventh gap, above: a dispatched run's commit is attributed to the agent,
+        # never to whatever identity the sixth gap's own probe would have found —
+        # so this overrides rather than falling back.
+        env["GIT_AUTHOR_NAME"] = agent_name
+        env["GIT_AUTHOR_EMAIL"] = GA.RUN_COMMIT_EMAIL
+        env["GIT_COMMITTER_NAME"] = agent_name
+        env["GIT_COMMITTER_EMAIL"] = GA.RUN_COMMIT_EMAIL
+    elif not _git_identity_resolves(env, str(worktree) if worktree is not None else None):
         env["GIT_AUTHOR_NAME"] = _FALLBACK_COMMIT_NAME
         env["GIT_AUTHOR_EMAIL"] = _FALLBACK_COMMIT_EMAIL
         env["GIT_COMMITTER_NAME"] = _FALLBACK_COMMIT_NAME
         env["GIT_COMMITTER_EMAIL"] = _FALLBACK_COMMIT_EMAIL
+    if github_repo_slug is not None:
+        # Seventh gap, above: appended onto whatever GIT_CONFIG_* pairs this `env`
+        # already carries (the private-object-store wrapper, `deny_push_env`, or a
+        # caller's own `base`) — never starting back at index 0 and overwriting one.
+        start = int(env.get("GIT_CONFIG_COUNT") or 0)
+        pairs = GA.run_git_config_pairs(github_token, github_repo_slug)
+        for offset, (key, value) in enumerate(pairs):
+            env[f"GIT_CONFIG_KEY_{start + offset}"] = key
+            env[f"GIT_CONFIG_VALUE_{start + offset}"] = value
+        env["GIT_CONFIG_COUNT"] = str(start + len(pairs))
+        if github_token is not None:
+            # The header pair above carries github_token in plain text; see the
+            # docstring's seventh-gap paragraph for why an inherited trace variable
+            # must be stripped the moment that header is actually added.
+            GA.strip_git_trace_env(env)
     # Unconditional, for every dispatch, regardless of whether this is a git
     # dispatch at all — see the module docstring's fifth-gap paragraph. The swift
     # wrapper goes first on PATH so a dispatched run's `swift build`/`test`/`run`/

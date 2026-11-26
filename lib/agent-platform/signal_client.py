@@ -13,6 +13,7 @@ never hold signal_customer). The secret is read from AGENT_SIGNAL_TOKEN or the
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import random
@@ -28,13 +29,6 @@ from typing import Any
 import projects
 import vault_plane
 
-# **THE PLANE IS `vault_plane`'s TO DECIDE, and this constant is kept only for
-# the message it appears in.** The vaults move to the Library at the write
-# cutover, and a client that decided its own base URL is a client that can be
-# missed when they do — silently, since Orient's tables survive the move and
-# still answer 200. Five modules imported this name to build URLs with; they now
-# call `vault_plane.url`.
-BASE_URL = vault_plane.ORIENT_BASE_URL
 TOKEN_ENV = "AGENT_SIGNAL_TOKEN"
 TOKEN_FILE = Path.home() / ".orient-control" / "agent-platform-token"
 _BODY_CLIP = 200_000                   # mirrors the store's MAX_TEXT
@@ -219,8 +213,7 @@ def post_signal(payload: dict, *, tok: str | None = None, timeout: float = _TIME
         payload, for as long as `deadline` allows, not a fixed number of tries,
         since the Library's own window is what bounds how long a retry is still
         worth making. A 429 still unresolved when the deadline is reached
-        returns 'error:429', a reported failure, never a silent drop. Only the
-        two captures (pr-state-capture, transcript-capture) pass a deadline.
+        returns 'error:429', a reported failure, never a silent drop.
       - With no `deadline`, a 429 counts against `attempts` like a 503 does,
         and waits the same jittered backoff. `Retry-After` is not waited on
         here: it can name the whole window, and a caller's worst-case bound is
@@ -313,14 +306,14 @@ def post_structured(kind: str, stream: str, body: str, *,
     store leaves it null and a reader has only `ingested_at`.
 
     `deadline` and `sleep` pass straight through to `post_signal` — a caller
-    with its own run budget (pr-state-capture, transcript-capture) passes a
-    `time.monotonic()` deadline so a 429 storm fails loudly at the budget's
-    edge instead of running past it; `sleep` is the test seam, overridden in
-    tests so a retry loop does not consume real wall-clock time. Every other
-    `post_structured` caller passes no `deadline` (the default), so a 429 is
-    retried inside the same `_DELIVERY_ATTEMPTS` budget as a 503 or a timeout,
-    on the jittered backoff, and never waits out `Retry-After`. The worst case
-    is `_DELIVERY_ATTEMPTS` POSTs at `timeout` each plus at most 4.5 seconds of
+    with its own run budget passes a `time.monotonic()` deadline so a 429
+    storm fails loudly at the budget's edge instead of running past it;
+    `sleep` is the test seam, overridden in tests so a retry loop does not
+    consume real wall-clock time. A caller that passes no `deadline` (the
+    default) gets a 429 retried inside the same `_DELIVERY_ATTEMPTS` budget
+    as a 503 or a timeout, on the jittered backoff, and never waits out
+    `Retry-After`. The worst case is `_DELIVERY_ATTEMPTS` POSTs at `timeout`
+    each plus at most 4.5 seconds of
     backoff: 19.5 seconds at the default `timeout` of 5, for a store that stops
     answering. urllib applies `timeout` to each socket operation, not to the whole
     attempt, so a store that trickles bytes can take longer than that."""
@@ -360,6 +353,162 @@ def post_report(stream: str, body: str, **kw) -> str:
 def post_alert(stream: str, body: str, **kw) -> str:
     """An operational alert → /engineering/alerts (kind=alert)."""
     return post_structured("alert", stream, body, **kw)
+
+
+# The Library's own cap on POST /signals' `content` field (library's store.py,
+# MAX_BLOB_BYTES) — over this, the Library itself answers 400. Refused here
+# instead, so the failure is "not posted, logged why" rather than a 400 spent
+# on a request that was never going to land.
+_MAX_REPORT_BYTES = 20_000_000
+
+
+def post_report_snapshot(kind: str, job: str, report_text: str, generated_at: str, *,
+                         dedup_key: str | None = None, meta: dict | None = None,
+                         deadline: float | None = None, tok: str | None = None) -> str:
+    """Record one run's whole report as a memory in the Archives (ARCH E39) —
+    the job's disk-file write stays unchanged; this is the second, independent
+    record Orient reads back through the Library's existing `GET /signals`
+    (filtered by `kind`, newest first) and `GET /signals/{id}/blob`.
+
+    `report_text` becomes the memory's blob (the wire's `content` field, the
+    one field `post_structured` doesn't send); `kind` names the report;
+    `job` names the launchd job that produced it, carried as both `stream`
+    and `meta.job`; `generated_at` (ISO-8601) is carried as `meta.generated_at`
+    and as `produced_at`. `body` is a one-line summary, not the report — a
+    reader of the signal list wants a name and a time, not the whole blob.
+
+    `meta`, when given, is merged into the `{generated_at, job}` pair every
+    call gets for free (its keys win on a collision) — a caller recording more
+    than one memory of a kind per run (CQ·640's per-session worker tree) uses
+    this to carry its own identifying fields, such as a session id and a
+    content hash, alongside those two.
+
+    `dedup_key` passes through unused by this module's own once-per-run
+    callers (the newest memory of a kind is its current version) — a caller
+    recording one memory per accumulating record (CQ·640's per-session tree)
+    passes one so a resubmission changes nothing.
+
+    `deadline` (a `time.monotonic()` value) passes straight through to
+    `post_signal`, so a caller posting many of these in one bounded pass
+    gets `post_signal`'s wait-out-Retry-After 429 handling bounded by its own
+    run deadline, instead of the fixed `_DELIVERY_ATTEMPTS` backoff a caller
+    passing none gets. Omitted (the default), behaviour is unchanged.
+
+    Refuses to post, and logs why, a report over the Library's
+    `_MAX_REPORT_BYTES` cap — never truncates a snapshot a reader would then
+    trust as complete. Reuses `post_signal` (and its delivery attempts/
+    timeout), the same best-effort, never-raises contract as `post_structured`:
+    a Library outage, an oversized report, or any other failure to deliver is
+    logged to stderr, never raised, so it can never fail the job whose disk
+    write already happened."""
+    size = len(report_text.encode("utf-8"))
+    if size > _MAX_REPORT_BYTES:
+        print(f"signal_client: {kind} report for {job} is {size} bytes, over the "
+              f"Library's {_MAX_REPORT_BYTES}-byte cap; not posted", file=sys.stderr)
+        return "error:too_large"
+    payload = {
+        "source": "platform",
+        "kind": kind,
+        "product": "platform",
+        "actor": "platform",
+        "stream": job,
+        "body": f"{job} report generated at {generated_at}",
+        "content": report_text,
+        "meta": {"generated_at": generated_at, "job": job, **(meta or {})},
+        "produced_at": generated_at,
+    }
+    if dedup_key:
+        payload["dedup_key"] = dedup_key
+    try:
+        result = post_signal(payload, tok=tok, timeout=_DELIVERY_TIMEOUT,
+                             attempts=_DELIVERY_ATTEMPTS, deadline=deadline)
+    except Exception as e:  # defence in depth — post_signal already swallows
+        print(f"report signal NOT delivered for {job}: {type(e).__name__}", file=sys.stderr)
+        return f"error:{type(e).__name__}"
+    if result.startswith("error"):
+        print(f"report signal NOT delivered for {job}: {result}", file=sys.stderr)
+    return result
+
+
+def canonical_json(record: dict) -> str:
+    """Canonical JSON for `record`: sorted keys, no whitespace — the one
+    serialisation `record_dedup_key` hashes, so the same record always
+    produces the same bytes regardless of key order or formatting."""
+    return json.dumps(record, sort_keys=True, separators=(",", ":"))
+
+
+def record_dedup_key(kind: str, record: dict) -> str:
+    """Dedup key for one accumulating-report record (CQ·638, ARCH E39):
+    `kind` plus the sha256 of `record`'s `canonical_json`. Derived from the
+    record alone — not a run id or counter — so the same record under the
+    same kind always maps to the same key (a resubmission is a no-op) and two
+    distinct callers posting an identical record collapse to one memory."""
+    digest = hashlib.sha256(canonical_json(record).encode("utf-8")).hexdigest()
+    return f"{kind}:{digest}"
+
+
+def post_report_record(kind: str, job: str, record: dict, *,
+                       generated_at: str | None = None, tok: str | None = None,
+                       deadline: float | None = None) -> str:
+    """Record one row of an ACCUMULATING report as its own memory in the
+    Archives (ARCH E39, CQ·638) — the job's disk-file append stays unchanged;
+    this is the second, independent record Orient will read back through the
+    Library's existing `GET /signals` (filtered by `kind`, newest first) and
+    `GET /signals/{id}/blob`, once it stops reading the file.
+
+    This is `post_report_snapshot`'s counterpart for a file that accumulates
+    one row per record (`scorecard.jsonl`, `judge.jsonl`) rather than one
+    whole report per run: `record`'s own `canonical_json` becomes the memory's
+    blob; `kind` names the record type (e.g. "scorecard-record",
+    "judge-record"); `job` names the writer, carried as `stream` and
+    `meta.job`; `generated_at`, when the record carries its own time, is
+    carried as `meta.generated_at` (omitted from `meta` when the record has
+    none).
+
+    `dedup_key` is `record_dedup_key(kind, record)` — derived from the record
+    alone, so a resubmission of the same record (the common case: a harvest
+    pass that re-resolves a row whose fields haven't changed) is a no-op at
+    the Library, while a row whose fields DID change (a PR's state moving
+    from open to merged) gets a new key and is recorded as a new memory,
+    alongside the row's earlier value rather than over it.
+
+    `deadline` passes straight through to `post_signal` — a caller posting
+    many records against the Library's per-submitter rate gate passes a
+    `time.monotonic()` deadline for the whole run, so a 429 waits out
+    `Retry-After` and resends instead of being dropped after
+    `_DELIVERY_ATTEMPTS`'s short backoff. A caller with no run-wide
+    rate-gate exposure passes none (the default), unchanged.
+
+    Best-effort, never raises, the same contract as `post_report_snapshot`: a
+    failure to deliver is logged to stderr naming the record's dedup key and
+    the reason, never raised, so it can never fail the job whose disk write
+    already happened. Reuses `post_signal`'s own delivery attempts/timeout."""
+    blob = canonical_json(record)
+    dedup_key = record_dedup_key(kind, record)
+    meta = {"job": job}
+    if generated_at:
+        meta["generated_at"] = generated_at
+    payload = {
+        "source": "platform",
+        "kind": kind,
+        "product": "platform",
+        "actor": "platform",
+        "stream": job,
+        "body": f"{kind} from {job}",
+        "content": blob,
+        "meta": meta,
+        "dedup_key": dedup_key,
+    }
+    try:
+        result = post_signal(payload, tok=tok, timeout=_DELIVERY_TIMEOUT,
+                             attempts=_DELIVERY_ATTEMPTS, deadline=deadline)
+    except Exception as e:  # defence in depth — post_signal already swallows
+        print(f"record signal NOT delivered for {kind} {dedup_key}: {type(e).__name__}",
+              file=sys.stderr)
+        return f"error:{type(e).__name__}"
+    if result.startswith("error"):
+        print(f"record signal NOT delivered for {kind} {dedup_key}: {result}", file=sys.stderr)
+    return result
 
 
 # --- sanitise: escape stripping + credential redaction ----------------------
@@ -459,44 +608,55 @@ _CRED_PREFIX_RE = re.compile(
 )
 
 # The Unicode version _DEFAULT_IGNORABLE_RANGES below was transcribed from.
-_PINNED_UNIDATA_VERSION = "14.0.0"
+_PINNED_UNIDATA_VERSION = "16.0.0"
+
+
+def _unidata_version_tuple(version: str) -> tuple[int, ...]:
+    """Parse a dotted Unicode version string ("9.0.0") into an int tuple for
+    ordering — comparing the strings directly orders "9.0.0" > "16.0.0"."""
+    return tuple(int(part) for part in version.split("."))
 
 
 def _check_unidata_version() -> None:
     """Warn once, to stderr, if the running interpreter's `unicodedata`
-    reports a Unicode version other than `_PINNED_UNIDATA_VERSION` —
+    reports a Unicode version NEWER than `_PINNED_UNIDATA_VERSION` —
     `_DEFAULT_IGNORABLE_RANGES` is a point-in-time transcription of that
     property's published range table (see its own comment), not a live
     lookup, so a newer interpreter can know about Default_Ignorable
-    codepoints this table has never heard of (Unicode only ever adds to the
-    property or converts a reserved range to an assigned one; it does not
-    retract members).
+    codepoints this table has never heard of. An OLDER running interpreter
+    raises no warning: the pinned table is an exact match for Unicode
+    16.0.0's Default_Ignorable_Code_Point list (4174 code points, unchanged
+    from the 14.0.0 transcription). The one documented removal from this
+    property, U+180E MONGOLIAN VOWEL SEPARATOR (removed in 6.3.0, restored in
+    10.0.0), is in the table. No other removal is known to us; we assume an
+    interpreter no newer than the pin treats as ignorable only codepoints the
+    table already holds, so only a newer interpreter is warned about.
 
-    Chosen behaviour on a mismatch: WARN, keep stripping the pinned table
-    exactly as before. The alternative that "fails closed" by refusing to
-    strip would leave every Default_Ignorable codepoint in DISPLAY output —
-    including the bidi overrides this module exists to neutralise (round 2's
-    RTLO-style spoof) — which reopens the worse hole to guard against the
-    lesser one of an outdated table. Warning changes no behaviour on
-    mismatch or match alike, so it cannot silently widen or narrow what
-    `sanitise` strips; it only flags that the table wants re-transcribing
-    against the new version's DerivedCoreProperties.txt.
+    Chosen behaviour on a newer-than-pinned mismatch: WARN, keep stripping the
+    pinned table exactly as before. The alternative that "fails closed" by
+    refusing to strip would leave every Default_Ignorable codepoint in
+    DISPLAY output — including the bidi overrides this module exists to
+    neutralise (round 2's RTLO-style spoof) — which reopens the worse hole to
+    guard against the lesser one of an outdated table. Warning changes no
+    behaviour on mismatch or match alike, so it cannot silently widen or
+    narrow what `sanitise` strips; it only flags that the table wants
+    re-transcribing against the new version's DerivedCoreProperties.txt.
 
     ROUND 7 (#595, security-reviewer non-blocking finding): this print is not
     the mechanism that makes a drift visible — nothing in this codebase reads
     the launchd job's `.err.log` it lands in. The mechanism is
-    `test_pinned_unidata_version_matches_running_interpreter` in
+    `test_pinned_unidata_version_covers_running_interpreter` in
     tests/test_sanitise.py, which asserts the same comparison directly and
-    fails CI the day the interpreter's Unicode version moves, forcing the
-    table to be re-transcribed deliberately before anything ships against it
-    — the print stays as a free, zero-behaviour-change secondary signal for a
-    deployed interpreter that diverges from the one CI ran against, a gap the
-    test can't see."""
+    fails CI the day the running interpreter's Unicode version moves past the
+    pin, forcing the table to be re-transcribed deliberately before anything
+    ships against it — the print stays as a free, zero-behaviour-change
+    secondary signal for a deployed interpreter that diverges from the one CI
+    ran against, a gap the test can't see."""
     running = unicodedata.unidata_version
-    if running != _PINNED_UNIDATA_VERSION:
+    if _unidata_version_tuple(running) > _unidata_version_tuple(_PINNED_UNIDATA_VERSION):
         print(
-            f"signal_client: unicodedata.unidata_version is {running!r}, not "
-            f"the {_PINNED_UNIDATA_VERSION!r} _DEFAULT_IGNORABLE_RANGES was "
+            f"signal_client: unicodedata.unidata_version is {running!r}, newer "
+            f"than the {_PINNED_UNIDATA_VERSION!r} _DEFAULT_IGNORABLE_RANGES was "
             "transcribed from — Default_Ignorable stripping still runs "
             "against the pinned table (see its comment); re-transcribe it "
             "from the new version's DerivedCoreProperties.txt.",
@@ -508,13 +668,18 @@ _check_unidata_version()
 
 
 # Default_Ignorable_Code_Point, Unicode 14.0.0 — `_check_unidata_version`
-# above warns at import if the running interpreter's `unicodedata` disagrees,
-# since this table is a point-in-time transcription, not a live lookup.
-# Transcribed verbatim from the "Default_Ignorable_Code_Point" section of
-# https://www.unicode.org/Public/14.0.0/ucd/DerivedCoreProperties.txt
+# above warns at import if the running interpreter's `unicodedata` reports a
+# newer version, since this table is a point-in-time transcription, not a
+# live lookup. Transcribed verbatim from the "Default_Ignorable_Code_Point"
+# section of https://www.unicode.org/Public/14.0.0/ucd/DerivedCoreProperties.txt
 # (retrieved 2026-09-16; that section's own "# Total code points: 4174" line
 # matches summing these 27 ranges — see the boundary/count tests in
-# tests/test_sanitise.py). This is the property's own published range table,
+# tests/test_sanitise.py). Re-verified unchanged against Unicode 16.0.0
+# (2026-11-11): expanding 16.0.0's DerivedCoreProperties.txt
+# Default_Ignorable_Code_Point section and this table into sets gave an exact
+# match, same 27 ranges and 4174 code points, nothing added or removed — so
+# _PINNED_UNIDATA_VERSION tracks 16.0.0 and this table needs no edit. This is
+# the property's own published range table,
 # not a derivation from a proxy signal: round 4's `is_default_ignorable`
 # matched category Cf outright plus a `unicodedata.name()` substring check for
 # the residual Mn/Lo members it knew about, and security-reviewer's round-4

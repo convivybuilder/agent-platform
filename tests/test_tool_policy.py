@@ -7,6 +7,7 @@ enforcement it does not have is the failure mode, not a missing tool.
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -15,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+import projects
 import tool_policy as TP
 
 _DENY_SAMPLE = "Bash(gh pr review:*)"
@@ -82,6 +84,52 @@ def test_the_policy_command_degrades_loudly_rather_than_lying(tmp_path):
     assert run.returncode != 0, "must not exit 0 while printing nothing real"
     assert "not installed" in run.stderr
     assert "install.sh" in run.stderr, "say how to fix it"
+
+
+def _lib_without_sibling_repos(tmp_path: Path) -> Path:
+    """A `lib/agent-platform` copy carrying `tool_policy.py` but MISSING
+    `sibling_repos.py` — the same deploy-window shape
+    `_agentctl_without_tool_policy` builds one module over: a farm of
+    per-file symlinks where this already-symlinked file imports a module
+    install.sh has not linked yet."""
+    lib = tmp_path / "lib" / "agent-platform"
+    lib.mkdir(parents=True)
+    for src in (_REPO / "lib" / "agent-platform").glob("*.py"):
+        if src.name != "sibling_repos.py":  # the module the deploy forgot
+            shutil.copy2(src, lib / src.name)
+    return lib
+
+
+def test_an_unlinked_sibling_repos_does_not_take_tool_policy_down(tmp_path):
+    """CQ·707 round 2 (blocking finding): `tool_policy.py` used to do a bare
+    `import sibling_repos`. In the deploy-window shape above, that would make
+    `tool_policy` itself unimportable — degrading every dispatch's policy
+    recording, not only a sibling-declaring one, the exact fleet-wide hazard
+    `test_an_unlinked_tool_policy_does_not_take_the_fleet_down` already guards
+    against for `tool_policy` itself. Run with the module genuinely absent
+    from `sys.path`, not merely monkeypatched to `None`."""
+    lib = _lib_without_sibling_repos(tmp_path)
+    # An empty, local registry (`PROJECTS_JSON`, `projects._registry_path`) so
+    # `review_tools`'s own `repo_slug` lookup never reaches for the real
+    # Library registry token this sandboxed subprocess cannot read — unrelated
+    # to the one thing this test checks.
+    registry_path = tmp_path / "projects.json"
+    registry_path.write_text("{}")
+    sibling_rule = "Bash(python3.11 ../synth-sibling-tools/check.py)"
+    code = (
+        "import tool_policy as TP\n"
+        "assert TP.sibling_repos is None, 'sibling_repos must be unavailable here'\n"
+        f"p = TP.resolve('reviewer', TP.AUTONOMOUS, 'synth-dispatch-repo', denied=[],\n"
+        f"               declared_tools=({sibling_rule!r},))\n"
+        f"assert {sibling_rule!r} not in p.allowed\n"
+        "print('OK')\n"
+    )
+    env = {**os.environ, "PYTHONPATH": str(lib), "PROJECTS_JSON": str(registry_path)}
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                            env=env, timeout=30)
+    assert result.returncode == 0, (
+        f"tool_policy must import and resolve with sibling_repos absent:\n{result.stderr}")
+    assert "OK" in result.stdout
 
 
 def test_build_agent_admits_it_is_not_enforced():
@@ -346,10 +394,10 @@ def test_the_lint_grant_is_exact_so_fix_flags_cannot_be_appended():
 @pytest.mark.parametrize(
     "agent", ["planner", "platform-planner", "design-critic", "scout"])
 def test_the_lint_grant_reaches_only_the_agents_whose_roster_asks_for_it(agent):
-    """`ENFORCEABLE_AGENTS` has seven members; only `reviewer` and `security-reviewer`
+    """`ENFORCEABLE_AGENTS` names several agents; only `reviewer` and `security-reviewer`
     are told to lint (`shadow-reviewer` isn't either — `_LINT_AGENTS` stays the two
     literal names, CQ·526). A grant spliced into the shared `allowed` list would land
-    on all seven, widening the surface past any cited usage — the rule
+    on every member, widening the surface past any cited usage — the rule
     `test_no_write_verb_survives_without_usage_to_justify_it` already enforces for
     `Edit` and `TodoWrite`. Round-1 reviewer finding on PR #391."""
     p = TP.resolve(agent, TP.AUTONOMOUS, "cartographer", denied=[])
@@ -601,6 +649,18 @@ def test_no_repo_means_no_gh_grant_rather_than_a_wild_one():
     assert not caveats
 
 
+def test_review_tools_drops_the_raw_gh_pr_comment_grant_for_a_bound_repo():
+    """CQ·503: a reviewer posts its verdict through `agentctl review-post`, which
+    mints its own token (bin/agentctl's `cmd_review_post`), so the raw
+    `Bash(gh pr comment:*)` grant here was a leftover route under whatever ambient
+    `gh` credential the run has, outside the minted-token seam
+    (platform/specs/github-credential-seam, slice S5). `agentctl review-post:*`
+    stays — it is how a reviewer posts at all."""
+    rules, _caveats = TP.review_tools("agent-platform")
+    assert "Bash(gh pr comment:*)" not in rules
+    assert "Bash(agentctl review-post:*)" in rules
+
+
 def test_repo_slug_normalizes():
     assert TP.repo_slug("cartographer") == "convivy/cartographer"
     assert TP.repo_slug("convivy/cartographer") == "convivy/cartographer"
@@ -624,7 +684,8 @@ def test_policy_record_is_complete():
         assert key in d, f"policy record must carry {key}"
 
 
-@pytest.mark.parametrize("agent", sorted(TP.ENFORCEABLE_AGENTS - {"web-researcher"}))
+@pytest.mark.parametrize("agent", sorted(TP.ENFORCEABLE_AGENTS
+                                         - {"web-researcher", "planning-orchestrator"}))
 def test_every_enforceable_agent_can_write_its_findings(agent):
     """An enforceable agent that cannot Write cannot compose its findings file, and
     `review-post --body-file` would have nothing to post. Mined usage: `reviewer` made
@@ -633,7 +694,11 @@ def test_every_enforceable_agent_can_write_its_findings(agent):
     `web-researcher` is excluded (`test_web_researcher_has_no_file_tool_grant` covers
     it instead): its own roster says "READ-ONLY, with no file, shell or repository
     tools" and its final text IS its output, never a findings file it writes and a
-    later step reads back."""
+    later step reads back. `planning-orchestrator` is excluded the same way: its own
+    branch's `allowed` is `declared_tools` verbatim, not the shared `_READ_SURFACE`
+    every other member gets, so this grant's presence or absence depends entirely on
+    what a given test passes as `declared_tools` rather than on this module's own
+    design — see the `planning-orchestrator`-specific tests below instead."""
     import run_sandbox as RS
     p = TP.resolve(agent, TP.AUTONOMOUS, "cartographer", denied=[])
     assert "Read" in p.allowed and "Grep" in p.allowed
@@ -642,7 +707,8 @@ def test_every_enforceable_agent_can_write_its_findings(agent):
     assert "Edit(//tmp/**)" in scope
 
 
-@pytest.mark.parametrize("agent", sorted(TP.ENFORCEABLE_AGENTS - {"web-researcher"}))
+@pytest.mark.parametrize("agent", sorted(TP.ENFORCEABLE_AGENTS
+                                         - {"web-researcher", "planning-orchestrator"}))
 def test_every_enforceable_agent_can_read_task_content(agent):
     """The operator's ruling, 2026-08-30: task content (epics and work items) should be readable
     by any agent. `ENFORCEABLE_AGENTS` is where that ruling actually lands — every other
@@ -652,7 +718,9 @@ def test_every_enforceable_agent_can_read_task_content(agent):
 
     `web-researcher` is excluded: its own grant (`TP._WEB_RESEARCH_SURFACE`) is its
     roster's four tools alone, never the shared `_READ_SURFACE` every other member
-    gets — see `test_web_researcher_has_no_file_tool_grant`."""
+    gets — see `test_web_researcher_has_no_file_tool_grant`. `planning-orchestrator`
+    is excluded the same way: its own branch's `allowed` is `declared_tools`
+    verbatim, never `_READ_SURFACE`."""
     p = TP.resolve(agent, TP.AUTONOMOUS, "cartographer", denied=[])
     assert "mcp__ops__issue_get" in p.allowed
     assert "mcp__ops__issue_list" in p.allowed
@@ -710,19 +778,20 @@ def test_web_researcher_is_not_review_or_lint_class():
     assert not any("ruff" in rule for rule in p.allowed)
 
 
-def test_web_researcher_is_the_one_always_enforced_agent():
-    """Security review of PR #1044 round 1: `enforced: true` on the `Policy` this
-    resolver returns means only that the policy CLASS is enforceable
+def test_always_enforced_agents_is_exactly_web_researcher_and_planning_orchestrator():
+    """Security review of PR #1044 round 1 (web-researcher), widened by
+    issue_01M18JZZDGWPV0HTTCJAHPN181 (planning-orchestrator): `enforced: true` on the
+    `Policy` this resolver returns means only that the policy CLASS is enforceable
     (`_ENFORCEMENT_GATE_CAVEAT`) — whether a given run actually applies it is a
     separate question `bin/agentctl`'s `enforcing`/`_enforcement_active` answer, and
     both were still gated by `AGENTCTL_ENFORCE_TOOL_POLICY` for `web-researcher` same
     as `scout`/`planner`, though its one job is reading content an attacker controls.
     `ALWAYS_ENFORCED_AGENTS` is the set `bin/agentctl` now reads instead, to drop that
-    gate for exactly this agent and no other — it must not pick up `scout` or
-    `planner`, and it must stay disjoint from `_VERDICT_AGENTS` (`web-researcher`
-    posts no verdict and must never gain the verdict tool or the review draft-write
-    scope that set's own members carry)."""
-    assert TP.ALWAYS_ENFORCED_AGENTS == frozenset({"web-researcher"})
+    gate for exactly these two agents and no other — it must not pick up `scout` or
+    `planner`, and it must stay disjoint from `_VERDICT_AGENTS` (neither member posts
+    a verdict, and neither must gain the verdict tool or the review draft-write scope
+    that set's own members carry)."""
+    assert TP.ALWAYS_ENFORCED_AGENTS == frozenset({"web-researcher", "planning-orchestrator"})
     assert not TP.ALWAYS_ENFORCED_AGENTS & TP._VERDICT_AGENTS
 
 
@@ -739,6 +808,114 @@ def test_web_researchers_enforcement_caveat_says_it_is_unconditional():
     assert p.notes[0] == TP._ALWAYS_ENFORCED_CAVEAT
     assert TP._ENFORCEMENT_GATE_CAVEAT not in p.notes, \
         "web-researcher still carries the OTHER agents' conditional-enforcement caveat"
+
+
+# --- planning-orchestrator's declared `tools:` grant binds on a headless dispatch ---
+# (issue_01M18JZZDGWPV0HTTCJAHPN181)
+#
+# Before this fix, `planning-orchestrator` was not a member of `ENFORCEABLE_AGENTS`, so
+# `resolve()` fell into the `base not in ENFORCEABLE_AGENTS` branch: `enforced=False`,
+# the deny-list-only state every build-class agent gets, though its own roster
+# declares no arbitrary shell at all — run-e9ecea68 (2026-10-17) is the recorded
+# occurrence: a headless dispatch ran under the build-class default (bare `Bash`, the
+# worktree's `Edit`/`Write` grant) instead of its own narrower declared `tools:` grant.
+#
+# A synthetic stand-in for the real roster list (`projects/agent-platform/agents/
+# planning-orchestrator.md`), passed as `declared_tools` rather than read from the
+# knowledge repo — the same pattern the sibling-repo tests above already use for this
+# parameter, and the only way this file can exercise the grant without a live kb read.
+_PLANNING_ORCHESTRATOR_GRANT = (
+    "Read", "Grep", "Glob", "Bash(git diff:*)", "Bash(gh pr checks:*)",
+    "Bash(gh run view:*)", "Bash(agentctl spawn:*)", "Bash(agentctl wait:*)",
+    "Bash(co-working-on:*)", "mcp__kb__kb_search", "mcp__kb__kb_propose",
+    "mcp__ops__issue_get", "mcp__ops__issue_list", "ToolSearch",
+    "ListAgents", "SendMessage",
+)
+
+
+def test_planning_orchestrator_is_enforced_with_exactly_its_declared_grant():
+    """Fails against the unfixed resolver: without the dedicated branch, this agent
+    falls to the build-class branch and returns `enforced=False, allowed=()` —
+    `declared_tools` is read by nothing, which is the bug run-e9ecea68 reported
+    (`policy.json` read `enforced: false` with the build-class reason)."""
+    p = TP.resolve("planning-orchestrator", TP.AUTONOMOUS, "agent-platform", denied=[],
+                   declared_tools=_PLANNING_ORCHESTRATOR_GRANT)
+    assert p.enforced is True
+    assert p.permission_mode == TP.MODE_ENFORCE == "dontAsk"
+    assert set(p.allowed) == set(_PLANNING_ORCHESTRATOR_GRANT)
+    assert "build-class" not in p.reason
+
+
+def test_planning_orchestrator_does_not_get_the_generic_enforceable_surface():
+    """`planning-orchestrator` has its own branch, not the generic `ENFORCEABLE_AGENTS`
+    ladder: none of `_READ_SURFACE`, `_GIT_READ`, `review_tools`'s `gh` grant, the
+    verdict tool, or the review draft-write scope belongs to this agent's own
+    definition, so none of it may ride along just because `declared_tools` happens
+    not to name it either."""
+    p = TP.resolve("planning-orchestrator", TP.AUTONOMOUS, "agent-platform", denied=[],
+                   declared_tools=("ToolSearch",))
+    assert p.allowed == ("ToolSearch",)
+    assert TP._VERDICT_TOOL not in p.allowed
+    assert not any(t.startswith("Bash(git diff") for t in p.allowed)
+    assert not any(t.startswith("Bash(gh ") for t in p.allowed)
+    assert "mcp__ops__issue_get" not in p.allowed
+
+
+def test_planning_orchestrator_is_a_member_of_enforceable_and_always_enforced():
+    assert "planning-orchestrator" in TP.ENFORCEABLE_AGENTS
+    assert "planning-orchestrator" in TP.ALWAYS_ENFORCED_AGENTS
+    assert "planning-orchestrator" not in TP._VERDICT_AGENTS
+    assert "planning-orchestrator" not in TP._LINT_AGENTS
+
+
+def test_planning_orchestrators_enforcement_caveat_says_it_is_unconditional():
+    """Mirrors `test_web_researchers_enforcement_caveat_says_it_is_unconditional`:
+    `planning-orchestrator`'s notes[0] must say enforcement cannot wait on
+    `AGENTCTL_ENFORCE_TOOL_POLICY`, not carry the conditional caveat every other
+    non-`_VERDICT_AGENTS`, non-`ALWAYS_ENFORCED_AGENTS` enforceable agent gets."""
+    p = TP.resolve("planning-orchestrator", TP.AUTONOMOUS, "agent-platform", denied=[],
+                   declared_tools=_PLANNING_ORCHESTRATOR_GRANT)
+    assert p.enforced is True
+    assert p.notes, "planning-orchestrator records an enforced policy with no notes at all"
+    assert "UNCONDITIONAL" in p.notes[0], \
+        "planning-orchestrator's policy does not say its enforcement is unconditional"
+    assert p.notes[0] == TP._PLANNING_ORCHESTRATOR_UNCONDITIONAL_CAVEAT
+    assert TP._ENFORCEMENT_GATE_CAVEAT not in p.notes, \
+        "planning-orchestrator still carries the OTHER agents' conditional-enforcement caveat"
+
+
+def test_planning_orchestrator_drops_declared_tools_that_denied_already_names():
+    """Round 2 of issue_01M18JZZDGWPV0HTTCJAHPN181 (reviewer finding): `_MESSAGING_DENY`
+    (`ListAgents`, `SendMessage`) is already unconditional in every real caller's
+    `denied` argument (`bin/agentctl`'s `_disallowed_tools`), so carrying
+    `declared_tools` into `allowed` verbatim recorded a grant the run can never
+    exercise — `--disallowedTools` refuses both regardless of `allowed`. This resolver
+    must subtract `denied` from `declared_tools` and name what it dropped.
+
+    Fails against 4a12fbcd4: that commit's branch returns `allowed=tuple(declared_tools)`
+    with no subtraction against `deny` at all, so `set(p.allowed)` there equals
+    `set(_PLANNING_ORCHESTRATOR_GRANT)` — `ListAgents` and `SendMessage` included — and
+    `p.notes` carries no mention of either tool."""
+    p = TP.resolve("planning-orchestrator", TP.AUTONOMOUS, "agent-platform",
+                   denied=["ListAgents", "SendMessage"],
+                   declared_tools=_PLANNING_ORCHESTRATOR_GRANT)
+    assert "ListAgents" not in p.allowed
+    assert "SendMessage" not in p.allowed
+    assert set(p.allowed) == set(_PLANNING_ORCHESTRATOR_GRANT) - {"ListAgents", "SendMessage"}
+    assert any("ListAgents" in note and "SendMessage" in note for note in p.notes), \
+        "notes must name both dropped tools"
+    assert p.denied == ("ListAgents", "SendMessage")
+
+
+def test_planning_orchestrator_with_no_declared_tools_is_enforced_with_nothing():
+    """`declared_tools` defaults to `()` — every caller that never resolves the real
+    roster grant (a `TP is None` degrade never reaches here, but a caller that forgot
+    to thread `declared_tools` through would) gets the honest state: enforced, with an
+    empty allow-list, never a silent fall-back to the build-class default this fix
+    exists to close."""
+    p = TP.resolve("planning-orchestrator", TP.AUTONOMOUS, "agent-platform", denied=[])
+    assert p.enforced is True
+    assert p.allowed == ()
 
 
 # --- eval mode (round-1 revise, agent-platform#813) ---------------------------
@@ -979,3 +1156,90 @@ def test_tool_policys_review_class_set_agrees_with_agentctls_is_review_agent(age
             name = f"{prefix}{base}"
             assert agentctl._is_review_agent(name) == (
                 TP.strip_app_prefix(name) in TP._VERDICT_AGENTS), name
+
+
+# --- `declared_tools`' sibling-repo grant (CQ·707) ---
+#
+# Every repo/crew name below is synthetic, naming no real Convivy crew, per the
+# task's own instruction.
+
+_SIB_DISPATCH_REPO = "synth-dispatch-repo"
+_SIB_SIBLING_REPO = "synth-sibling-tools"
+
+
+def _sibling_unit(repo, *, entity=None):
+    unit = {
+        "class": "project", "display": repo, "owner": "test-owner",
+        "home_dir": f"<root>/{repo}", "dirs": [], "crew": repo,
+        "lifecycle": "active", "products": [], "repos": [repo], "aliases": [],
+        "kb": "local", "task_text_public": False, "overnight": False,
+    }
+    if entity is not None:
+        unit["entity"] = entity
+    return unit
+
+
+def _write_sibling_registry(tmp_path, monkeypatch, *, same_entity=True):
+    """A dispatch repo and a sibling repo, same entity by default — the one
+    condition `sibling_repos.declared_siblings` requires alongside
+    registration (see that module's own tests for the full matrix; this file
+    only has to show `resolve()` wires its answer into the allow-list)."""
+    entities = ("synth-entity", "synth-entity") if same_entity else (
+        "synth-entity-a", "synth-entity-b")
+    path = tmp_path / "projects.json"
+    path.write_text(json.dumps({
+        "synth-dispatch-crew": _sibling_unit(_SIB_DISPATCH_REPO, entity=entities[0]),
+        "synth-sibling-crew": _sibling_unit(_SIB_SIBLING_REPO, entity=entities[1]),
+    }))
+    monkeypatch.setattr(projects, "PROJECTS_JSON", path)
+    projects._load_raw.cache_clear()
+
+
+def test_declared_sibling_rule_is_carried_into_the_reviewer_allow_list(tmp_path, monkeypatch):
+    """The fix itself: fails against the unchanged resolver, which never reads
+    `declared_tools` at all — the exact bug report (a declared `Bash(python3.11
+    ../<repo>/<script>)` rule never reaching the run's allow-list)."""
+    _write_sibling_registry(tmp_path, monkeypatch)
+    sibling_rule = f"Bash(python3.11 ../{_SIB_SIBLING_REPO}/check_dimensions.py)"
+    other_rule = f"Bash(python3.11 ../{_SIB_SIBLING_REPO}/check_dimensions.py:*)"
+    p = TP.resolve("reviewer", TP.AUTONOMOUS, _SIB_DISPATCH_REPO, denied=[],
+                   declared_tools=(sibling_rule, other_rule))
+    assert sibling_rule in p.allowed
+    assert other_rule in p.allowed
+    assert any("sibling repo grant" in n for n in p.notes)
+
+
+def test_declared_sibling_grant_carries_no_other_interpreter_rule(tmp_path, monkeypatch):
+    """"and nothing else from its declared tools" — a declared rule naming an
+    unregistered repo, the dispatch repo itself, or a non-interpreter command
+    must not ride along just because ONE rule in the same `declared_tools`
+    tuple qualified."""
+    _write_sibling_registry(tmp_path, monkeypatch)
+    sibling_rule = f"Bash(python3.11 ../{_SIB_SIBLING_REPO}/check_dimensions.py)"
+    unregistered_rule = "Bash(python3.11 ../synth-unregistered-repo/check.py)"
+    self_rule = f"Bash(python3.11 ../{_SIB_DISPATCH_REPO}/check.py)"
+    non_interpreter_rule = f"Bash(bash ../{_SIB_SIBLING_REPO}/check.sh)"
+    p = TP.resolve("reviewer", TP.AUTONOMOUS, _SIB_DISPATCH_REPO, denied=[],
+                   declared_tools=(sibling_rule, unregistered_rule, self_rule,
+                                   non_interpreter_rule))
+    assert p.allowed.count(sibling_rule) == 1
+    assert unregistered_rule not in p.allowed
+    assert self_rule not in p.allowed
+    assert non_interpreter_rule not in p.allowed
+
+
+def test_a_different_entity_grants_no_sibling_rule(tmp_path, monkeypatch):
+    _write_sibling_registry(tmp_path, monkeypatch, same_entity=False)
+    sibling_rule = f"Bash(python3.11 ../{_SIB_SIBLING_REPO}/check_dimensions.py)"
+    p = TP.resolve("reviewer", TP.AUTONOMOUS, _SIB_DISPATCH_REPO, denied=[],
+                   declared_tools=(sibling_rule,))
+    assert sibling_rule not in p.allowed
+    assert not any("sibling repo grant" in n for n in p.notes)
+
+
+def test_an_agent_declaring_no_sibling_is_unchanged_by_the_parameter(tmp_path, monkeypatch):
+    _write_sibling_registry(tmp_path, monkeypatch)
+    without = TP.resolve("reviewer", TP.AUTONOMOUS, _SIB_DISPATCH_REPO, denied=[])
+    with_empty = TP.resolve("reviewer", TP.AUTONOMOUS, _SIB_DISPATCH_REPO, denied=[],
+                            declared_tools=())
+    assert without == with_empty

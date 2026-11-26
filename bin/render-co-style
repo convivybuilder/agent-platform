@@ -38,9 +38,9 @@ DEFAULT_OUT_DIR = Path.home() / ".local" / "state" / "agent-platform" / "co-styl
 # (security-reviewer, PR #1066 round 2); a `crew` or `tmux_session` field
 # that is a list or dict raises `TypeError: unhashable type` where `co_style_
 # render.deck_key_for` uses whichever of the two it picks as a dict key for
-# Deck's `sessions`/`railNames` maps, and one that is an int alongside other
-# units' string keys raises later, sorting the Deck theme's keys to write
-# (both reviewers, PR #1066 round 4; `tmux_session` checked the same way,
+# Deck's `railNames` map, and one that is an int alongside other units'
+# string keys raises later, sorting the Deck theme's keys to write (both
+# reviewers, PR #1066 round 4; `tmux_session` checked the same way,
 # CQ-603). `_NAME_OK` and `valid_crew` are imported from projects.py rather
 # than copied, so the rules can't drift apart.
 _HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")

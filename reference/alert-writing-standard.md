@@ -8,7 +8,7 @@ Four things, woven into plain prose (not labelled fields):
 
 1. **What process fired it** — name the job/check, so the reader knows what's talking.
 2. **What that process watches** — and *why* the threshold exists, in one clause. What does the number mean?
-3. **What exactly tripped** — the specific condition and its values, **including the sample size** for any rate wherever the underlying data carries it (`92% — 11 of 12`, not a bare `92%`). A few metrics don't yet record their denominator (e.g. `metric-alerts`' `ci-low` reads a pass-rate float from `health.json` with no run count); those stay a bare rate until a data-model update adds the count — a known gap, not a licence to drop sample sizes where the count is available.
+3. **What exactly tripped** — the specific condition and its values, **including the sample size** for any rate wherever the underlying data carries it (`92% — 11 of 12`, not a bare `92%`). A few metrics don't yet record their denominator (e.g. `metric-alerts`' `ci-low` reads a pass-rate float, with no run count, from the code-health report's `snapshot` in the Archives); those stay a bare rate until a data-model update adds the count — a known gap, not a licence to drop sample sizes where the count is available.
 4. **What to do** — a concrete next step or command, not "investigate."
 
 ## Voice

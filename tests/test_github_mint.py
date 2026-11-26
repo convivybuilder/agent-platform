@@ -101,12 +101,13 @@ def _fake_api(*, inst_id=161212648, token=REAL_TOKEN, granted_permissions=None,
     return opener, calls
 
 
-# `rehearsal` is excluded from the two generic parametrizations just below:
-# unlike every other verb, it refuses `convivy/agent-platform` outright (its
-# repository and owner are restricted — see the dedicated section near the
-# bottom of this file), so it needs its own repo and its own operator-config
-# stub rather than the bare "any repo, any install" shape those two share.
-_GENERIC_VERBS = sorted(v for v in GA.VERB_PERMISSIONS if v != "rehearsal")
+# `rehearsal` and `jcard-merge` are excluded from the two generic
+# parametrizations just below: unlike every other verb, each refuses
+# `convivy/agent-platform` outright (its repository and owner are restricted
+# — see each verb's own dedicated section near the bottom of this file), so
+# each needs its own repo and its own operator-config stub rather than the
+# bare "any repo, any install" shape the others share.
+_GENERIC_VERBS = sorted(v for v in GA.VERB_PERMISSIONS if v not in ("rehearsal", "jcard-merge"))
 
 
 def test_verb_permissions_release_is_contents_write_alone():
@@ -734,6 +735,148 @@ def test_rehearsal_sends_a_scoped_request_for_a_listed_owners_rehearsal_reposito
                             "permissions": {"contents": "write",
                                            "pull_requests": "write"}}
     assert payload["token"] == REAL_TOKEN
+
+
+# --- the `jcard-merge` verb's own guard (platform/decisions/0111 item 2, the
+# jcard auto-merge experiment) -----------------------------------------------
+#
+# The same single-repository shape as `rehearsal`'s own guard above: `mint`
+# refuses this verb for a repository and owner it decides itself, before any
+# network call, rather than minting for whatever `repo_slug` the caller
+# passed. Every owner and repository below is synthetic (example-org,
+# example-person, widget-repo), never the real organisation this install
+# runs under.
+
+def test_jcard_merge_key_path_names_the_agent_merge_app_file(tmp_path, monkeypatch):
+    """The key file on disk takes the jcard merge App's own name,
+    `convivy-agent-merge`, giving `agent-merge-app.pem`. No real key is read
+    here; only the path is checked."""
+    monkeypatch.setattr(GA.BR, "real_account_home", lambda: tmp_path)
+
+    assert GA.jcard_merge_key_path().name == "agent-merge-app.pem"
+    assert GA.jcard_merge_key_path() == tmp_path / ".config" / "convivy" / "agent-merge-app.pem"
+
+
+def _jcard_operator_config(tmp_path: Path, owners) -> Path:
+    path = tmp_path / "operator.json"
+    data = {} if owners is None else {"jcard_repository_owners": owners}
+    path.write_text(json.dumps(data))
+    return path
+
+
+def test_jcard_merge_is_refused_for_a_listed_owners_other_repository(
+        rsa_key, tmp_path, monkeypatch):
+    monkeypatch.setattr(GA, "mint_log_path", lambda: tmp_path / "mint-log.jsonl")
+    monkeypatch.setenv(operator_config.ENV_VAR,
+                       str(_jcard_operator_config(tmp_path, ["example-org"])))
+
+    with pytest.raises(GA.Unreadable):
+        GA.mint("example-org/widget-repo", "jcard-merge", key_path=rsa_key,
+               app_id=APP_ID, opener=_no_request_opener)
+
+
+@pytest.mark.parametrize(
+    "repo_slug",
+    [
+        "example-org/jcard-old",
+        "example-org/old-jcard",
+    ],
+    ids=["suffixed", "prefixed"],
+)
+def test_jcard_merge_is_refused_for_a_look_alike_repository_name(
+        rsa_key, tmp_path, monkeypatch, repo_slug):
+    """Exact equality on `name`, never a prefix or substring match: a listed
+    owner's `jcard-old` or `old-jcard` is not `jcard`."""
+    monkeypatch.setattr(GA, "mint_log_path", lambda: tmp_path / "mint-log.jsonl")
+    monkeypatch.setenv(operator_config.ENV_VAR,
+                       str(_jcard_operator_config(tmp_path, ["example-org"])))
+
+    with pytest.raises(GA.Unreadable):
+        GA.mint(repo_slug, "jcard-merge", key_path=rsa_key,
+               app_id=APP_ID, opener=_no_request_opener)
+
+
+def test_jcard_merge_is_refused_for_the_jcard_repository_under_a_different_case_owner(
+        rsa_key, tmp_path, monkeypatch):
+    """Exact equality on `owner`, case-sensitive: a case mismatch is refused
+    even though it names the same account on GitHub."""
+    monkeypatch.setattr(GA, "mint_log_path", lambda: tmp_path / "mint-log.jsonl")
+    monkeypatch.setenv(operator_config.ENV_VAR,
+                       str(_jcard_operator_config(tmp_path, ["example-org"])))
+
+    with pytest.raises(GA.Unreadable):
+        GA.mint(f"Example-Org/{GA.JCARD_REPOSITORY_NAME}", "jcard-merge",
+               key_path=rsa_key, app_id=APP_ID, opener=_no_request_opener)
+
+
+def test_jcard_merge_is_refused_for_the_jcard_repository_under_an_unlisted_owner(
+        rsa_key, tmp_path, monkeypatch):
+    monkeypatch.setattr(GA, "mint_log_path", lambda: tmp_path / "mint-log.jsonl")
+    monkeypatch.setenv(operator_config.ENV_VAR,
+                       str(_jcard_operator_config(tmp_path, ["example-org"])))
+
+    with pytest.raises(GA.Unreadable):
+        GA.mint(f"example-person/{GA.JCARD_REPOSITORY_NAME}", "jcard-merge",
+               key_path=rsa_key, app_id=APP_ID, opener=_no_request_opener)
+
+
+@pytest.mark.parametrize(
+    "owners,owner",
+    [
+        (None, "example-org"),
+        ([], "example-org"),
+        ("example-org", "example-org"),
+        (["example-org", 7], "another-org"),
+    ],
+    ids=["list-missing", "list-empty", "string-not-list", "list-has-non-string-entry"],
+)
+def test_jcard_merge_is_refused_for_any_repository_when_the_owner_list_is_malformed(
+        rsa_key, tmp_path, monkeypatch, owners, owner):
+    monkeypatch.setattr(GA, "mint_log_path", lambda: tmp_path / "mint-log.jsonl")
+    monkeypatch.setenv(operator_config.ENV_VAR,
+                       str(_jcard_operator_config(tmp_path, owners)))
+
+    with pytest.raises(GA.Unreadable):
+        GA.mint(f"{owner}/{GA.JCARD_REPOSITORY_NAME}", "jcard-merge",
+               key_path=rsa_key, app_id=APP_ID, opener=_no_request_opener)
+
+
+def test_jcard_merge_is_refused_when_the_operator_config_file_is_missing(
+        rsa_key, tmp_path, monkeypatch):
+    monkeypatch.setattr(GA, "mint_log_path", lambda: tmp_path / "mint-log.jsonl")
+    monkeypatch.setenv(operator_config.ENV_VAR, str(tmp_path / "no-such-operator.json"))
+
+    with pytest.raises(GA.Unreadable):
+        GA.mint(f"example-org/{GA.JCARD_REPOSITORY_NAME}", "jcard-merge",
+               key_path=rsa_key, app_id=APP_ID, opener=_no_request_opener)
+
+
+def test_jcard_merge_sends_a_scoped_request_for_a_listed_owners_jcard_repository(
+        rsa_key, tmp_path, monkeypatch):
+    monkeypatch.setattr(GA, "mint_log_path", lambda: tmp_path / "mint-log.jsonl")
+    monkeypatch.setenv(operator_config.ENV_VAR,
+                       str(_jcard_operator_config(tmp_path, ["example-org"])))
+    opener, calls = _fake_api()
+
+    payload = GA.mint(f"example-org/{GA.JCARD_REPOSITORY_NAME}", "jcard-merge",
+                      key_path=rsa_key, app_id=APP_ID, opener=opener)
+
+    post = next(c for c in calls if c["method"] == "POST")
+    assert post["body"] == {"repositories": [GA.JCARD_REPOSITORY_NAME],
+                            "permissions": {"contents": "write",
+                                           "pull_requests": "write"}}
+    assert payload["token"] == REAL_TOKEN
+
+
+def test_jcard_merge_repository_allowed_matches_mints_own_refusal(tmp_path, monkeypatch):
+    """`GA.jcard_merge_repository_allowed` — the function `agentctl jcard-merge`
+    calls for its own pre-flight refusal — agrees with `mint`'s own guard on
+    the same inputs, so the two can never drift onto two different checks."""
+    monkeypatch.setenv(operator_config.ENV_VAR,
+                       str(_jcard_operator_config(tmp_path, ["example-org"])))
+    assert GA.jcard_merge_repository_allowed(f"example-org/{GA.JCARD_REPOSITORY_NAME}")
+    assert not GA.jcard_merge_repository_allowed("example-org/widget-repo")
+    assert not GA.jcard_merge_repository_allowed(f"example-person/{GA.JCARD_REPOSITORY_NAME}")
 
 
 # --- run-control's own table entry (`agentctl run-rerun`/`run-cancel`) ------

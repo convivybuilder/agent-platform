@@ -53,7 +53,15 @@ import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-sys.path.insert(0, str(Path.home() / ".local" / "lib" / "agent-platform"))
+# ITS OWN DIRECTORY, not `~/.local/lib/agent-platform`. The farm is a per-file
+# symlink into a checkout; run-register-api is deploy-pinned
+# (platform/decisions/0059) and puts its own deploy copy of this module's
+# directory on sys.path first, so reaching for the farm here overrides that
+# with whatever the checkout happens to be on and makes the deploy daemon
+# load its siblings (telemetry, private_crew) from the live checkout instead
+# of its own pinned copies. Same fix session_state.py and session_input.py
+# already carry.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import telemetry as T  # noqa: E402
 import private_crew as PC  # noqa: E402
 
@@ -317,7 +325,31 @@ def panes(session_name: str, table: dict[str, str] | None = None) -> list[tuple[
     return found
 
 
-def claude_pids_for_pane(pane_pid: int) -> list[int]:
+def all_panes() -> dict[str, list[tuple[str, int]]]:
+    """Every live session's panes as `(pane_id, pane_pid)`, keyed by session
+    name, from ONE `tmux list-panes -a` call for the whole request — the same
+    one-call-per-batch rule `session_table`/`client_table` already follow, here
+    for `claude_pane`'s pane lookup (`_sessions_payload`,
+    issue_01M7GGWPY0469DPG7W25FM215T). A single-session caller still calls
+    `panes()`, which issues its own `list-panes -t <session>`; this is for a
+    caller resolving many sessions in one request.
+    """
+    out = _run(["tmux", "list-panes", "-a", "-F", "#{session_name}|#{pane_id}|#{pane_pid}"])
+    found: dict[str, list[tuple[str, int]]] = {}
+    if not out:
+        return found
+    for line in out.splitlines():
+        parts = line.split("|")
+        if len(parts) != 3:
+            continue
+        session, pane_id, pane_pid = parts
+        if not pane_id.startswith("%") or not pane_pid.isdigit():
+            continue
+        found.setdefault(session, []).append((pane_id, int(pane_pid)))
+    return found
+
+
+def claude_pids_for_pane(pane_pid: int, process_table: "ProcessTable | None" = None) -> list[int]:
     """The claude processes belonging to a pane, its OWN process included.
 
     THE CASE THIS ADDS. A pane started with `exec claude`, or any setup where
@@ -330,13 +362,19 @@ def claude_pids_for_pane(pane_pid: int) -> list[int]:
     The fleet's own sessions take the other shape (`tmux new -s <name>` starts a
     shell, claude runs inside it), which is why this went unnoticed — every
     session tested against had claude one level down.
+
+    `process_table`, when given, is a pre-fetched `process_table()` — see
+    `claude_pids_under` for why a batch caller passes one in.
     """
-    if _is_claude(_command_of(pane_pid)):
+    command = _command_of(pane_pid, process_table) if process_table is not None else _command_of(pane_pid)
+    if _is_claude(command):
         return [pane_pid]
-    return claude_pids_under(pane_pid)
+    return claude_pids_under(pane_pid, process_table=process_table)
 
 
-def claude_pane(session_name: str, table: dict[str, str] | None = None) -> tuple[str, int]:
+def claude_pane(session_name: str, table: dict[str, str] | None = None,
+                 panes_table: "dict[str, list[tuple[str, int]]] | None" = None,
+                 process_table: "ProcessTable | None" = None) -> tuple[str, int]:
     """The `(pane_id, claude_pid)` of the pane running the agent.
 
     THE TARGET FOR ANY INPUT. Not "the session's active pane": that is true today
@@ -349,14 +387,209 @@ def claude_pane(session_name: str, table: dict[str, str] | None = None) -> tuple
 
     `table`, when given, is a pre-fetched `session_table()` — see
     `_resolve_session_id` for why a batch caller passes one in.
+
+    `panes_table`, when given, is a pre-fetched `all_panes()` result: a batch
+    caller resolving many sessions in one request passes this instead of
+    letting each session issue its own `list-panes -t <session>` through
+    `panes()`. `table` is still accepted alongside it for a caller that wants
+    to share both, but this call's own pane lookup comes from `panes_table`
+    alone when it is given.
+
+    `process_table`, when given, is a pre-fetched `process_table()`, threaded
+    on to `claude_pids_for_pane` so the pid's own process-tree walk reads
+    from the one shared table rather than shelling out to `ps` again.
     """
-    for pane_id, pane_pid in panes(session_name, table):
-        for claude_pid in claude_pids_for_pane(pane_pid):
+    validate_session_name(session_name)
+    pane_list = panes_table.get(session_name, []) if panes_table is not None else panes(session_name, table)
+    for pane_id, pane_pid in pane_list:
+        for claude_pid in claude_pids_for_pane(pane_pid, process_table):
             return pane_id, claude_pid
     raise JoinError(f"no claude process found in any pane of {session_name!r}")
 
 
-def _children(pid: int) -> list[int]:
+def claude_pid_for_pane_id(pane_id: str) -> int | None:
+    """The single claude process serving *pane_id*, or None when it is not
+    exactly one — no claude process beneath this pane, more than one, or
+    tmux cannot resolve the pane at all.
+
+    FOR A CALLER THAT HAS ONLY THE PANE ID, not a session name: `claude_pane`
+    and `panes()` both resolve a pane's own OS pid through `list-panes -s -t
+    <session>`, which needs the session; `display-message -t <pane_id>`
+    resolves the same pid from the pane alone. `claude_pids_for_pane` is then
+    the same walk `claude_pane` and `co_rollover.predecessor_claude_pids`
+    already use, not a second one.
+    """
+    out = _run(["tmux", "display-message", "-p", "-t", pane_id, "#{pane_pid}"])
+    if not out or not out.strip().isdigit():
+        return None
+    claude_pids = claude_pids_for_pane(int(out.strip()))
+    if len(claude_pids) != 1:
+        return None
+    return claude_pids[0]
+
+
+# Where a build's own executable lives: one directory per installed version,
+# `.../claude/versions/<version>/...`.
+_VERSION_DIR_RE = re.compile(r"/claude/versions/([^/]+)")
+
+# Absolute path, because a launchd job's PATH (agent-platform
+# issue_01M7672SRP2D2P7NQPC6QWCKJ9) omits /usr/sbin, where macOS installs
+# lsof, and a bare "lsof" then fails to resolve and this read silently
+# returns None.
+LSOF_PATH = "/usr/sbin/lsof"
+
+
+def claude_executable_version(pid: int) -> str | None:
+    """The Claude Code version named in *pid*'s own executable path, or None
+    when it cannot be read.
+
+    WHY THE EXECUTABLE PATH. `pane_current_command` reports the pane's
+    FOREGROUND process, which is claude's own launching shell rather than
+    claude itself whenever claude shares that shell's process group instead
+    of replacing it — every `co` session, where the launcher starts `zsh`
+    and claude runs as an ordinary child of it. There `pane_current_command`
+    reads `zsh` on every installed build (agent-platform
+    issue_01M7672SRP2D2P7NQPC6QWCKJ9: every merge-notice delivery pass read
+    `zsh` for every `co` pane and took `session_input`'s unavailable-box
+    fallback for all of them). A build's executable instead sits under
+    `.../claude/versions/<version>/`, one directory per installed build, so
+    the version comes from the path of the one claude process already
+    identified (`claude_pid_for_pane_id`) rather than from the pane at all.
+
+    `lsof -a -d txt -Fn -p <pid>` lists *pid*'s TEXT (executable and mapped
+    library) segments, one path per `n`-prefixed line — the same `-Fn` shape
+    `knowledge-ctx`'s cwd lookup already parses. Several lines are ordinarily
+    present (the executable itself, loaded shared libraries, `dyld`); only
+    the executable's names a `claude/versions/` directory, so the first line
+    matching that pattern is taken rather than the first line overall.
+
+    `lsof` is invoked by its absolute path (`LSOF_PATH`), because the launchd
+    jobs that call this read a PATH with no `/usr/sbin` on it.
+    """
+    out = _run([LSOF_PATH, "-a", "-d", "txt", "-Fn", "-p", str(pid)])
+    if not out:
+        return None
+    for line in out.splitlines():
+        if not line.startswith("n"):
+            continue
+        match = _VERSION_DIR_RE.search(line[1:])
+        if match:
+            return match.group(1)
+    return None
+
+
+class ProcessTable:
+    """A snapshot of the whole machine's process table — pid, ppid and
+    command for every process, from one `ps` call — so `_children`/
+    `_command_of` can walk a pane's process tree in memory instead of
+    shelling out to `ps` for every node visited.
+
+    `claude_pids_under`'s walk calls `_children` once per pid in the frontier
+    at each depth and `_command_of` once per child found, so a 20-session
+    `/sessions` request that resolves each row's pane through its own fresh
+    `ps` calls costs as many subprocesses as the fleet's combined process
+    trees are wide (`_sessions_payload`, issue_01M7GGWPY0469DPG7W25FM215T:
+    158 such calls measured over 20 rows). One table built here and shared
+    across every row's walk makes the walk itself free of subprocesses.
+
+    SCOPED TO THE CALLER THAT HOLDS IT, the same rule `MetaIndex` states for
+    the same reason: nothing here is refreshed after construction, so a
+    fresh `ProcessTable` per request never serves a process that started (or
+    exited) between two requests to a later one.
+
+    `start_times`, when given, is every live pid's start time from the
+    SECOND whole-machine `ps` call `process_table()` makes — see that
+    function and `start_time_of` below. Left unset, no pid has a start
+    time recorded, which is the right answer for a caller (`_children`'s
+    and `_command_of`'s own tests) that builds a `ProcessTable` by hand and
+    never asks it for one.
+    """
+
+    def __init__(self, rows: list[tuple[int, int, str]],
+                 start_times: "dict[int, datetime] | None" = None):
+        self._commands: dict[int, str] = {}
+        self._children: dict[int, list[int]] = {}
+        for pid, ppid, command in rows:
+            self._commands[pid] = command
+            self._children.setdefault(ppid, []).append(pid)
+        self._start_times: dict[int, datetime] = dict(start_times) if start_times else {}
+
+    def children_of(self, pid: int) -> list[int]:
+        return list(self._children.get(pid, []))
+
+    def command_of(self, pid: int) -> str:
+        return self._commands.get(pid, "")
+
+    def start_time_of(self, pid: int) -> "datetime | None":
+        """This pid's start time, or None when it has none recorded —
+        a pid this table never saw, or a table built with no start times
+        at all. `_process_start_timestamp` is the one caller; see it for
+        why a miss here is not retried against a live `ps`."""
+        return self._start_times.get(pid)
+
+
+def process_table() -> "ProcessTable":
+    """A `ProcessTable` built from ONE `ps -axo pid=,ppid=,command=` call for
+    the whole machine — see `ProcessTable` for why a batch caller
+    (`_sessions_payload`) builds one of these per request rather than letting
+    `claude_pids_under`'s walk shell out to `ps` for every pid it visits.
+
+    Also carries every pid's start time, from a SECOND whole-machine `ps`
+    call (`_process_start_times`) — the other half of the same batching,
+    for `meta_for_pid`'s own per-pid `ps -o lstart=` read
+    (CQ·699 round 2, issue_01M7GGWPY0469DPG7W25FM215T: ~18 such calls
+    measured per live `/sessions` request, one per distinct claude pid).
+    A second call rather than one combined `ps` invocation: `lstart`'s
+    five space-separated fields would sit between `ppid` and `command` on
+    one line, and `command` is itself free-form text containing any run of
+    whitespace — nothing then tells the two apart after splitting. Two
+    whole-machine calls still cost the same O(1)-per-request as one.
+
+    Malformed lines are skipped rather than raising, the same degradation
+    `_children` has always applied to a single bad row.
+    """
+    out = _run(["ps", "-axo", "pid=,ppid=,command="])
+    rows: list[tuple[int, int, str]] = []
+    if out:
+        for line in out.splitlines():
+            parts = line.split(None, 2)
+            if len(parts) < 2 or not parts[0].isdigit() or not parts[1].isdigit():
+                continue
+            command = parts[2] if len(parts) == 3 else ""
+            rows.append((int(parts[0]), int(parts[1]), command))
+    return ProcessTable(rows, _process_start_times())
+
+
+def _process_start_times() -> "dict[int, datetime]":
+    """Every live pid's start time, from one whole-machine `ps -axo
+    pid=,lstart=` call — `process_table`'s own second call; see it for why
+    this is not folded into the first.
+
+    Collapsing whitespace with a plain `split()` is safe here precisely
+    because this call asks for nothing past `lstart`: every token after the
+    pid is one of `lstart`'s own five fields, in the exact shape
+    `_parse_ps_lstart_full` already parses (a single-digit day space-padded
+    by `ps` collapses the same way `_parse_ps_lstart`'s docstring explains).
+
+    A line this cannot parse costs that one pid its start time, the same
+    per-row degradation `process_table` itself applies — not the whole
+    table.
+    """
+    out = _run(["ps", "-axo", "pid=,lstart="])
+    starts: dict[int, datetime] = {}
+    if not out:
+        return starts
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 2 or not parts[0].isdigit():
+            continue
+        start = _parse_ps_lstart_full(" ".join(parts[1:]))
+        if start is not None:
+            starts[int(parts[0])] = start
+    return starts
+
+
+def _children(pid: int, process_table: "ProcessTable | None" = None) -> list[int]:
     """The direct children of a pid, in `ps` order.
 
     NOT `pgrep -P`, AND THE REASON IS NOT STYLE. macOS pgrep excludes its own
@@ -371,7 +604,14 @@ def _children(pid: int) -> list[int]:
     full command line" on Linux, where it would turn each line into `pid cmd`
     and the digit filter would silently drop every child. `ps` answers the
     question the same way on both.
+
+    `process_table`, when given, is a pre-fetched `process_table()` — this
+    reads the children straight out of it rather than shelling out to `ps`
+    again. Left unset, this fetches its own, exactly as before that
+    parameter existed.
     """
+    if process_table is not None:
+        return process_table.children_of(pid)
     out = _run(["ps", "-axo", "pid=,ppid="])
     if not out:
         return []
@@ -384,11 +624,19 @@ def _children(pid: int) -> list[int]:
     return children
 
 
-def _command_of(pid: int) -> str:
+def _command_of(pid: int, process_table: "ProcessTable | None" = None) -> str:
+    """The command line `ps` reports for a pid, or "" when it cannot be read.
+
+    `process_table`, when given, is a pre-fetched `process_table()` — see
+    `_children` above for why a batch caller passes one in.
+    """
+    if process_table is not None:
+        return process_table.command_of(pid)
     return _run(["ps", "-o", "command=", "-p", str(pid)]) or ""
 
 
-def claude_pids_under(pid: int, max_depth: int = 6) -> list[int]:
+def claude_pids_under(pid: int, max_depth: int = 6,
+                       process_table: "ProcessTable | None" = None) -> list[int]:
     """Every `claude` process in the tree beneath a pid, breadth first.
 
     Breadth first because the nearest `claude` to the pane's shell is the
@@ -398,6 +646,11 @@ def claude_pids_under(pid: int, max_depth: int = 6) -> list[int]:
     Descends the tree rather than scanning every `claude` on the box by cwd,
     which is the same mistake as the mtime heuristic wearing different clothes:
     a detached fork shares the cwd but is not a descendant of the pane.
+
+    `process_table`, when given, is a pre-fetched `process_table()` this walk
+    reads from in memory instead of calling `ps` once per node — see
+    `ProcessTable`. Left unset, `_children`/`_command_of` each fetch their own,
+    exactly as before that parameter existed.
     """
     found: list[int] = []
     frontier = [pid]
@@ -407,11 +660,15 @@ def claude_pids_under(pid: int, max_depth: int = 6) -> list[int]:
             break
         nxt = []
         for parent in frontier:
-            for child in _children(parent):
+            children = (_children(parent, process_table) if process_table is not None
+                        else _children(parent))
+            for child in children:
                 if child in seen:
                     continue
                 seen.add(child)
-                if _is_claude(_command_of(child)):
+                command = (_command_of(child, process_table) if process_table is not None
+                           else _command_of(child))
+                if _is_claude(command):
                     found.append(child)
                 else:
                     nxt.append(child)
@@ -518,14 +775,27 @@ def _process_start_date(pid: int) -> "date | None":
     return _parse_ps_lstart(out.strip()) if out else None
 
 
-def _process_start_timestamp(pid: int) -> "datetime | None":
+def _process_start_timestamp(
+        pid: int, process_table: "ProcessTable | None" = None) -> "datetime | None":
     """The full local start time of a process, to the second, or None.
 
     Beside `_process_start_date` above, which throws the clock away because
     placing a run-dir search window only ever needed the day. `meta_for_pid`'s
     stale-record check needs to compare against a `co-*/meta.json` record's own
     `started_at` to the second, which a date alone cannot settle.
+
+    `process_table`, when given, is a pre-fetched `process_table()` whose
+    own second whole-machine `ps` call already carries every pid's start
+    time (`ProcessTable.start_time_of`) — read from there instead of a
+    fresh per-pid `ps -o lstart=` call. A pid the table has no start time
+    for answers `None` from the table rather than falling back to a live
+    `ps`: the table is the batch's one snapshot, and a second, different
+    read for the same request would defeat the reason it was built
+    (`process_table()`, CQ·699 round 2). Left unset, this reads fresh
+    exactly as before this parameter existed.
     """
+    if process_table is not None:
+        return process_table.start_time_of(pid)
     out = _run(["ps", "-o", "lstart=", "-p", str(pid)])
     return _parse_ps_lstart_full(out.strip()) if out else None
 
@@ -633,8 +903,64 @@ def _run_dirs_since(start: "date") -> list[Path]:
     return dirs
 
 
-def meta_for_pid(pid: int, days: int = SEARCH_DAYS) -> dict | None:
+class MetaIndex:
+    """A cache of parsed `co-*/meta.json` records, one glob-and-parse per day
+    directory rather than one per `meta_for_pid` call.
+
+    `meta_for_pid` on its own re-globs and re-parses every record in its
+    search window on every call, which is fine for the one-pid callers this
+    module always had. A caller resolving many pids in one request (run-
+    register-api's `/sessions`, issue_01M7GGWPY0469DPG7W25FM215T) shares one
+    of these across every `meta_for_pid` call in that request instead, so
+    each day directory's files are read and parsed at most once no matter
+    how many pids ask for it.
+
+    SCOPED TO THE CALLER THAT HOLDS IT. Nothing here is written back to disk
+    or kept beyond the instance, so a fresh `MetaIndex` per request never
+    serves a day directory's records to a later request — a session that
+    started between two requests would otherwise be invisible to the second
+    one.
+    """
+
+    def __init__(self):
+        self._by_day: dict[Path, list[dict]] = {}
+
+    def records_for_day(self, day: Path) -> list[dict]:
+        if day not in self._by_day:
+            records = []
+            for meta_path in sorted(day.glob("co-*/meta.json")):
+                try:
+                    meta = json.loads(meta_path.read_text())
+                except (OSError, ValueError):
+                    continue
+                records.append(meta)
+            self._by_day[day] = records
+        return self._by_day[day]
+
+
+def _records_for_day(day: Path, index: "MetaIndex | None") -> list[dict]:
+    """The parsed records in one day directory, through `index` when given,
+    else a throwaway one — `meta_for_pid`'s single-pid callers pass no index
+    and get exactly the behaviour this module always had, through the same
+    glob-and-parse code rather than a second copy of it."""
+    return (index if index is not None else MetaIndex()).records_for_day(day)
+
+
+def meta_for_pid(pid: int, days: int = SEARCH_DAYS, index: "MetaIndex | None" = None,
+                  process_table: "ProcessTable | None" = None) -> dict | None:
     """The `co-*/meta.json` whose `ppid` is this process, or None.
+
+    `index`, when given, is a `MetaIndex` shared across several calls in one
+    request — see its own docstring. Left `None`, this reads and parses every
+    candidate day directory itself, exactly as before `MetaIndex` existed.
+
+    `process_table`, when given, is a pre-fetched `process_table()` — passed
+    straight to `_process_start_timestamp`, which reads this pid's start
+    time from the table's own batched `ps` read instead of shelling out to
+    `ps -o lstart=` once per call (CQ·699 round 2, issue_01M7GGWPY0469DPG7W25FM215T:
+    ~18 such calls measured per live `/sessions` request, one per distinct
+    claude pid). Left unset, the per-pid `ps` read runs exactly as before
+    this parameter existed.
 
     THE WINDOW IS MEASURED AGAINST THE PROCESS, NOT THE CLOCK. A run dir is
     filed under the day its session STARTED, and a co session runs for as long
@@ -689,7 +1015,7 @@ def meta_for_pid(pid: int, days: int = SEARCH_DAYS) -> dict | None:
     excluded here — it still reaches the guard above unfiltered, which is
     where genuine ambiguity already refuses rather than guesses.
     """
-    process_started_at = _process_start_timestamp(pid)
+    process_started_at = _process_start_timestamp(pid, process_table)
     start = process_started_at.date() if process_started_at else None
     # A day either side of the start: the process clock and the day-key are both
     # local, but a session that starts within a second of midnight can land on
@@ -697,11 +1023,7 @@ def meta_for_pid(pid: int, days: int = SEARCH_DAYS) -> dict | None:
     searched = _run_dirs_since(start - timedelta(days=1)) if start else _recent_run_dirs(days)
     found = None
     for day in searched:
-        for meta_path in sorted(day.glob("co-*/meta.json")):
-            try:
-                meta = json.loads(meta_path.read_text())
-            except (OSError, ValueError):
-                continue
+        for meta in _records_for_day(day, index):
             if not (isinstance(meta, dict) and meta.get("ppid") == pid):
                 continue
             if process_started_at is not None and _record_predates_process(meta, process_started_at):

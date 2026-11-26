@@ -1,0 +1,8 @@
+{
+  "ok": false,
+  "error": {
+    "kind": "no_such_session",
+    "message": "no session by that name",
+    "detail": {}
+  }
+}

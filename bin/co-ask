@@ -1,4 +1,4 @@
-#!/usr/bin/env python3.11
+#!/usr/bin/env python3
 """co-ask — the co's side of the Slate: post, resolve and list asks.
 
 Deck's cockpit sheet, `platform/decisions/0091`, replaces the operator's habit of
@@ -30,6 +30,10 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib" / "agent-platform"))
+import python_floor  # noqa: E402
+python_floor.ensure_floor("co-ask", __file__)
 
 # Prefer this checkout's own lib over the installed farm (bin/knowledge-watcher's
 # shape) — a Builder deploy area has bin/ and lib/agent-platform/ together but no

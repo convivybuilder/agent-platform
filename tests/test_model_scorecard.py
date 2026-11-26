@@ -18,6 +18,8 @@ from pathlib import Path
 
 import pytest
 
+from mint_token_lifecycle import RevocationLedger
+
 
 @pytest.fixture(autouse=True)
 def _ledger_refusal_marker_home(model_scorecard, tmp_path, monkeypatch):
@@ -782,7 +784,7 @@ def test_summarize_rates(model_scorecard):
 
 
 # --- a None model beside a str model (issue_01M3ABF19NHZK4KP5PQY6SFRX7) -------
-# A PR without a `model:<id>` label, or a judge row missing an agent, aggregates
+# A run whose meta.json records no model, or a judge row missing an agent, aggregates
 # under a None key beside a str one; a bare sorted() over those keys raises
 # "'<' not supported between 'str' and 'NoneType'".
 
@@ -1779,7 +1781,12 @@ def test_harvest_threads_the_minted_tokens_env_into_pr_maps_and_ci_first_pass(
     """Drives `harvest`'s real `GA.read_token_pool` (only `GA.installed_app`
     and `GA.mint_token` are stubbed — `GA.gh_env` runs for real): the minted
     token lands in `GH_TOKEN`, and `GH_CONFIG_DIR` is an empty, throwaway
-    directory, on every `gh` call `pr_maps`/`ci_first_pass` make for the repo."""
+    directory, on every `gh` call `pr_maps`/`ci_first_pass` make for the repo.
+
+    The stubbed `mint_token` revokes its token the instant the `with` block
+    that yielded it exits; `fake_run` asserts the token it was handed is
+    still live, catching a `gh` call that ran after that block had already
+    closed (PR #1254's `publish_scan` shape)."""
     from pathlib import Path as P
 
     _write_candidate_run(tmp_path, "run-real", "widget")
@@ -1789,20 +1796,20 @@ def test_harvest_threads_the_minted_tokens_env_into_pr_maps_and_ci_first_pass(
         model_scorecard.GA, "installed_app",
         lambda: model_scorecard.GA.InstalledApp(app_id="1", key_path=P("/dev/null"), slug=None))
 
-    @contextmanager
-    def fake_mint_token(repo_slug, verb, *, key_path, app_id,
-                        label="the install's GitHub App", opener=None):
+    ledger = RevocationLedger()
+
+    def _check(repo_slug, verb):
         assert repo_slug == "convivy/widget"
         assert verb == "read"
-        yield "ghs_minted_token"
-
-    monkeypatch.setattr(model_scorecard.GA, "mint_token", fake_mint_token)
+    monkeypatch.setattr(model_scorecard.GA, "mint_token",
+                        ledger.mint_token_stub(token="ghs_minted_token", check=_check))
 
     captured = []
 
     def fake_run(argv, **kwargs):
         env = kwargs.get("env")
         assert env["GH_TOKEN"] == "ghs_minted_token"
+        ledger.assert_live(env["GH_TOKEN"])
         config_dir = P(env["GH_CONFIG_DIR"])
         assert config_dir.is_dir()
         assert list(config_dir.iterdir()) == []
@@ -1843,3 +1850,425 @@ def test_a_mint_failure_runs_no_gh_process_for_that_repo(
     assert rows[0]["pr_state"] == "unresolved"
     err = capsys.readouterr().err
     assert "cannot mint a GitHub token for widget" in err
+
+
+# --- the Archives record each scorecard and judge record (CQ·638, ARCH E39) --
+# The disk files (scorecard.jsonl, judge.jsonl) stay the source of truth until
+# Orient switches off them; this is the second, independent record.
+
+
+def _fake_post_signal(sent):
+    """Stands in for a fake Library: capture every payload and answer
+    'created', mirroring `signal_client.post_signal`'s own return contract."""
+    def _post(payload, **kw):
+        sent.append(payload)
+        return "created"
+    return _post
+
+
+def test_post_scorecard_records_posts_each_row_with_kind_blob_meta_and_dedup_key(
+        model_scorecard, monkeypatch):
+    """Fails against the unfixed code: `post_scorecard_records` doesn't exist."""
+    sent = []
+    monkeypatch.setattr(model_scorecard.signal_client, "post_signal", _fake_post_signal(sent))
+    rows = [_mrow("run-a", "bug-fixer", "claude-sonnet-5", "2026-11-05", 1),
+            _mrow("run-b", "coder", "claude-sonnet-5", "2026-11-06", 2)]
+    model_scorecard.post_scorecard_records(rows)
+    assert len(sent) == 2
+    for payload, row in zip(sent, rows):
+        assert payload["kind"] == "scorecard-record"
+        assert payload["product"] == "platform"
+        assert payload["content"] == model_scorecard.signal_client.canonical_json(row)
+        assert payload["meta"] == {"job": "model-scorecard", "generated_at": row["date"]}
+        assert payload["dedup_key"] == model_scorecard.signal_client.record_dedup_key(
+            "scorecard-record", row)
+
+
+def test_post_judge_records_posts_each_row_with_kind_blob_meta_and_dedup_key(
+        model_scorecard, monkeypatch):
+    """Fails against the unfixed code: `post_judge_records` doesn't exist."""
+    sent = []
+    monkeypatch.setattr(model_scorecard.signal_client, "post_signal", _fake_post_signal(sent))
+    row = model_scorecard.build_judge_row(
+        _mrow("run-a", "bug-fixer", "claude-sonnet-5", "2026-11-05", 1),
+        {"review_thoroughness": 4, "fix_quality": 5, "flagged_issues": [], "rationale": "tight"},
+        0.02, "claude-sonnet-5", "2026-11-05T12:00:00Z")
+    model_scorecard.post_judge_records([row])
+    assert len(sent) == 1
+    payload = sent[0]
+    assert payload["kind"] == "judge-record"
+    assert payload["product"] == "platform"
+    assert payload["content"] == model_scorecard.signal_client.canonical_json(row)
+    assert payload["meta"] == {"job": "model-scorecard", "generated_at": "2026-11-05T12:00:00Z"}
+    assert payload["dedup_key"] == model_scorecard.signal_client.record_dedup_key(
+        "judge-record", row)
+
+
+def test_main_posts_each_fresh_scorecard_row_to_the_archives(
+        model_scorecard, monkeypatch, tmp_path):
+    """Fails against the unfixed code: `main` never calls `post_scorecard_records`,
+    so nothing is sent to the fake Library and `sent` stays empty."""
+    monkeypatch.setattr(model_scorecard, "RUNS_ROOT", tmp_path / "agent-runs")
+    monkeypatch.setattr(model_scorecard, "harvest", lambda days: ([_LEDGER_ROW], {}, {"run-abc"}))
+    monkeypatch.setattr(
+        model_scorecard.issue_client, "post_ledger_entry",
+        lambda *a, **kw: {"status": "recorded", "entry": {}})
+    sent = []
+    monkeypatch.setattr(model_scorecard.signal_client, "post_signal", _fake_post_signal(sent))
+    ledger_path = tmp_path / "scorecard.jsonl"
+    rc = model_scorecard.main(["--ledger", str(ledger_path)])
+    assert rc == 0
+    # the disk write happened, and it's what the posted record's content matches
+    on_disk = model_scorecard.load_ledger(ledger_path)
+    assert on_disk == [_LEDGER_ROW]
+    scorecard_sent = [p for p in sent if p["kind"] == "scorecard-record"]
+    assert len(scorecard_sent) == 1
+    assert scorecard_sent[0]["content"] == model_scorecard.signal_client.canonical_json(_LEDGER_ROW)
+    assert scorecard_sent[0]["dedup_key"] == model_scorecard.signal_client.record_dedup_key(
+        "scorecard-record", _LEDGER_ROW)
+
+
+def test_main_posting_the_same_scorecard_row_twice_sends_the_same_dedup_key(
+        model_scorecard, monkeypatch, tmp_path):
+    """Fails against the unfixed code the same way: no post at all, so there is
+    no dedup key to compare."""
+    monkeypatch.setattr(model_scorecard, "RUNS_ROOT", tmp_path / "agent-runs")
+    monkeypatch.setattr(model_scorecard, "harvest", lambda days: ([_LEDGER_ROW], {}, {"run-abc"}))
+    monkeypatch.setattr(
+        model_scorecard.issue_client, "post_ledger_entry",
+        lambda *a, **kw: {"status": "recorded", "entry": {}})
+    sent = []
+    monkeypatch.setattr(model_scorecard.signal_client, "post_signal", _fake_post_signal(sent))
+    ledger_path = tmp_path / "scorecard.jsonl"
+    model_scorecard.main(["--ledger", str(ledger_path)])
+    model_scorecard.main(["--ledger", str(ledger_path)])
+    scorecard_sent = [p for p in sent if p["kind"] == "scorecard-record"]
+    assert len(scorecard_sent) == 2
+    assert scorecard_sent[0]["dedup_key"] == scorecard_sent[1]["dedup_key"]
+
+
+def test_judge_sample_posts_each_new_verdict_after_writing_judge_jsonl(
+        model_scorecard, monkeypatch, tmp_path):
+    """Fails against the unfixed code: `judge_sample` never calls
+    `post_judge_records`, so `sent` stays empty even though a verdict was
+    written to judge.jsonl."""
+    from datetime import datetime, timezone
+    today = datetime.now(timezone.utc).date().isoformat()
+    row = _mrow("run-y", "bug-fixer", "deepseek/deepseek-v4-flash", today, 1, repo="homebrew-tap")
+    monkeypatch.setattr(model_scorecard, "_task_for_run", lambda run_id: "")
+    monkeypatch.setattr(model_scorecard.GA, "read_token_pool", _fake_read_token_pool)
+    monkeypatch.setattr(model_scorecard, "fetch_pr_context",
+                        lambda repo, *a, **kw: {"task": "", "title": "", "reviews": "", "diff": "d"})
+    monkeypatch.setattr(model_scorecard, "run_judge",
+                        lambda prompt, model: {"text": '{"review_thoroughness": 3, "fix_quality": 3}',
+                                              "cost_usd": 0.0})
+    sent = []
+    monkeypatch.setattr(model_scorecard.signal_client, "post_signal", _fake_post_signal(sent))
+    judge_path = tmp_path / "judge.jsonl"
+    out = model_scorecard.judge_sample([row], judge_path, sample=3, model="m", write=True)
+    assert len(out) == 1
+    on_disk = model_scorecard.load_ledger(judge_path)
+    assert on_disk == out
+    judge_sent = [p for p in sent if p["kind"] == "judge-record"]
+    assert len(judge_sent) == 1
+    assert judge_sent[0]["content"] == model_scorecard.signal_client.canonical_json(out[0])
+
+
+def test_backfill_posts_every_record_in_the_fixture_files(model_scorecard, monkeypatch, tmp_path):
+    """`--backfill` posts the WHOLE existing history in one pass, with no
+    harvest and no judge sample. Fails against the unfixed code: `--backfill`
+    is not a recognised option."""
+    ledger_path = tmp_path / "scorecard.jsonl"
+    judge_path = tmp_path / "judge.jsonl"
+    scorecard_rows = [dict(_LEDGER_ROW, run_id="run-1"), dict(_LEDGER_ROW, run_id="run-2")]
+    judge_rows = [model_scorecard.build_judge_row(
+        _mrow("run-1", "bug-fixer", "claude-sonnet-5", "2026-11-01", 1),
+        {"review_thoroughness": 4, "fix_quality": 4, "flagged_issues": [], "rationale": "ok"},
+        0.01, "claude-sonnet-5", "2026-11-01T00:00:00Z")]
+    model_scorecard.write_ledger(ledger_path, scorecard_rows)
+    model_scorecard.write_ledger(judge_path, judge_rows)
+
+    def _no_harvest(days):
+        raise AssertionError("--backfill must not harvest")
+    monkeypatch.setattr(model_scorecard, "harvest", _no_harvest)
+    sent = []
+    monkeypatch.setattr(model_scorecard.signal_client, "post_signal", _fake_post_signal(sent))
+
+    rc = model_scorecard.main(["--ledger", str(ledger_path), "--backfill"])
+    assert rc == 0
+    scorecard_sent = [p for p in sent if p["kind"] == "scorecard-record"]
+    judge_sent = [p for p in sent if p["kind"] == "judge-record"]
+    assert len(scorecard_sent) == 2
+    assert len(judge_sent) == 1
+    assert {p["content"] for p in scorecard_sent} == {
+        model_scorecard.signal_client.canonical_json(r) for r in scorecard_rows}
+    assert judge_sent[0]["content"] == model_scorecard.signal_client.canonical_json(judge_rows[0])
+    # the disk files are unchanged by a backfill — it only reads and posts
+    assert model_scorecard.load_ledger(ledger_path) == scorecard_rows
+    assert model_scorecard.load_ledger(judge_path) == judge_rows
+
+
+def test_a_failed_scorecard_post_leaves_the_disk_write_intact_and_logs_a_line(
+        model_scorecard, monkeypatch, tmp_path, capsys):
+    """A Library outage must never roll back, block, or otherwise touch the
+    disk write that already happened — the ledger stays the source of truth
+    — and the failure is logged with the record's dedup key and the reason,
+    never raised. Fails against the unfixed code: no post happens at all, so
+    nothing is logged."""
+    monkeypatch.setattr(model_scorecard, "RUNS_ROOT", tmp_path / "agent-runs")
+    monkeypatch.setattr(model_scorecard, "harvest", lambda days: ([_LEDGER_ROW], {}, {"run-abc"}))
+    monkeypatch.setattr(
+        model_scorecard.issue_client, "post_ledger_entry",
+        lambda *a, **kw: {"status": "recorded", "entry": {}})
+    monkeypatch.setattr(model_scorecard.signal_client, "post_signal", lambda payload, **kw: "error:503")
+    ledger_path = tmp_path / "scorecard.jsonl"
+    rc = model_scorecard.main(["--ledger", str(ledger_path)])
+    assert rc == 0
+    # the disk write stands, untouched by the failed Library post
+    assert model_scorecard.load_ledger(ledger_path) == [_LEDGER_ROW]
+    err = capsys.readouterr().err
+    expected_key = model_scorecard.signal_client.record_dedup_key("scorecard-record", _LEDGER_ROW)
+    assert expected_key in err
+    assert "error:503" in err
+
+
+# --- --backfill waits out the Library's rate limit instead of dropping ------
+# records (CQ·638 post-merge, issue_01M6F1PCACWXP85WCQFCZP71MZ) --------------
+
+
+def test_post_scorecard_records_forwards_deadline_to_post_signal(model_scorecard, monkeypatch):
+    """Fails against the unfixed code: `post_scorecard_records` takes no
+    `deadline` keyword, so this raises TypeError."""
+    seen = []
+    monkeypatch.setattr(model_scorecard.signal_client, "post_signal",
+                        lambda payload, **kw: seen.append(kw.get("deadline")) or "created")
+    rows = [_mrow("run-a", "bug-fixer", "claude-sonnet-5", "2026-11-05", 1)]
+    model_scorecard.post_scorecard_records(rows, deadline=123.0)
+    assert seen == [123.0]
+
+
+def test_post_judge_records_forwards_deadline_to_post_signal(model_scorecard, monkeypatch):
+    """Fails against the unfixed code: `post_judge_records` takes no
+    `deadline` keyword, so this raises TypeError."""
+    seen = []
+    monkeypatch.setattr(model_scorecard.signal_client, "post_signal",
+                        lambda payload, **kw: seen.append(kw.get("deadline")) or "created")
+    row = model_scorecard.build_judge_row(
+        _mrow("run-a", "bug-fixer", "claude-sonnet-5", "2026-11-05", 1),
+        {"review_thoroughness": 4, "fix_quality": 5, "flagged_issues": [], "rationale": "tight"},
+        0.02, "claude-sonnet-5", "2026-11-05T12:00:00Z")
+    model_scorecard.post_judge_records([row], deadline=123.0)
+    assert seen == [123.0]
+
+
+def test_backfill_computes_one_deadline_and_passes_it_to_every_post(
+        model_scorecard, monkeypatch, tmp_path):
+    """`--backfill` must pass a real (non-None) deadline, the same one, to
+    both the scorecard and judge posts. Fails against the unfixed code: no
+    `deadline` is ever forwarded, so `kw.get("deadline")` is None throughout."""
+    ledger_path = tmp_path / "scorecard.jsonl"
+    judge_path = tmp_path / "judge.jsonl"
+    model_scorecard.write_ledger(ledger_path, [dict(_LEDGER_ROW, run_id="run-1")])
+    model_scorecard.write_ledger(judge_path, [model_scorecard.build_judge_row(
+        _mrow("run-1", "bug-fixer", "claude-sonnet-5", "2026-11-01", 1),
+        {"review_thoroughness": 4, "fix_quality": 4, "flagged_issues": [], "rationale": "ok"},
+        0.01, "claude-sonnet-5", "2026-11-01T00:00:00Z")])
+    seen = []
+    monkeypatch.setattr(model_scorecard.signal_client, "post_signal",
+                        lambda payload, **kw: seen.append(kw.get("deadline")) or "created")
+    rc = model_scorecard.main(["--ledger", str(ledger_path), "--backfill"])
+    assert rc == 0
+    assert len(seen) == 2
+    assert all(d is not None for d in seen)
+    assert seen[0] == seen[1]
+
+
+def test_scheduled_harvest_passes_a_bounded_deadline(model_scorecard, monkeypatch, tmp_path):
+    """The scheduled (non-backfill) path must now pass a real deadline too
+    (CQ·638 post-merge, issue_01M6F1PCACWXP85WCQFCZP71MZ): with none, a 429
+    counts against `_DELIVERY_ATTEMPTS`'s short backoff and the record is
+    dropped once that's exhausted — the gap the 2026-11-08 scheduled run hit
+    99 times. Fails against the unfixed code, where `seen == [None]`."""
+    monkeypatch.setattr(model_scorecard, "RUNS_ROOT", tmp_path / "agent-runs")
+    monkeypatch.setattr(model_scorecard, "harvest", lambda days: ([_LEDGER_ROW], {}, {"run-abc"}))
+    monkeypatch.setattr(
+        model_scorecard.issue_client, "post_ledger_entry",
+        lambda *a, **kw: {"status": "recorded", "entry": {}})
+    seen = []
+    monkeypatch.setattr(model_scorecard.signal_client, "post_signal",
+                        lambda payload, **kw: seen.append(kw.get("deadline")) or "created")
+    ledger_path = tmp_path / "scorecard.jsonl"
+    rc = model_scorecard.main(["--ledger", str(ledger_path)])
+    assert rc == 0
+    assert len(seen) == 1
+    assert seen[0] is not None
+
+
+# --- the scheduled (non-backfill) path also waits out the rate limit --------
+# through the REAL post_signal retry loop, not a stand-in for it (CQ·638
+# post-merge, issue_01M6F1PCACWXP85WCQFCZP71MZ) ------------------------------
+
+
+def _signal_post_sequence(model_scorecard, monkeypatch, results):
+    """Stand in for one `_post_once` POST per call, returning `results` in
+    order — mirrors tests/test_signal_client.py's `_sequence` helper, so the
+    retry loop under test is `post_signal`'s own, reached here through
+    `post_scorecard_records`/`post_judge_records` → `post_report_record`,
+    not a mock of `post_signal` itself. An entry may be a plain result
+    string (no Retry-After) or a `(result, retry_after)` tuple for a 429.
+
+    Also stubs `token()` so `post_signal` doesn't short-circuit to 'skip'
+    before ever reaching `_post_once` — this module's own token file lookup
+    is denied by the sandbox and must not decide what this test exercises."""
+    calls = []
+
+    def once(payload, tok, timeout):
+        calls.append(payload)
+        r = results[len(calls) - 1]
+        return r if isinstance(r, tuple) else (r, None)
+
+    monkeypatch.setattr(model_scorecard.signal_client, "token", lambda: "t")
+    monkeypatch.setattr(model_scorecard.signal_client, "_post_once", once)
+    return calls
+
+
+def _patch_post_signal_sleep(model_scorecard, monkeypatch, fn):
+    """`post_signal`'s `sleep=time.sleep` default is bound to that function
+    object once, at module-load time (see tests/test_signal_client.py's
+    identical helper for the full reasoning) — patching the shared `time`
+    module's `sleep` attribute instead would also repoint every OTHER
+    caller running in this same process onto `fn`, `subprocess`'s own wait
+    loop included. This patches only the one default `post_signal` itself
+    would use, restored by `monkeypatch` like any other attribute."""
+    sc = model_scorecard.signal_client
+    monkeypatch.setattr(sc.post_signal, "__kwdefaults__",
+                        {**sc.post_signal.__kwdefaults__, "sleep": fn})
+
+
+def test_scheduled_scorecard_post_survives_rate_limiting_and_drops_nothing(
+        model_scorecard, monkeypatch, tmp_path):
+    """Two fresh scorecard rows, delivered via 7 total `_post_once` calls: the
+    first row 429's 5 times (more than `_DELIVERY_ATTEMPTS`'s 3 total tries)
+    before it succeeds on the 6th call, the second succeeds outright on the
+    7th. Fails against the unfixed code: with no deadline, `post_signal`'s
+    attempts-based branch gives up on the first row after 3 calls (still
+    429, never retried further), leaving the queued 429/success entries
+    meant for it to be consumed by the second row's own retry instead — so
+    `calls` stops one short, at 6, and the dedup-key sequence doesn't match
+    either."""
+    row_a = dict(_LEDGER_ROW, run_id="run-a")
+    row_b = dict(_LEDGER_ROW, run_id="run-b")
+    monkeypatch.setattr(model_scorecard, "RUNS_ROOT", tmp_path / "agent-runs")
+    monkeypatch.setattr(model_scorecard, "harvest",
+                        lambda days: ([row_a, row_b], {}, {"run-a", "run-b"}))
+    monkeypatch.setattr(
+        model_scorecard.issue_client, "post_ledger_entry",
+        lambda *a, **kw: {"status": "recorded", "entry": {}})
+    calls = _signal_post_sequence(model_scorecard, monkeypatch, [
+        ("error:429", "0.01"), ("error:429", "0.01"), ("error:429", "0.01"),
+        ("error:429", "0.01"), ("error:429", "0.01"), "created",
+        "created",
+    ])
+    _patch_post_signal_sleep(model_scorecard, monkeypatch, lambda s: None)
+    ledger_path = tmp_path / "scorecard.jsonl"
+    rc = model_scorecard.main(["--ledger", str(ledger_path)])
+    assert rc == 0
+    assert len(calls) == 7
+    key_a = model_scorecard.signal_client.record_dedup_key("scorecard-record", row_a)
+    key_b = model_scorecard.signal_client.record_dedup_key("scorecard-record", row_b)
+    assert [c["dedup_key"] for c in calls] == [key_a] * 6 + [key_b]
+
+
+def test_scheduled_judge_pass_survives_rate_limiting_and_drops_nothing(
+        model_scorecard, monkeypatch, tmp_path):
+    """The judge pass's own post (run from the scheduled `--judge` path, not
+    `--backfill`) must wait out a 429 the same way: 5 429's (more than
+    `_DELIVERY_ATTEMPTS`'s 3 total tries) before the verdict's post
+    succeeds on the 6th call. Fails against the unfixed code: no deadline
+    reaches `post_judge_records`, so `post_signal`'s attempts-based branch
+    gives up after 3 calls (still 429) and `calls` never reaches the
+    queued success."""
+    from datetime import datetime, timezone
+    today = datetime.now(timezone.utc).date().isoformat()
+    row = _mrow("run-y", "bug-fixer", "deepseek/deepseek-v4-flash", today, 1, repo="homebrew-tap")
+    monkeypatch.setattr(model_scorecard, "RUNS_ROOT", tmp_path / "agent-runs")
+    monkeypatch.setattr(model_scorecard, "harvest", lambda days: ([], {}, set()))
+    monkeypatch.setattr(model_scorecard, "_task_for_run", lambda run_id: "")
+    monkeypatch.setattr(model_scorecard.GA, "read_token_pool", _fake_read_token_pool)
+    monkeypatch.setattr(model_scorecard, "fetch_pr_context",
+                        lambda repo, *a, **kw: {"task": "", "title": "", "reviews": "", "diff": "d"})
+    monkeypatch.setattr(model_scorecard, "run_judge",
+                        lambda prompt, model: {"text": '{"review_thoroughness": 3, "fix_quality": 3}',
+                                              "cost_usd": 0.0})
+    ledger_path = tmp_path / "scorecard.jsonl"
+    judge_path = tmp_path / "judge.jsonl"
+    model_scorecard.write_ledger(ledger_path, [row])
+    calls = _signal_post_sequence(model_scorecard, monkeypatch, [
+        ("error:429", "0.01"), ("error:429", "0.01"), ("error:429", "0.01"),
+        ("error:429", "0.01"), ("error:429", "0.01"), "created",
+    ])
+    _patch_post_signal_sleep(model_scorecard, monkeypatch, lambda s: None)
+    rc = model_scorecard.main(["--ledger", str(ledger_path), "--judge", "--judge-sample", "1",
+                               "--judge-model", "m"])
+    assert rc == 0
+    assert len(calls) == 6
+    assert all(c["kind"] == "judge-record" for c in calls)
+    on_disk = model_scorecard.load_ledger(judge_path)
+    assert len(on_disk) == 1  # the verdict landed on disk either way; this pins the post, not the write
+
+
+def test_scheduled_post_past_its_deadline_still_finishes_and_logs_the_drop(
+        model_scorecard, monkeypatch, tmp_path, capsys):
+    """A 429 still unresolved once the scheduled deadline itself has already
+    passed must come back as a reported failure, not an infinite retry (the
+    run must finish, never hang) and not a silent drop (the failure is
+    logged with the record's dedup key)."""
+    row = dict(_LEDGER_ROW, run_id="run-c")
+    monkeypatch.setattr(model_scorecard, "_SCHEDULED_DEADLINE_SECONDS", -1000.0)
+    monkeypatch.setattr(model_scorecard, "RUNS_ROOT", tmp_path / "agent-runs")
+    monkeypatch.setattr(model_scorecard, "harvest", lambda days: ([row], {}, {"run-c"}))
+    monkeypatch.setattr(
+        model_scorecard.issue_client, "post_ledger_entry",
+        lambda *a, **kw: {"status": "recorded", "entry": {}})
+    calls = _signal_post_sequence(model_scorecard, monkeypatch, [("error:429", "0.01"), "created"])
+    slept = []
+    _patch_post_signal_sleep(model_scorecard, monkeypatch, slept.append)
+    ledger_path = tmp_path / "scorecard.jsonl"
+    rc = model_scorecard.main(["--ledger", str(ledger_path)])
+    assert rc == 0
+    # the deadline was already in the past, so the first 429 returns immediately
+    # — no wait, and no second POST
+    assert slept == []
+    assert len(calls) == 1
+    # the disk write stands, and the drop is logged, exactly as a non-429 failure is
+    assert model_scorecard.load_ledger(ledger_path) == [row]
+    err = capsys.readouterr().err
+    expected_key = model_scorecard.signal_client.record_dedup_key("scorecard-record", row)
+    assert expected_key in err
+    assert "error:429" in err
+
+
+def test_backfill_summary_counts_outcomes_and_exits_nonzero_on_any_error(
+        model_scorecard, monkeypatch, tmp_path, capsys):
+    """The backfill's stderr summary must count real outcomes (created/
+    duplicate/error) from the posts' own return values, not just print the
+    row counts regardless of what happened, and the run must exit non-zero
+    when any post errored so the operator can tell a complete backfill from
+    a partial one. Fails against the unfixed code: the summary always prints
+    'posted N ... memories' and `main` always returns 0."""
+    ledger_path = tmp_path / "scorecard.jsonl"
+    judge_path = tmp_path / "judge.jsonl"
+    scorecard_rows = [dict(_LEDGER_ROW, run_id=f"run-{i}") for i in range(3)]
+    model_scorecard.write_ledger(ledger_path, scorecard_rows)
+    model_scorecard.write_ledger(judge_path, [])
+
+    outcomes = iter(["created", "duplicate", "error:429"])
+    monkeypatch.setattr(model_scorecard.signal_client, "post_signal",
+                        lambda payload, **kw: next(outcomes))
+
+    rc = model_scorecard.main(["--ledger", str(ledger_path), "--backfill"])
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "1 created" in err
+    assert "1 duplicate" in err
+    assert "1 failed" in err

@@ -1073,6 +1073,47 @@ assert_eq "0" "$(test -f "$SPY" && echo 1 || echo 0)" \
     "a shipwright directory with no .git is skipped before git is invoked for it"
 rm -rf "$H"
 
+# --- 24c. Shipwright's own fetch: an unparseable GitHub-looking origin slug
+#          is a LOUD failure (logged and alerted), never a silent no-op (E10
+#          S10a revise round 2) — before this fix, `fetch_shipwright`'s own
+#          no-slug branch returned 0 with no alert, while its mint-failure and
+#          local-git-error sibling branches a few lines below in the same
+#          function both call `alert_shipwright_fetch_failure` ------------
+H=$(setup)
+git init -q -b main "$H/Convivy/shipwright"
+git -C "$H/Convivy/shipwright" remote add origin "git@github.com:no-slash-here.git"
+SIGNAL_MARKER="$H/.signal-shipwright-no-slug"
+mkdir -p "$H/.local/bin"
+cat > "$H/.local/bin/python3" <<EOF
+#!/bin/bash
+if [ "\$1" = "-" ]; then
+    echo "\$@" >> $SIGNAL_MARKER
+    cat >> $SIGNAL_MARKER
+    exit 0
+fi
+exec /usr/bin/python3 "\$@"
+EOF
+chmod +x "$H/.local/bin/python3"
+rc=$(HOME="$H" PATH="$H/.local/bin:$PATH" /bin/zsh "$AUTOPULL" --root-config "$(co_root_config "$H")" >/dev/null 2>&1; echo $?)
+assert_rc 0 "$rc" "an unparseable Shipwright slug does not fail the TICK (fetch_shipwright never changes autopull's own exit code)"
+assert_contains "$(log_of "$H")" "cannot resolve shipwright's GitHub slug from origin" \
+    "the no-slug branch logs the same way its mint-failure/local-error siblings do"
+assert_contains "$(log_of "$H")" "not offline — not a quiet no-op" \
+    "the no-slug branch is loud, not a silent no-op"
+assert_eq "1" "$(test -f "$SIGNAL_MARKER" && echo 1 || echo 0)" \
+    "the no-slug branch alerts, same as its mint-failure/local-error siblings"
+case "$(cat "$SIGNAL_MARKER" 2>/dev/null)" in
+    *"post_alert"*) _PASS=$((_PASS + 1));;
+    *) _FAIL=$((_FAIL + 1)); echo "  FAIL: alert does not reference signal_client.post_alert";;
+esac
+assert_contains "$(cat "$SIGNAL_MARKER" 2>/dev/null)" \
+    "because the origin URL could not be parsed as a GitHub repository" \
+    "the alert names the slug-parse failure as its cause (E10 S10a revise round 3), not the generic local-git-error diagnosis"
+assert_contains "$(cat "$SIGNAL_MARKER" 2>/dev/null)" \
+    "check \`git -C $H/Convivy/shipwright config --get remote.origin.url\`" \
+    "the alert's remedy is checking the origin URL, not a bare git-fetch retry that relies on an ambient credential"
+rm -rf "$H"
+
 # --- 25. a second tick on an already-installed set of temp clones logs no
 #         push-gate line, against the REAL bin/install-push-gate -------------
 # $REPO/bin/install-push-gate is a symlink to THIS checkout's real installer,
@@ -1116,6 +1157,159 @@ assert_eq "no" "$(printf '%s' "$tick2_log" | grep -q "push-gate: agent-platform"
     "tick 2: agent-platform's line is NOT logged (its hook was untouched)"
 assert_eq "yes" "$([ -x "$H/Convivy/library/.git/hooks/pre-push" ] && echo yes || echo no)" \
     "tick 2: library's hook is reinstalled"
+rm -rf "$H"
+
+# --- 27. a github.com origin fetches through `agentctl git -R`, never the
+#         ambient origin remote (E10 S10a, platform/specs/github-credential-
+#         seam) -----------------------------------------------------------
+# A stub `agentctl` stands in at $H/.local/bin/agentctl (the absolute path the
+# script itself resolves, AGENTCTL=$HOME/.local/bin/agentctl); it never touches
+# a real token, only records how it was invoked AND its own working directory
+# (`pwd -P`) — the script is expected to `cd` into the checkout itself rather
+# than pass `-C` to agentctl, which takes no `-C` of its own. When the fourth
+# argument (the first one after `-R <repo>`) begins with `-`, the stub refuses
+# exactly like the real parser: `-C` is not folded into `git_args` (`argparse.
+# REMAINDER` right after `-R`), so the real agentctl exits 2 with
+# "unrecognized arguments: -C" before any mint.
+write_github_fetch_agentctl_stub() { # <stubbin> <call-log>
+    cat > "$1/agentctl" <<EOF
+#!/bin/bash
+echo "PWD=\$(pwd -P) ARGS=\$*" >> "$2"
+if [ "\$1" != "git" ] || [ "\$2" != "-R" ]; then
+    echo "agentctl stub: only 'git -R' is stubbed, got: \$*" >&2
+    exit 99
+fi
+case "\$4" in
+    -*)
+        echo "agentctl: error: unrecognized arguments: \$4" >&2
+        exit 2
+        ;;
+esac
+if [ "\${GITHUB_FETCH_MODE:-ok}" = "mint-fail" ]; then
+    echo "git: cannot mint a read-only GitHub token for \$3 (no App key configured)." >&2
+    exit 2
+fi
+exit 0
+EOF
+    chmod +x "$1/agentctl"
+}
+
+H=$(setup)
+REPO="$H/Convivy/agent-platform"
+git -C "$REPO" remote set-url origin git@github.com:convivy/agent-platform.git
+CALL_LOG="$H/.agentctl-call-log"
+mkdir -p "$H/.local/bin"
+write_github_fetch_agentctl_stub "$H/.local/bin" "$CALL_LOG"
+rc=$(run_autopull "$H")
+assert_rc 0 "$rc" "a github.com origin: the tick still exits 0"
+assert_contains "$(cat "$CALL_LOG" 2>/dev/null)" "ARGS=git -R convivy/agent-platform fetch origin --quiet" \
+    "a github.com origin: the fetch runs through agentctl git -R, never the ambient origin"
+expected_pwd=$(cd "$REPO" && pwd -P)
+assert_contains "$(cat "$CALL_LOG" 2>/dev/null)" "PWD=$expected_pwd" \
+    "a github.com origin: agentctl runs with its cwd already inside the checkout"
+rm -rf "$H"
+
+# --- 28. a failed mint fetches nothing — never falls back to the ambient
+#         origin remote or an ssh key ---------------------------------------
+H=$(setup)
+REPO="$H/Convivy/agent-platform"
+git -C "$REPO" remote set-url origin git@github.com:convivy/agent-platform.git
+before=$(head_of "$H")
+CALL_LOG="$H/.agentctl-call-log"
+mkdir -p "$H/.local/bin"
+write_github_fetch_agentctl_stub "$H/.local/bin" "$CALL_LOG"
+rc=$(HOME="$H" GITHUB_FETCH_MODE=mint-fail /bin/zsh "$AUTOPULL" --root-config "$(co_root_config "$H")" >/dev/null 2>&1; echo $?)
+assert_rc 1 "$rc" "a failed mint exits 1, not a quiet no-op"
+assert_eq "$before" "$(head_of "$H")" "a failed mint does not move HEAD"
+assert_eq "1" "$(log_of "$H" | grep -qi "could not mint a GitHub token" && echo 1 || echo 0)" \
+    "a failed mint logs a line naming the mint failure"
+assert_eq "1" "$(wc -l < "$CALL_LOG" | tr -d ' ')" \
+    "a failed mint means agentctl git was invoked exactly once — no retry over the ambient origin"
+rm -rf "$H"
+
+# --- 29. Shipwright's own minted fetch: a github.com origin fetches through
+#         a subshell `cd`ed into the shipwright checkout, then `agentctl git
+#         -R <slug> fetch origin`, and posts no alert (E10 S10a revise round
+#         3; -C removed as a live defect, issue_01M5553Z509YEJ30464TXNWRPX —
+#         agentctl's own `-R`/REMAINDER parser refuses a `-C` placed after
+#         `-R <repo>`) — before round 3's fix, `fetch_shipwright` ran this
+#         fetch with no directory change at all, so it fetched whatever
+#         checkout `main()` had already `cd`ed into (agent-platform's own)
+#         under a token minted for shipwright's repo, and the resulting
+#         error matched neither the mint-failure nor the local-error
+#         pattern, so it stayed quiet and shipwright was never fetched -----
+H=$(setup)
+SW="$H/Convivy/shipwright"
+git init -q -b main "$SW"
+git -C "$SW" remote add origin "git""@""github.com:convivy/shipwright.git"
+CALL_LOG="$H/.agentctl-call-log-shipwright-ok"
+mkdir -p "$H/.local/bin"
+write_github_fetch_agentctl_stub "$H/.local/bin" "$CALL_LOG"
+SIGNAL_MARKER="$H/.signal-shipwright-ok"
+cat > "$H/.local/bin/python3" <<EOF
+#!/bin/bash
+if [ "\$1" = "-" ]; then
+    echo "\$@" >> $SIGNAL_MARKER
+    cat >> $SIGNAL_MARKER
+    exit 0
+fi
+exec /usr/bin/python3 "\$@"
+EOF
+chmod +x "$H/.local/bin/python3"
+rc=$(HOME="$H" PATH="$H/.local/bin:$PATH" /bin/zsh "$AUTOPULL" --root-config "$(co_root_config "$H")" >/dev/null 2>&1; echo $?)
+assert_rc 0 "$rc" "a github.com shipwright origin: the tick still exits 0"
+assert_contains "$(cat "$CALL_LOG" 2>/dev/null)" "ARGS=git -R convivy/shipwright fetch origin --quiet" \
+    "shipwright's own fetch runs through agentctl git -R, never passing -C (the real parser refuses it before any mint)"
+expected_pwd=$(cd "$SW" && pwd -P)
+assert_contains "$(cat "$CALL_LOG" 2>/dev/null)" "PWD=$expected_pwd" \
+    "shipwright's own fetch runs with agentctl's cwd already inside the shipwright checkout, not whatever checkout main() cd'ed into"
+assert_eq "0" "$(test -f "$SIGNAL_MARKER" && echo 1 || echo 0)" \
+    "a successful shipwright fetch posts no alert"
+rm -rf "$H"
+
+# --- 30. Shipwright's own minted fetch: a failed token mint is loud (logged
+#         and alerted), never retries over the ambient origin, and the alert
+#         names the mint failure as its cause with a remedy that is the same
+#         minted `agentctl git -R` command the job runs — never a bare `git
+#         fetch`, which depends on the ambient credential this epic removes
+#         (E10 S10a revise round 3) -------------------------------------------
+H=$(setup)
+SW="$H/Convivy/shipwright"
+git init -q -b main "$SW"
+git -C "$SW" remote add origin "git""@""github.com:convivy/shipwright.git"
+CALL_LOG="$H/.agentctl-call-log-shipwright-mint-fail"
+mkdir -p "$H/.local/bin"
+write_github_fetch_agentctl_stub "$H/.local/bin" "$CALL_LOG"
+SIGNAL_MARKER="$H/.signal-shipwright-mint-fail"
+cat > "$H/.local/bin/python3" <<EOF
+#!/bin/bash
+if [ "\$1" = "-" ]; then
+    echo "\$@" >> $SIGNAL_MARKER
+    cat >> $SIGNAL_MARKER
+    exit 0
+fi
+exec /usr/bin/python3 "\$@"
+EOF
+chmod +x "$H/.local/bin/python3"
+rc=$(HOME="$H" GITHUB_FETCH_MODE=mint-fail PATH="$H/.local/bin:$PATH" /bin/zsh "$AUTOPULL" --root-config "$(co_root_config "$H")" >/dev/null 2>&1; echo $?)
+assert_rc 0 "$rc" "a failed shipwright mint does not fail the TICK (fetch_shipwright never changes autopull's own exit code)"
+assert_contains "$(log_of "$H")" "could not mint a GitHub token for convivy/shipwright" \
+    "the mint-failure branch logs naming the repo"
+assert_eq "1" "$(test -f "$SIGNAL_MARKER" && echo 1 || echo 0)" \
+    "a failed shipwright mint posts an alert"
+assert_contains "$(cat "$SIGNAL_MARKER" 2>/dev/null)" \
+    "because the convivy-bosun read token could not be minted" \
+    "the alert names the mint failure as its cause, not a generic local-git-error diagnosis"
+assert_contains "$(cat "$SIGNAL_MARKER" 2>/dev/null)" \
+    "cd $SW && agentctl git -R convivy/shipwright fetch origin" \
+    "the alert's remedy is the same minted agentctl command the job runs"
+case "$(cat "$SIGNAL_MARKER" 2>/dev/null)" in
+    *"git -C $SW fetch origin\`"*)
+        _FAIL=$((_FAIL + 1))
+        echo "  FAIL: the mint-failure alert's remedy falls back to a bare git fetch, which needs the ambient credential this epic removes"
+        ;;
+    *) _PASS=$((_PASS + 1));;
+esac
 rm -rf "$H"
 
 echo "  $_PASS passed, $_FAIL failed"

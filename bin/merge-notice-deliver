@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+"""merge-notice-deliver — slice S3 of the merge-notice plan
+(platform/specs/merge-notice-plan).
+
+A thin CLI over `lib/agent-platform/merge_notice_delivery.py`'s `run_once`:
+one pass over every crew the registry names, delivering each crew's queued
+merge notices (`merge_notice.enqueue_merge_notice`, slice S2) into its live
+tmux session. See that module's own docstring for the delivery mechanics and
+the skip conditions.
+
+Run every 180s by `launchd/com.convivy.merge-notice-deliver.plist`, from the
+shared deploy area (platform/decisions/0059) — never from this checkout, the
+same split `bin/pr-state-capture`'s own plist documents.
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib" / "agent-platform"))
+
+import python_floor  # noqa: E402
+python_floor.ensure_floor("merge-notice-deliver", __file__)
+
+
+import merge_notice_delivery as MND  # noqa: E402
+
+
+def main() -> int:
+    argparse.ArgumentParser(
+        description="Deliver every crew's queued merge notices into its live "
+                    "tmux session.").parse_args()
+
+    summary = MND.run_once()
+    delivered = sum(len(r["delivered"]) for r in summary.values())
+    collided = sum(len(r["collided"]) for r in summary.values())
+    unconfirmed = sum(len(r["unconfirmed"]) for r in summary.values())
+    skipped = sum(1 for r in summary.values() if r["skipped"])
+    print(f"merge-notice-deliver: {delivered} delivered, {collided} collided, "
+          f"{unconfirmed} unconfirmed, {skipped} crew(s) skipped")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

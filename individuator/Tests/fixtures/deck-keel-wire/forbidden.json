@@ -1,0 +1,8 @@
+{
+  "ok": false,
+  "error": {
+    "kind": "forbidden",
+    "message": "identity resolved and lacks the capability",
+    "detail": {}
+  }
+}

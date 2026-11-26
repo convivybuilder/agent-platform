@@ -281,3 +281,263 @@ def _parse_reply(raw: bytes) -> RegisterResult:
         return RegisterResult(ok=False, reason="individuator_malformed_reply")
 
     return RegisterResult(ok=True, handle=handle, session_id=session_id)
+
+
+# ---------------------------------------------------------------------------
+# The library-card operations (E15·2 PR 3, platform/specs/library-card-
+# client-plan): `card_status`, `redeem_card` and `end_run_cards`, every one
+# a second request/reply exchange over this same register socket, in the
+# identical one-absolute-deadline, never-raise shape `register` above
+# already establishes. None of these three is `register` itself, and none
+# of `register`/`_register_over_connected_socket`/`_parse_reply` above is
+# touched — see `_register_socket_call` below for the shared wire mechanics
+# the three build on instead.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CardStatusResult:
+    """What `card_status` returns. `ok=True` carries `served` — whether this
+    machine's daemon currently serves library cards (a redeemer credential
+    installed, PR 2's `install-individuator --library-redeemer-token-file`)
+    — and `entity`, and never a `reason`. `ok=False` means the attempt to
+    ask could not complete at all (daemon absent, unreachable, timed out, a
+    malformed reply) and carries a named `reason`, never raised.
+
+    `entity` (E15·2 PR 5, platform/specs/library-card-client-plan) is the
+    daemon's own account map's entry for the CALLING process's peer uid —
+    `None` when that entry carries no entity, when the map has no entry for
+    this uid, or when the daemon answered with no `entity` field at all (an
+    older daemon, from before this field existed): every one of those reads
+    as "nothing to compare", not as a malformed reply."""
+    ok: bool
+    served: bool | None = None
+    entity: str | None = None
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class RedeemCardResult:
+    """What `redeem_card` returns. `ok=True` carries `handle` (the opaque
+    reference this process may keep — never the card's own secret, which
+    stays in the daemon's memory), `card_id`, `protocol_version` and
+    `grant`, and never a `reason`. `ok=False` carries a named `reason` —
+    either this module's own transport failure, or the daemon's own refusal
+    of the redemption itself (an already-redeemed slip, an expired one, the
+    Library refusing the daemon's own redeemer) — and never a handle.
+
+    `protocol_version` is an `int` — the Steward's 2026-11-11 ruling on the
+    production occurrence of 2026-11-11T00:41Z: "the Library has served an
+    integer since redemption existed... the client conforms." The daemon's
+    own `redeem_card` reply (`RegisterRequestHandler.handleRedeemCard`)
+    sends it as the JSON integer it got from the Library, unchanged."""
+    ok: bool
+    handle: str | None = None
+    card_id: str | None = None
+    protocol_version: int | None = None
+    grant: dict | None = None
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class EndRunCardsResult:
+    """What `end_run_cards` returns. `ok=True` carries `card_ids` — every
+    card this run held that the Library confirmed revoked (an empty tuple
+    for a run that held none) — and `revoke_failed`, the cards this call
+    dropped locally without that confirmation (the daemon's own pending-
+    revocation store retries those, not this process); never a `reason`.
+    `ok=False` carries a named `reason` and never either tuple.
+
+    `revoke_failed` reads as an empty tuple for a reply with no
+    `revoke_failed` key at all, an older daemon's shape from before this
+    field existed, the same forward-compatible reading `CardStatusResult.
+    entity` already gives an absent key."""
+    ok: bool
+    card_ids: tuple[str, ...] | None = None
+    revoke_failed: tuple[str, ...] | None = None
+    reason: str | None = None
+
+
+# The wire's own cap on `end_run_cards`'s `reason` field — enforced here,
+# client-side, so a caller never has to remember it: every caller in
+# `bin/agentctl` (`"redeem_failed"`, `"killed"`, `f"run_ended:{exit_status}"`,
+# `"spawn_preflight_failed"`, `"registry_lost"`) is already well inside it,
+# and truncating is strictly safer than a daemon-side refusal of an
+# otherwise-ordinary revocation.
+_END_RUN_CARDS_REASON_MAX_LEN = 200
+
+
+def _register_socket_call(request: dict, *, socket_path: str | None,
+                          connect_timeout_s: float | None,
+                          read_timeout_s: float | None) -> "tuple[dict | None, str | None]":
+    """The shared wire mechanics `card_status`/`redeem_card`/`end_run_cards`
+    each build their own typed result from: connect to the register socket,
+    send ONE JSON request line, and read ONE JSON reply line, bounded by one
+    absolute deadline covering connect, write and every read — exactly the
+    budget `register`/`_register_over_connected_socket` apply to the `op:
+    "register"` exchange, recomputed before each socket operation rather
+    than a per-call timeout re-armed (see this module's own docstring for
+    why a fixed per-call timeout alone does not bound the call).
+
+    Returns `(reply, None)` for a well-formed JSON object reply — whatever
+    its own `ok`/`served`/etc. fields say, unexamined here — or `(None,
+    reason)` for every failure this module can observe at the TRANSPORT
+    level (the three named reasons `register` already uses for the same
+    failures, unprefixed by any operation name since they are not specific
+    to one). Never raises. The CONNECT step lives here; the send/read
+    exchange itself is `_exchange_register_socket_request`, split out below
+    for the identical testing reason `register`'s own split into `register`
+    + `_register_over_connected_socket` already states — a test drives it
+    directly over one end of a `socket.socketpair()`, never a bound/
+    listening socket (this sandbox refuses `bind()` on a Unix-domain path;
+    see this module's test file)."""
+    path = DEFAULT_SOCKET_PATH if socket_path is None else socket_path
+    connect_s = CONNECT_TIMEOUT_S if connect_timeout_s is None else connect_timeout_s
+    read_s = READ_TIMEOUT_S if read_timeout_s is None else read_timeout_s
+    deadline = time.monotonic() + connect_s + read_s
+
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None, "individuator_deadline_exceeded"
+        sock.settimeout(remaining)
+        try:
+            sock.connect(path)
+        except FileNotFoundError:
+            return None, "individuator_socket_absent"
+        except (ConnectionRefusedError, PermissionError, NotADirectoryError,
+                socket.timeout, OSError) as exc:
+            return None, f"individuator_connect_failed: {exc}"
+        return _exchange_register_socket_request(sock, request, deadline)
+    finally:
+        sock.close()
+
+
+def _exchange_register_socket_request(sock: socket.socket, request: dict,
+                                      deadline: float) -> "tuple[dict | None, str | None]":
+    """The send/read half of `_register_socket_call`, over a socket already
+    connected — split out so a test can drive it directly over one end of a
+    `socket.socketpair()`, the same reason `register`'s own
+    `_register_over_connected_socket` exists (see that function's own
+    docstring)."""
+    line = (json.dumps(request) + "\n").encode("utf-8")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None, "individuator_deadline_exceeded"
+    try:
+        sock.settimeout(remaining)
+        sock.sendall(line)
+    except (socket.timeout, OSError) as exc:
+        return None, f"individuator_write_failed: {exc}"
+
+    try:
+        raw = _read_reply_line(sock, deadline)
+    except socket.timeout:
+        return None, "individuator_read_timeout"
+    except OSError as exc:
+        return None, f"individuator_read_failed: {exc}"
+
+    if not raw:
+        return None, "individuator_no_reply"
+    try:
+        reply = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None, "individuator_malformed_reply"
+    if not isinstance(reply, dict):
+        return None, "individuator_malformed_reply"
+    return reply, None
+
+
+def card_status(*, socket_path: str | None = None,
+                connect_timeout_s: float | None = None,
+                read_timeout_s: float | None = None) -> CardStatusResult:
+    """Ask the local daemon whether it currently serves library cards (PR 2's
+    `card_status` operation) — a redeemer credential installed and a table
+    to hold cards in, neither of which this module assumes without asking.
+    Also carries the daemon's own `entity` answer (PR 5) for this process's
+    own peer uid — a reply with no `entity` key at all (an older daemon)
+    reads the same as one answering `null`, both `CardStatusResult.entity
+    is None`. `socket_path`/`connect_timeout_s`/`read_timeout_s` have the
+    identical `None`-resolved-inside-the-body shape `register` documents,
+    for the identical reason (a test patches this module's own globals)."""
+    reply, reason = _register_socket_call(
+        {"op": "card_status"}, socket_path=socket_path,
+        connect_timeout_s=connect_timeout_s, read_timeout_s=read_timeout_s)
+    if reply is None:
+        return CardStatusResult(ok=False, reason=reason)
+    served = reply.get("served")
+    if not isinstance(served, bool):
+        return CardStatusResult(ok=False, reason="individuator_malformed_reply")
+    entity = reply.get("entity")
+    if entity is not None and not isinstance(entity, str):
+        return CardStatusResult(ok=False, reason="individuator_malformed_reply")
+    return CardStatusResult(ok=True, served=served, entity=entity)
+
+
+def redeem_card(slip_id: str, run_id: str, *, socket_path: str | None = None,
+                connect_timeout_s: float | None = None,
+                read_timeout_s: float | None = None) -> RedeemCardResult:
+    """Redeem one call slip through the local daemon (PR 2's `redeem_card`
+    operation): the daemon — the only process holding the Library's
+    redeemer credential — presents `slip_id` at `POST /tokens/redeem` under
+    ITS OWN identity and returns the card's opaque handle, never the card's
+    secret, which stays in the daemon's own memory. `run_id` ties the
+    resulting card to the run that redeemed it, for `end_run_cards` to find
+    later and for the daemon's own forwarding handler to check the peer uid
+    against."""
+    reply, reason = _register_socket_call(
+        {"op": "redeem_card", "slip_id": slip_id, "run_id": run_id},
+        socket_path=socket_path, connect_timeout_s=connect_timeout_s,
+        read_timeout_s=read_timeout_s)
+    if reply is None:
+        return RedeemCardResult(ok=False, reason=reason)
+    if reply.get("ok") is not True:
+        refused = reply.get("reason")
+        if not isinstance(refused, str) or not refused:
+            refused = "individuator_refused"
+        return RedeemCardResult(ok=False, reason=refused)
+    handle = reply.get("handle")
+    card_id = reply.get("card_id")
+    protocol_version = reply.get("protocol_version")
+    # `bool` is a subclass of `int` in Python, so `isinstance(True, int)` is
+    # `True` — excluded explicitly, the same reason
+    # `LibraryCardClient.parseProtocolVersion` (Swift) checks for
+    # `CFBoolean` before reading a numeric value off an `NSNumber`.
+    if (not isinstance(handle, str) or not handle
+            or not isinstance(card_id, str) or not card_id
+            or not isinstance(protocol_version, int) or isinstance(protocol_version, bool)):
+        return RedeemCardResult(ok=False, reason="individuator_malformed_reply")
+    grant = reply.get("grant")
+    if not isinstance(grant, dict):
+        return RedeemCardResult(ok=False, reason="individuator_malformed_reply")
+    return RedeemCardResult(ok=True, handle=handle, card_id=card_id,
+                            protocol_version=protocol_version, grant=grant)
+
+
+def end_run_cards(run_id: str, reason: str, *, socket_path: str | None = None,
+                  connect_timeout_s: float | None = None,
+                  read_timeout_s: float | None = None) -> EndRunCardsResult:
+    """Revoke every card `run_id` holds (PR 2's `end_run_cards` operation),
+    with `reason` recorded against each — truncated to
+    `_END_RUN_CARDS_REASON_MAX_LEN` characters before it ever reaches the
+    wire, the wire's own cap on the field. Best-effort by contract (every
+    caller in `bin/agentctl` treats a failure here as "nothing to clean up
+    further", never as a reason to stop finalizing or killing a run) but
+    this function itself still never raises, same as every other one here —
+    the caller's own best-effort posture is layered on top of this, not a
+    substitute for it."""
+    reply, failure = _register_socket_call(
+        {"op": "end_run_cards", "run_id": run_id,
+         "reason": reason[:_END_RUN_CARDS_REASON_MAX_LEN]},
+        socket_path=socket_path, connect_timeout_s=connect_timeout_s,
+        read_timeout_s=read_timeout_s)
+    if reply is None:
+        return EndRunCardsResult(ok=False, reason=failure)
+    card_ids = reply.get("card_ids")
+    if not isinstance(card_ids, list) or not all(isinstance(c, str) for c in card_ids):
+        return EndRunCardsResult(ok=False, reason="individuator_malformed_reply")
+    revoke_failed = reply.get("revoke_failed", [])
+    if not isinstance(revoke_failed, list) or not all(isinstance(c, str) for c in revoke_failed):
+        return EndRunCardsResult(ok=False, reason="individuator_malformed_reply")
+    return EndRunCardsResult(ok=True, card_ids=tuple(card_ids), revoke_failed=tuple(revoke_failed))

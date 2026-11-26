@@ -15,7 +15,9 @@ it.
 from __future__ import annotations
 
 import http.server
+import inspect
 import json
+import re
 import socket
 import sqlite3
 import ssl
@@ -1147,6 +1149,89 @@ def test_handle_authorization_allows_a_denied_tool__GAP_no_permission_set_wiring
 
     assert outcome.refused is None
     assert outcome.decision.allow is True
+
+
+# ============================================================================
+# handle_merge_report (E5·2; POST /merge-reports) — the thin cert-check-then-
+# delegate wrapper, mirroring handle_authorization's own shape. The
+# business logic (GitHub confirmation, the Library call) is
+# bosun_merge_reconcile.py's own, tested in tests/test_bosun_merge_reconcile.py
+# with a fixture GitHub and a fixture Library; these tests cover only this
+# module's wiring: the certificate gate and the delegation.
+# ============================================================================
+
+
+def test_handle_merge_report_refuses_with_no_certificate_before_touching_the_body(monkeypatch):
+    monkeypatch.setattr(
+        BRG.BMR, "process_merge_report",
+        lambda body: (_ for _ in ()).throw(AssertionError("process_merge_report called")))
+    outcome = BRG.handle_merge_report(None, {"repo": "example-org/example-repo", "pr": "7",
+                                             "merge_commit_sha": "a" * 40})
+    assert outcome.ok is False
+    assert outcome.reason == "bad_certificate"
+
+
+def test_handle_merge_report_delegates_the_body_to_bosun_merge_reconcile(root, monkeypatch):
+    root_key, root_cert = root
+    _key, machine_cert = make_machine_cert(root_key, root_cert)
+    captured = {}
+
+    def fake_process(body):
+        captured["body"] = body
+        return BRG.BMR.MergeReportOutcome(ok=True, reason="reconciled", item_id="issue_X")
+
+    monkeypatch.setattr(BRG.BMR, "process_merge_report", fake_process)
+    report = {"repo": "example-org/example-repo", "pr": "7", "merge_commit_sha": "a" * 40}
+    outcome = BRG.handle_merge_report(der(machine_cert), report)
+    assert outcome.ok is True
+    assert outcome.reason == "reconciled"
+    assert outcome.item_id == "issue_X"
+    assert captured["body"] == report
+
+
+@pytest.mark.parametrize("reason, expected_status", [
+    ("bad_certificate", 401), ("malformed_body", 400), ("credential_missing", 503),
+    ("github_unreachable", 503), ("not_merged", 409), ("commit_mismatch", 409),
+    ("no_matching_item", 404), ("held", 409), ("blocked", 409), ("library_error", 502),
+    ("library_unreachable", 503), ("internal_error", 500),
+])
+def test_merge_report_refusal_http_status_table_covers_every_named_reason(reason, expected_status):
+    assert BRG._MERGE_REPORT_REFUSAL_HTTP_STATUS[reason] == expected_status
+
+
+def _merge_report_reasons_the_module_can_produce() -> set[str]:
+    """The refusal `reason` values `handle_merge_report` can actually emit,
+    read off `bosun_merge_reconcile.py`'s own source (every `ok=False`
+    construction site, plus `validate_report`'s return for the one site
+    that forwards its own `err` rather than a literal) and off
+    `handle_merge_report`'s source for `bad_certificate`, rather than a
+    second hand-maintained list — so a reason added there with no matching
+    `_MERGE_REPORT_REFUSAL_HTTP_STATUS` entry is read here too, instead of
+    only being caught if someone remembers to extend this test by hand the
+    way the table itself was left short of `blocked` (CQ·694)."""
+    bmr_source = inspect.getsource(BRG.BMR)
+    reasons = set(re.findall(r'ok=False,\s*reason="([a-z_]+)"', bmr_source))
+    if re.search(r'ok=False,\s*reason=err\b', bmr_source):
+        reasons |= set(re.findall(r'return None, "([a-z_]+)"',
+                                   inspect.getsource(BRG.BMR.validate_report)))
+    reasons |= set(re.findall(r'reason="([a-z_]+)"',
+                              inspect.getsource(BRG.handle_merge_report)))
+    return reasons
+
+
+def test_merge_report_refusal_http_status_table_has_no_gap_against_the_module():
+    """Every reason the module can actually produce has an entry in the
+    table — the completeness the test above's hand-written parametrize list
+    cannot itself guarantee, since a reason missing from both the table and
+    that list passes it silently. Fails against the code before this
+    change: `_process_merge_report`'s and `_outcome_from_merge_reconcile_response`'s
+    `blocked` refusal (CQ·694's round 1) was already produced by the module
+    while `_MERGE_REPORT_REFUSAL_HTTP_STATUS` had no `blocked` entry, so a
+    `/merge-reports` report for a blocked item fell through to the 502
+    default instead of its sibling refusals' 409."""
+    produced = _merge_report_reasons_the_module_can_produce()
+    assert produced, "the source-scan found no reasons at all — it is reading the wrong source"
+    assert produced <= set(BRG._MERGE_REPORT_REFUSAL_HTTP_STATUS)
 
 
 # ============================================================================

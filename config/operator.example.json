@@ -19,5 +19,9 @@
   "builder_private_names_file": "/path/to/private-names",
   "builder_machine_names_file": "/path/to/machine-names",
   "_doc_rehearsal_repository_owners": "Optional: read by lib/agent-platform/github_app.py's `rehearsal` verb (E10 S11, platform/specs/github-credential-seam). Each owner here, paired with the repository name `builder-merge-rehearsal` fixed in code, is the only repository the minter will issue that verb's token for; omitting the key, or leaving it empty, refuses the verb for every repository. Set by tools/merge-refusal-rehearsal's own run.",
-  "rehearsal_repository_owners": ["example-org", "example-person"]
+  "rehearsal_repository_owners": ["example-org", "example-person"],
+  "_doc_jcard_repository_owners": "Optional: read by lib/agent-platform/github_app.py's `jcard-merge` verb and by `agentctl jcard-merge`'s own pre-flight check (platform/decisions/0111 item 2). Each owner here, paired with the repository name `jcard` fixed in code, is the only repository `agentctl jcard-merge` will act on; omitting the key, or leaving it empty, refuses the command for every repository.",
+  "jcard_repository_owners": ["example-org"],
+  "_doc_jcard_merge_app_id": "Required for `agentctl jcard-merge` (platform/decisions/0111 item 2): the App id of the separate jcard merge App, installed on the jcard repository alone with Contents write and Pull requests write. Its key lives beside this file as agent-merge-app.pem, not configured here.",
+  "jcard_merge_app_id": "123456"
 }

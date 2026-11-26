@@ -44,6 +44,11 @@ class _StubGateway(BaseHTTPRequestHandler):
             "auth": self.headers.get("Authorization"),
             "body": body,
         })
+        if self.path == "/key/update":
+            status = self.server.update_status.get(body.get("key"), 200)
+            self.send_response(status)
+            self.end_headers()
+            return
         consumer = (body.get("metadata") or {}).get("consumer")
         key = self.server.keys.get(consumer)
         if key is None:
@@ -66,6 +71,7 @@ def gateway():
     server = HTTPServer(("127.0.0.1", 0), _StubGateway)
     server.requests = []
     server.keys = {consumer: _key(consumer) for consumer in CONSUMER_ENTRIES}
+    server.update_status = {}  # key -> HTTP status for /key/update; default 200
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     yield server
@@ -99,6 +105,15 @@ def _mint(home, gateway, **extra_env):
     url = f"http://127.0.0.1:{gateway.server_address[1]}"
     return subprocess.run(
         [sys.executable, str(MINT), "--base-url", url],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+
+
+def _apply_budgets(home, gateway, **extra_env):
+    env = {"HOME": str(home), "PATH": os.environ.get("PATH", "/usr/bin:/bin"), **extra_env}
+    url = f"http://127.0.0.1:{gateway.server_address[1]}"
+    return subprocess.run(
+        [sys.executable, str(MINT), "--base-url", url, "--apply-budgets"],
         env=env, capture_output=True, text=True, timeout=60,
     )
 
@@ -260,6 +275,141 @@ def test_a_missing_declaration_refuses(home, gateway, tmp_path):
     assert result.returncode == 1
     assert "cannot read consumer declaration" in result.stderr
     assert gateway.requests == []
+
+
+# Budget caps (E17·4). Synthetic consumer names, one capped and one not.
+BUDGET_CONSUMERS = [
+    {"consumer": "capped-widget", "entry": "litellm-capped-widget-key",
+     "max_budget": 7.5, "budget_duration": "30d"},
+    {"consumer": "uncapped-widget", "entry": "litellm-uncapped-widget-key"},
+]
+
+
+def test_key_generate_body_carries_the_cap_for_a_capped_consumer_and_neither_field_for_an_uncapped_one(
+        home, gateway, tmp_path):
+    names = [item["consumer"] for item in BUDGET_CONSUMERS]
+    gateway.keys = {name: _key(name) for name in names}
+    declaration = _declare(tmp_path / "consumers.json", BUDGET_CONSUMERS)
+    result = _mint(home, gateway, LLM_GATEWAY_CONSUMERS_FILE=declaration)
+    assert result.returncode == 0, result.stderr
+    bodies = {r["body"]["metadata"]["consumer"]: r["body"] for r in gateway.requests}
+    capped = bodies["capped-widget"]
+    assert capped["max_budget"] == 7.5
+    assert capped["budget_duration"] == "30d"
+    uncapped = bodies["uncapped-widget"]
+    assert "max_budget" not in uncapped
+    assert "budget_duration" not in uncapped
+
+
+@pytest.mark.parametrize("declared", [
+    [{"consumer": "co", "entry": "litellm-co-virtual-key", "max_budget": 0}],
+    [{"consumer": "co", "entry": "litellm-co-virtual-key", "max_budget": -5}],
+    [{"consumer": "co", "entry": "litellm-co-virtual-key", "max_budget": "5"}],
+    [{"consumer": "co", "entry": "litellm-co-virtual-key", "max_budget": True}],
+    [{"consumer": "co", "entry": "litellm-co-virtual-key", "budget_duration": ""}],
+    [{"consumer": "co", "entry": "litellm-co-virtual-key", "budget_duration": 30}],
+], ids=["zero", "negative", "string", "bool", "empty-duration", "non-string-duration"])
+def test_an_invalid_cap_value_is_refused_before_any_request(home, gateway, tmp_path, declared):
+    declaration = _declare(tmp_path / "consumers.json", declared)
+    result = _mint(home, gateway, LLM_GATEWAY_CONSUMERS_FILE=declaration)
+    assert result.returncode == 1
+    assert declaration in result.stderr, "the refusal names the declaration"
+    assert gateway.requests == [], "no key is requested from a declaration that does not validate"
+    assert not _keys_file(home).exists()
+
+
+@pytest.mark.parametrize("budget_text", ["NaN", "Infinity", "-Infinity"],
+                         ids=["nan", "infinity", "-infinity"])
+def test_a_non_finite_cap_value_is_refused_before_any_request(home, gateway, tmp_path, budget_text):
+    # Written as raw JSON text, not a Python float passed to json.dumps, so json.load
+    # (which accepts these non-standard tokens by default) is what produces the value.
+    declaration = tmp_path / "consumers.json"
+    declaration.write_text(
+        '[{"consumer": "co", "entry": "litellm-co-virtual-key", "max_budget": %s}]' % budget_text)
+    result = _mint(home, gateway, LLM_GATEWAY_CONSUMERS_FILE=str(declaration))
+    assert result.returncode == 1
+    assert str(declaration) in result.stderr, "the refusal names the declaration"
+    assert gateway.requests == [], "no key is requested from a declaration that does not validate"
+    assert not _keys_file(home).exists()
+
+
+def test_apply_budgets_updates_the_stored_key_of_a_capped_consumer_and_skips_an_uncapped_one(
+        home, gateway, tmp_path):
+    declaration = _declare(tmp_path / "consumers.json", BUDGET_CONSUMERS)
+    seeded = {
+        "litellm-capped-widget-key": {"account": "a", "key": _key("capped-widget")},
+        "litellm-uncapped-widget-key": {"account": "a", "key": _key("uncapped-widget")},
+    }
+    _seed_keys(home, seeded)
+    result = _apply_budgets(home, gateway, LLM_GATEWAY_CONSUMERS_FILE=declaration)
+    assert result.returncode == 0, result.stderr
+    updates = [r for r in gateway.requests if r["path"] == "/key/update"]
+    assert len(updates) == 1, "only the capped consumer is updated"
+    assert updates[0]["body"] == {
+        "key": _key("capped-widget"), "max_budget": 7.5, "budget_duration": "30d"}
+    assert "capped-widget" in result.stdout
+    digest = hashlib.sha256(_key("capped-widget").encode("utf-8")).hexdigest()[:12]
+    assert f"applied budget capped-widget: sha256 {digest} -> litellm-capped-widget-key" in result.stdout
+    assert "uncapped-widget" not in result.stdout, "an uncapped consumer is left alone"
+    assert json.loads(_keys_file(home).read_text()) == seeded, "the keys file is not rewritten"
+    _assert_no_secret(result, _key("capped-widget"), _key("uncapped-widget"))
+
+
+def test_apply_budgets_refuses_by_name_when_the_entry_is_missing(home, gateway, tmp_path):
+    declaration = _declare(tmp_path / "consumers.json", BUDGET_CONSUMERS)
+    _seed_keys(home, {"litellm-uncapped-widget-key": {"account": "a", "key": _key("uncapped-widget")}})
+    result = _apply_budgets(home, gateway, LLM_GATEWAY_CONSUMERS_FILE=declaration)
+    assert result.returncode == 1
+    assert "capped-widget" in result.stderr
+    assert [r for r in gateway.requests if r["path"] == "/key/update"] == []
+    assert json.loads(_keys_file(home).read_text()) == {
+        "litellm-uncapped-widget-key": {"account": "a", "key": _key("uncapped-widget")}}
+
+
+def test_apply_budgets_refuses_by_name_when_key_update_answers_non_2xx(home, gateway, tmp_path):
+    declaration = _declare(tmp_path / "consumers.json", BUDGET_CONSUMERS)
+    seeded = {
+        "litellm-capped-widget-key": {"account": "a", "key": _key("capped-widget")},
+        "litellm-uncapped-widget-key": {"account": "a", "key": _key("uncapped-widget")},
+    }
+    _seed_keys(home, seeded)
+    gateway.update_status[_key("capped-widget")] = 500
+    result = _apply_budgets(home, gateway, LLM_GATEWAY_CONSUMERS_FILE=declaration)
+    assert result.returncode == 1
+    assert "capped-widget" in result.stderr
+    assert "HTTP 500" in result.stderr
+    assert json.loads(_keys_file(home).read_text()) == seeded, "the keys file is not rewritten"
+    _assert_no_secret(result, _key("capped-widget"), _key("uncapped-widget"))
+
+
+# One field declared, not the other, so a /key/update that always sends both would
+# send the undeclared one as an explicit null.
+PARTIAL_BUDGET_CONSUMERS = [
+    {"consumer": "budget-only-widget", "entry": "litellm-budget-only-widget-key", "max_budget": 3.0},
+    {"consumer": "duration-only-widget", "entry": "litellm-duration-only-widget-key",
+     "budget_duration": "7d"},
+]
+
+
+def test_apply_budgets_sends_only_the_declared_field_for_a_consumer_with_one_cap_field(
+        home, gateway, tmp_path):
+    declaration = _declare(tmp_path / "consumers.json", PARTIAL_BUDGET_CONSUMERS)
+    seeded = {
+        "litellm-budget-only-widget-key": {"account": "a", "key": _key("budget-only-widget")},
+        "litellm-duration-only-widget-key": {"account": "a", "key": _key("duration-only-widget")},
+    }
+    _seed_keys(home, seeded)
+    result = _apply_budgets(home, gateway, LLM_GATEWAY_CONSUMERS_FILE=declaration)
+    assert result.returncode == 0, result.stderr
+    updates = {r["body"]["key"]: r["body"]
+               for r in gateway.requests if r["path"] == "/key/update"}
+    budget_only = updates[_key("budget-only-widget")]
+    assert budget_only == {"key": _key("budget-only-widget"), "max_budget": 3.0}
+    assert "budget_duration" not in budget_only, "the undeclared field is omitted, not sent as null"
+    duration_only = updates[_key("duration-only-widget")]
+    assert duration_only == {"key": _key("duration-only-widget"), "budget_duration": "7d"}
+    assert "max_budget" not in duration_only, "the undeclared field is omitted, not sent as null"
+    _assert_no_secret(result, _key("budget-only-widget"), _key("duration-only-widget"))
 
 
 def test_config_dir_moves_the_env_file_and_the_keys_file(home, gateway, tmp_path):

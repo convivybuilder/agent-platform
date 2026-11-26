@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -35,7 +36,8 @@ REPO = Path(__file__).resolve().parents[1]
 
 
 def _spec(**kw) -> CR.CrewSpec:
-    base = dict(slug="recipe-units", display="Recipe Units", repos=["recipe-units"])
+    base = dict(slug="recipe-units", display="Recipe Units", repos=["recipe-units"],
+                entity="entity-a")
     base.update(kw)
     return CR.CrewSpec(**base)
 
@@ -138,10 +140,31 @@ def writer_token(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def no_ci_workflows(monkeypatch):
+def install_entities(tmp_path, monkeypatch):
+    """Points `_INSTALL_JSON_PATH` at a scratch file listing two synthetic
+    entities, never the real /opt/builder/install.json, so `_spec()`'s
+    default `entity="entity-a"` resolves without touching the real
+    filesystem path at all."""
+    path = tmp_path / "install.json"
+    path.write_text(json.dumps({"entities": ["entity-a", "entity-b"]}), encoding="utf-8")
+    monkeypatch.setattr(CR, "_INSTALL_JSON_PATH", path)
+    return path
+
+
+@pytest.fixture
+def no_ci_workflows(monkeypatch, install_entities, tmp_path):
     """Every test that is not itself about the GitHub read stubs
     `_repo_ci_workflows` to a fixed answer, so `register()`'s own Library
-    interaction is exercised with no real (or fake) GitHub call at all."""
+    interaction is exercised with no real (or fake) GitHub call at all. Also
+    points `GA.installed_app_dir` at a scratch directory that exists, so
+    `register()`'s own "is an App installed" check takes the branch that
+    calls the stubbed `_repo_ci_workflows` rather than the real account
+    home's `~/.config/convivy/github-app` — these tests are not about the
+    no-App skip path either (see the `test_no_github_app_directory_*` tests
+    below for that). Also pulls in `install_entities`, since nearly every
+    test that reaches `register()`/`build_row()` needs the install's entity
+    list resolved — see that fixture's own docstring."""
+    monkeypatch.setattr(GA, "installed_app_dir", lambda: tmp_path)
     monkeypatch.setattr(CR, "_repo_ci_workflows", lambda repo, row, **kw: ["ci.yml"])
 
 
@@ -388,6 +411,125 @@ def test_well_formed_agent_prefix_is_sent_and_resolves(
         projects._load_raw.cache_clear()
 
 
+# --- entity (platform/decisions/0099 item 7, E44) --------------------------
+
+
+def test_a_listed_entity_is_written_into_the_row_and_sent(writer_token, no_ci_workflows):
+    stub = _FakeLibrary()
+    row = CR.register(_spec(entity="entity-b"), opener=stub)
+    assert row["entity"] == "entity-b"
+    assert stub.requests[0]["body"]["entity"] == "entity-b"
+
+
+def test_an_unlisted_entity_is_refused_and_names_the_allowed_entities(
+        writer_token, no_ci_workflows):
+    stub = _FakeLibrary()
+    with pytest.raises(CR.RegistrationRefused, match="entity-a.*entity-b") as exc_info:
+        CR.register(_spec(entity="entity-c"), opener=stub)
+    assert "entity-c" in str(exc_info.value)
+    assert stub.requests == []
+
+
+def test_a_non_string_entity_is_refused(writer_token, no_ci_workflows):
+    stub = _FakeLibrary()
+    with pytest.raises(CR.RegistrationRefused, match="entity"):
+        CR.register(_spec(entity=42), opener=stub)
+    assert stub.requests == []
+
+
+def test_cmd_crew_register_without_entity_refuses_and_names_entity(agentctl, capsys):
+    """`--entity` is `required=True` on the parser itself, so a missing flag
+    never reaches `cmd_crew_register` at all — argparse refuses it with exit
+    code 2, before any CrewSpec is even built."""
+    with pytest.raises(SystemExit) as exc:
+        agentctl.main(["crew", "register", "recipe-units", "--display", "Recipe Units"])
+    assert exc.value.code == 2
+    assert "--entity" in capsys.readouterr().err
+
+
+def test_no_install_json_allows_only_default(
+        tmp_path, monkeypatch, writer_token, no_ci_workflows):
+    monkeypatch.setattr(CR, "_INSTALL_JSON_PATH", tmp_path / "no-such-install.json")
+    stub = _FakeLibrary()
+    row = CR.register(_spec(entity="default"), opener=stub)
+    assert row["entity"] == "default"
+    with pytest.raises(CR.RegistrationRefused, match=r"\['default'\]"):
+        CR.register(_spec(entity="entity-a"), opener=stub)
+
+
+def test_install_json_without_entities_key_allows_only_default(
+        tmp_path, monkeypatch, writer_token, no_ci_workflows):
+    path = tmp_path / "install.json"
+    path.write_text(json.dumps({"some_other_key": True}), encoding="utf-8")
+    monkeypatch.setattr(CR, "_INSTALL_JSON_PATH", path)
+    stub = _FakeLibrary()
+    row = CR.register(_spec(entity="default"), opener=stub)
+    assert row["entity"] == "default"
+    with pytest.raises(CR.RegistrationRefused, match=r"\['default'\]"):
+        CR.register(_spec(entity="entity-a"), opener=stub)
+
+
+def test_a_malformed_install_json_refuses_and_names_the_file(
+        tmp_path, monkeypatch, no_ci_workflows):
+    path = tmp_path / "install.json"
+    path.write_text("{not valid json", encoding="utf-8")
+    monkeypatch.setattr(CR, "_INSTALL_JSON_PATH", path)
+    stub = _FakeLibrary()
+    with pytest.raises(CR.RegistrationRefused, match=re.escape(str(path))):
+        CR.register(_spec(), opener=stub)
+    assert stub.requests == []
+
+
+# A distinctive synthetic value never written by `_install_entities` itself,
+# so a case below can plant it inside the bad `entities` value and then
+# assert it never reaches the refusal message — the security-reviewer
+# finding this suite now pins: the Library hand-ports this check into a
+# network-facing 400 (§6.8 of platform/contracts/library-protocol), and the
+# value came from a file on this install, not from a caller who would need
+# to see it to act on the refusal.
+_ENTITIES_MARKER = "zzmarkerqx7"
+
+_SLUG_RULE_MESSAGE = (
+    "'s entities must each be a lowercase slug — expected a lowercase "
+    "letter followed by lowercase letters, digits or hyphens")
+
+
+# `expected_message` is the FULL refusal text, asserted by equality rather
+# than by substring, so this test discriminates the four-way split from the
+# single combined check (a9d41b062) it replaced: that check's one message —
+# f"{path}'s entities must be a non-empty list of distinct lower-case
+# slugs, got {entities!r}" — never equals any of these, including the
+# "empty" case, where a substring check alone would have passed against
+# both versions (round-2 review finding on PR #1166).
+@pytest.mark.parametrize("bad_entities,expected_message,marker", [
+    ([], "'s entities must be a non-empty list", None),
+    (f"{_ENTITIES_MARKER}-not-a-list", "'s entities must be a list",
+     f"{_ENTITIES_MARKER}-not-a-list"),
+    ([f"{_ENTITIES_MARKER}-dup", f"{_ENTITIES_MARKER}-dup"],
+     "'s entities must not contain a duplicate entry", f"{_ENTITIES_MARKER}-dup"),
+    ([f"{_ENTITIES_MARKER.upper()}-slug"], _SLUG_RULE_MESSAGE, f"{_ENTITIES_MARKER.upper()}-slug"),
+    ([918273645], _SLUG_RULE_MESSAGE, "918273645"),
+    ([f"{_ENTITIES_MARKER} space"], _SLUG_RULE_MESSAGE, f"{_ENTITIES_MARKER} space"),
+], ids=["empty", "not-a-list", "duplicate", "not-lower-case", "not-a-string", "has-a-space"])
+def test_a_malformed_entities_list_refuses_and_names_the_file_and_rule(
+        bad_entities, expected_message, marker, tmp_path, monkeypatch, no_ci_workflows):
+    path = tmp_path / "install.json"
+    path.write_text(json.dumps({"entities": bad_entities}), encoding="utf-8")
+    monkeypatch.setattr(CR, "_INSTALL_JSON_PATH", path)
+    stub = _FakeLibrary()
+    with pytest.raises(CR.RegistrationRefused) as exc_info:
+        CR.register(_spec(), opener=stub)
+    message = str(exc_info.value)
+    assert message == f"{path}{expected_message}"
+    if marker is not None:
+        assert marker not in message
+    assert stub.requests == []
+
+
+def test_install_json_path_constant_is_pinned():
+    assert CR._INSTALL_JSON_PATH == Path("/opt/builder/install.json")
+
+
 def test_task_text_public_is_always_sent_explicitly(writer_token, no_ci_workflows):
     stub = _FakeLibrary()
     row = CR.register(_spec(), opener=stub)
@@ -469,7 +611,8 @@ def _fake_transport(*, contents_status=200, workflow_items=None):
 
 
 def test_ci_workflows_fills_the_row_from_a_stubbed_github_listing(
-        rsa_key, tmp_path, monkeypatch, writer_token):
+        rsa_key, tmp_path, monkeypatch, writer_token, install_entities):
+    monkeypatch.setattr(GA, "installed_app_dir", lambda: tmp_path)
     monkeypatch.setattr(GA, "installed_app",
                         lambda: GA.InstalledApp(app_id="1234567", key_path=rsa_key,
                                                 slug="test-app"))
@@ -488,7 +631,8 @@ def test_ci_workflows_fills_the_row_from_a_stubbed_github_listing(
 
 
 def test_ci_workflows_an_empty_listing_gives_an_explicit_empty_list(
-        rsa_key, tmp_path, monkeypatch, writer_token):
+        rsa_key, tmp_path, monkeypatch, writer_token, install_entities):
+    monkeypatch.setattr(GA, "installed_app_dir", lambda: tmp_path)
     monkeypatch.setattr(GA, "installed_app",
                         lambda: GA.InstalledApp(app_id="1234567", key_path=rsa_key,
                                                 slug="test-app"))
@@ -501,7 +645,8 @@ def test_ci_workflows_an_empty_listing_gives_an_explicit_empty_list(
 
 
 def test_ci_workflows_an_unreadable_listing_refuses_before_any_library_request(
-        rsa_key, tmp_path, monkeypatch, writer_token):
+        rsa_key, tmp_path, monkeypatch, writer_token, install_entities):
+    monkeypatch.setattr(GA, "installed_app_dir", lambda: tmp_path)
     monkeypatch.setattr(GA, "installed_app",
                         lambda: GA.InstalledApp(app_id="1234567", key_path=rsa_key,
                                                 slug="test-app"))
@@ -514,6 +659,66 @@ def test_ci_workflows_an_unreadable_listing_refuses_before_any_library_request(
         "the Library must not be asked when a repo's CI can't be read")
 
 
+# --- a --no-github-app install has no App to read (issue_01M7FKK429GNDB29GW8XGGSBE1) --
+#
+# `builder-install --no-github-app` skips `create-github-app` and leaves no
+# marker, so `GA.installed_app_dir()` simply does not exist. `register()`
+# used to call `_repo_ci_workflows` unconditionally, which called
+# `GA.installed_app()`, which raised `Unreadable` there — refusing every
+# registration on such an install, `--private` included, with no row ever
+# reaching the Library.
+
+
+def test_no_github_app_directory_skips_the_github_read_and_fills_ci_workflows_empty(
+        tmp_path, monkeypatch, writer_token, install_entities, capsys):
+    app_dir = tmp_path / "no-such-github-app"
+    monkeypatch.setattr(GA, "installed_app_dir", lambda: app_dir)
+    stub = _FakeLibrary()
+
+    row = CR.register(_spec(repos=["recipe-units", "recipe-units-backend"]), opener=stub)
+
+    assert row["ci_workflows"] == {"recipe-units": [], "recipe-units-backend": []}
+    assert len(stub.requests) == 1, "only the Library POST, no GitHub request"
+    assert stub.requests[0]["url"].endswith("/registry/crews")
+    err = capsys.readouterr().err
+    assert "recipe-units" in err
+    assert str(app_dir) in err
+    assert "ci_workflows stays empty after the App is connected" in err
+    assert "registering again refuses an existing crew" in err
+    assert "PATCH refuses ci_workflows by name" in err
+    assert "load_project_registry.py --replace" in err
+    assert "agentctl crew register' again" not in err
+
+
+def test_no_github_app_directory_dry_run_sends_nothing(
+        tmp_path, monkeypatch, writer_token, install_entities, capsys):
+    app_dir = tmp_path / "no-such-github-app"
+    monkeypatch.setattr(GA, "installed_app_dir", lambda: app_dir)
+    stub = _FakeLibrary()
+
+    row = CR.register(_spec(), dry_run=True, opener=stub)
+
+    assert row["ci_workflows"] == {"recipe-units": []}
+    assert stub.requests == [], "a dry run must send nothing, not even to GitHub"
+    err = capsys.readouterr().err
+    assert "recipe-units" in err
+    assert str(app_dir) in err
+    assert "ci_workflows stays empty after the App is connected" in err
+
+
+def test_github_app_directory_present_but_app_id_missing_still_refuses(
+        tmp_path, monkeypatch, writer_token, install_entities):
+    app_dir = tmp_path / "github-app"
+    app_dir.mkdir()
+    (app_dir / "app.pem").write_text("not-a-real-key", encoding="utf-8")
+    monkeypatch.setattr(GA, "installed_app_dir", lambda: app_dir)
+    stub = _FakeLibrary()
+
+    with pytest.raises(CR.RegistrationRefused, match="no App id"):
+        CR.register(_spec(), opener=stub)
+    assert stub.requests == [], "the Library must not be asked when the App can't be read"
+
+
 # --- the CLI wiring: `agentctl crew register` --------------------------------
 
 
@@ -524,6 +729,7 @@ def _cli_args(**overrides) -> argparse.Namespace:
     base = dict(
         slug="recipe-units", display="Recipe Units", repos=None, aliases=[],
         products=[], crew=None, owner="convivy", github_owner=None,
+        entity="entity-a",
         cls="project", kb="central",
         kb_project=None, home_dir=None, dirs=[], lifecycle="active",
         model_tier=None, task_text_public=False,

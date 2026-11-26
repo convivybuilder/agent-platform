@@ -29,21 +29,45 @@ def test_every_listed_model_passes_model_known(agentctl):
         assert agentctl._model_known(entry["model"]), entry
 
 
-def test_every_alias_and_tier_id_appears_exactly_once(agentctl):
+def test_every_alias_and_tier_id_appears_exactly_once(agentctl, monkeypatch, tmp_path):
+    """Excludes a model whose gateway provider this install has not enabled
+    (E34 slice 2, CQ·668) — repointed at a temporary, absent record (never
+    the real `/opt/builder/config/model-providers`, which the build plan's
+    next step after this slice merges has the operator write on the
+    production machine) so
+    every non-builtin gateway model (deepseek, kimi, mimo, glm, ...) is
+    filtered for a reason this test controls; only openai (builtin) and
+    every Claude-direct id remain."""
+    monkeypatch.setattr(agentctl.MP, "_RECORD_PATH", tmp_path / "does-not-exist")
     models = agentctl._list_models()
     listed = [m["model"] for m in models]
     assert len(listed) == len(set(listed)), f"a model appears twice: {listed}"
-    expected = set(agentctl.MODEL_ALIASES.values()) | set(agentctl._MODEL_TIERS)
+    expected = {
+        m for m in set(agentctl.MODEL_ALIASES.values()) | set(agentctl._MODEL_TIERS)
+        if agentctl._provider_refusal_for(m) is None
+    }
     assert set(listed) == expected
+    # Pin that the filter is doing real work here, not a no-op that would
+    # pass trivially were `_provider_refusal_for` to start returning None
+    # for everything.
+    assert "deepseek/deepseek-flash" not in listed
 
 
-def test_order_is_aliases_then_unaliased_tiers(agentctl):
+def test_order_is_aliases_then_unaliased_tiers(agentctl, monkeypatch, tmp_path):
     """MODEL_ALIASES entries first, in dict order; then _MODEL_TIERS ids no
-    alias maps to, in _MODEL_TIERS order, alias null."""
+    alias maps to, in _MODEL_TIERS order, alias null. A disabled-provider
+    model is skipped in place, not reordered around (E34 slice 2, CQ·668).
+    Repointed at a temporary, absent record for the same reason as
+    `test_every_alias_and_tier_id_appears_exactly_once` above."""
+    monkeypatch.setattr(agentctl.MP, "_RECORD_PATH", tmp_path / "does-not-exist")
     models = agentctl._list_models()
     aliased_models = set(agentctl.MODEL_ALIASES.values())
-    expected_order = list(agentctl.MODEL_ALIASES.values()) + [
-        m for m in agentctl._MODEL_TIERS if m not in aliased_models
+    expected_order = [
+        m for m in agentctl.MODEL_ALIASES.values()
+        if agentctl._provider_refusal_for(m) is None
+    ] + [
+        m for m in agentctl._MODEL_TIERS
+        if m not in aliased_models and agentctl._provider_refusal_for(m) is None
     ]
     assert [m["model"] for m in models] == expected_order
     for entry, model in zip(models, expected_order):

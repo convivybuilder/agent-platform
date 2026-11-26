@@ -200,7 +200,7 @@ def test_search_builds_params_and_shapes(mcp_ops_server, monkeypatch):
         "race condition", limit=5, product="widget"))
     assert out["count"] == 1 and out["items"][0]["id"] == "sig_9"
     url = seen[0].full_url
-    assert "/api/signals/search?" in url and "q=race+condition" in url
+    assert "/signals/search?" in url and "q=race+condition" in url
     assert "limit=5" in url and "product=widget" in url
     assert "source=" not in url  # None params are dropped, not sent as "None"
     assert "offset=" not in url  # offset=0 default is dropped, like issue_list
@@ -317,7 +317,7 @@ def test_get_routes_by_id_and_keeps_full_body(mcp_ops_server, monkeypatch):
     _fake_urlopen(mcp_ops_server, monkeypatch, capture=seen,
                   payload={"id": "sig_1", "body": "y" * 5000, "refs": {}})
     out = json.loads(mcp_ops_server.signal_get("sig_1"))
-    assert seen[0].full_url.endswith("/api/signals/sig_1")
+    assert seen[0].full_url.endswith("/signals/sig_1")
     assert len(out["body"]) == 5000  # unclipped — signal_get returns the whole text
 
 
@@ -489,7 +489,7 @@ def test_signal_list_returns_matching_records_newest_first(mcp_ops_server, monke
     assert out["items"][0]["ingested_at"] == "2026-10-06T09:00:00Z"
     assert out["items"][0]["produced_at"] == "2026-10-06T09:00:00Z"
     assert seen[0].headers["Authorization"] == "Bearer test-token"
-    assert "/api/signals?" in seen[0].full_url
+    assert "/signals?" in seen[0].full_url
     assert "kind=handoff" in seen[0].full_url and "product=bosun" in seen[0].full_url
     assert "limit=5" in seen[0].full_url
 
@@ -632,7 +632,7 @@ def test_issue_create_posts_payload_and_returns_id(mcp_ops_server, monkeypatch):
         url="https://github.com/x/9", once_key="k:9"))
     assert out["id"] == "bug_new" and out["state"] == "open"
     sent = json.loads(seen[0].data)
-    assert seen[0].full_url.endswith("/api/issues")
+    assert seen[0].full_url.endswith("/items")
     assert sent["product"] == "widget" and sent["title"] == "crash"
     assert sent["severity"] == "high" and sent["once_key"] == "k:9"
     assert sent["refs"] == {"url": "https://github.com/x/9"}
@@ -880,7 +880,7 @@ def test_issue_claim_and_resolve(mcp_ops_server, monkeypatch):
                   payload={"id": "bug_1", "state": "claimed", "claimed_by": "sweep"})
     out = json.loads(mcp_ops_server.issue_claim("bug_1"))
     assert out["state"] == "claimed" and out["claimed_by"] == "sweep"
-    assert seen[0].full_url.endswith("/api/issues/bug_1/claim")
+    assert seen[0].full_url.endswith("/items/bug_1/claim")
 
     seen2 = []
     _fake_urlopen(mcp_ops_server, monkeypatch, capture=seen2,
@@ -891,7 +891,7 @@ def test_issue_claim_and_resolve(mcp_ops_server, monkeypatch):
     sent = json.loads(seen2[0].data)
     assert sent["resolution"] == "fixed" and sent["outcome_note"] == "patched"
     assert sent["refs"] == {"fix_pr": "#42"}
-    assert seen2[0].full_url.endswith("/api/issues/bug_1/resolve")
+    assert seen2[0].full_url.endswith("/items/bug_1/resolve")
 
 
 def test_issue_resolve_sends_the_owner_when_supplied(mcp_ops_server, monkeypatch):
@@ -925,7 +925,7 @@ def test_issue_reconcile_pr_posts_the_outcome(mcp_ops_server, monkeypatch):
                   payload={"id": "issue_a", "state": "open"})
     out = json.loads(mcp_ops_server.issue_reconcile_pr("issue_a", "merged"))
     assert out["state"] == "open"
-    assert seen[0].full_url.endswith("/api/issues/issue_a/reconcile-pr")
+    assert seen[0].full_url.endswith("/items/issue_a/reconcile-pr")
     assert json.loads(seen[0].data) == {"outcome": "merged"}
 
 
@@ -989,7 +989,7 @@ def test_issue_link_pr_posts_and_shapes_outcome(mcp_ops_server, monkeypatch):
     # can name a different repo's PR entirely.
     assert out["pr_url"] == "https://github.com/convivy/widget/pull/42"
     assert out["pr_repo"] == "convivy/widget"
-    assert seen[0].full_url.endswith("/api/issues/bug_1/link-pr")
+    assert seen[0].full_url.endswith("/items/bug_1/link-pr")
     sent = json.loads(seen[0].data)
     assert sent == {"pr": "42", "url": "https://github.com/convivy/widget/pull/42"}
 
@@ -1030,7 +1030,7 @@ def test_issue_escalate_posts_and_shapes_outcome(mcp_ops_server, monkeypatch):
                            "refs": {"decision_id": "dec_ABC"}})
     out = json.loads(mcp_ops_server.issue_escalate("bug_1", "dec_ABC"))
     assert out["state"] == "awaiting-decision" and out["decision_id"] == "dec_ABC"
-    assert seen[0].full_url.endswith("/api/issues/bug_1/escalate")
+    assert seen[0].full_url.endswith("/items/bug_1/escalate")
     assert json.loads(seen[0].data) == {"decision_id": "dec_ABC"}
 
 
@@ -1046,7 +1046,7 @@ def test_issue_get_returns_unclipped_body_and_the_thread(mcp_ops_server, monkeyp
         "comments": [{"id": 1, "actor": "bug-investigator", "kind": "diagnosis",
                       "body": "root cause: stale fixture"}]})
     out = json.loads(mcp_ops_server.issue_get("issue_1"))
-    assert seen[0].full_url.endswith("/api/issues/issue_1")
+    assert seen[0].full_url.endswith("/items/issue_1")
     assert len(out["body"]) == 5000, "issue_get must NOT clip; that is issue_list's job"
     assert out["comments"][0]["kind"] == "diagnosis"
 
@@ -1104,7 +1104,7 @@ def test_issue_comment_posts_body_and_kind(mcp_ops_server, monkeypatch):
         "at": "2026-08-22T22:31:00Z"})
     out = json.loads(mcp_ops_server.issue_comment(
         "issue_1", "root cause: stale fixture", kind="diagnosis", run_id="run-1"))
-    assert seen[0].full_url.endswith("/api/issues/issue_1/comments")
+    assert seen[0].full_url.endswith("/items/issue_1/comments")
     assert json.loads(seen[0].data) == {
         "body": "root cause: stale fixture", "kind": "diagnosis", "run_id": "run-1"}
     assert out["comment"]["kind"] == "diagnosis"
@@ -1161,7 +1161,7 @@ def test_deprecated_bug_aliases_delegate_to_issue_implementations(mcp_ops_server
     one cycle.
 
     They must DELEGATE, not duplicate: each alias is asserted to hit the NEW
-    canonical /api/issues* path, which is what proves it routes through the new
+    canonical /items* path, which is what proves it routes through the new
     implementation rather than a stale copy that could drift from it.
     """
     for tool in ("bug_create", "bug_list", "bug_claim", "bug_resolve",
@@ -1175,14 +1175,14 @@ def test_deprecated_bug_aliases_delegate_to_issue_implementations(mcp_ops_server
                            "state": "open"})
     out = json.loads(mcp_ops_server.bug_create(product="widget", title="t", severity="high"))
     assert out["id"] == "bug_new"
-    assert seen[0].full_url.endswith("/api/issues"), \
+    assert seen[0].full_url.endswith("/items"), \
         "the deprecated alias must hit the NEW path, proving it delegates"
 
     seen2 = []
     _fake_urlopen(mcp_ops_server, monkeypatch, capture=seen2,
                   payload={"id": "bug_1", "state": "claimed", "claimed_by": "sweep"})
     json.loads(mcp_ops_server.bug_claim("bug_1"))
-    assert seen2[0].full_url.endswith("/api/issues/bug_1/claim")
+    assert seen2[0].full_url.endswith("/items/bug_1/claim")
 
 
 def test_bug_resolve_sends_the_owner_when_supplied(mcp_ops_server, monkeypatch):
@@ -1260,7 +1260,7 @@ def test_issue_checkout_sends_the_owner_and_returns_the_lease(mcp_ops_server, mo
                            "policy": {"grace_seconds": 14400}})
     out = json.loads(mcp_ops_server.issue_checkout("issue_a", owner="co-widget-0930",
                                                    run_id="run-7f3a91"))
-    assert seen[0].full_url.endswith("/api/issues/issue_a/checkout")
+    assert seen[0].full_url.endswith("/items/issue_a/checkout")
     sent = json.loads(seen[0].data)
     assert sent == {"owner": "co-widget-0930", "run_id": "run-7f3a91"}
     assert out["issue"]["state"] == "claimed"
@@ -1350,6 +1350,36 @@ def test_an_error_body_with_no_extra_structure_still_reports_the_status(
     assert "only a human" in out["error"]
 
 
+def test_an_uncarded_403_on_checkout_carries_the_issue_hint(mcp_ops_server, monkeypatch):
+    """platform/specs/library-card-client-plan PR 5 (S7): an UNCARDED 403 on
+    `issue_checkout` gets the `--issue` hint added, even though the
+    Library's own body carries none."""
+    _with_token(mcp_ops_server, monkeypatch)
+    _fake_urlopen(mcp_ops_server, monkeypatch, error=urllib.error.HTTPError(
+        "u", 403, "Forbidden", {}, io.BytesIO(json.dumps(
+            {"error": "refused"}).encode())))
+    out = json.loads(mcp_ops_server.issue_checkout("issue_b", owner="co-mine"))
+    assert out["hint"] == mcp_ops_server._UNCARDED_403_HINT
+
+
+def test_an_uncarded_403_on_claim_carries_the_issue_hint(mcp_ops_server, monkeypatch):
+    _with_token(mcp_ops_server, monkeypatch)
+    _fake_urlopen(mcp_ops_server, monkeypatch, error=urllib.error.HTTPError(
+        "u", 403, "Forbidden", {}, io.BytesIO(json.dumps(
+            {"error": "refused"}).encode())))
+    out = json.loads(mcp_ops_server.issue_claim("issue_b"))
+    assert out["hint"] == mcp_ops_server._UNCARDED_403_HINT
+
+
+def test_the_issue_hint_never_overwrites_the_librarys_own_hint(mcp_ops_server, monkeypatch):
+    _with_token(mcp_ops_server, monkeypatch)
+    _fake_urlopen(mcp_ops_server, monkeypatch, error=urllib.error.HTTPError(
+        "u", 403, "Forbidden", {}, io.BytesIO(json.dumps(
+            {"error": "refused", "hint": "the library's own hint"}).encode())))
+    out = json.loads(mcp_ops_server.issue_checkout("issue_b", owner="co-mine"))
+    assert out["hint"] == "the library's own hint"
+
+
 def test_a_non_dict_error_body_does_not_break_the_translation(mcp_ops_server, monkeypatch):
     """A proxy or a misbehaving layer can return a JSON string or list. Merging it
     would raise inside the error path, turning a readable refusal into a crash."""
@@ -1369,7 +1399,7 @@ def test_issue_release_sends_the_owner_and_reports_the_lease_it_dropped(
                            "lease_released": _lease(release_reason="released",
                                                     released_at="2026-08-05T11:00:00Z")})
     out = json.loads(mcp_ops_server.issue_release("issue_a", owner="co-a"))
-    assert seen[0].full_url.endswith("/api/issues/issue_a/release")
+    assert seen[0].full_url.endswith("/items/issue_a/release")
     assert json.loads(seen[0].data) == {"owner": "co-a"}
     assert out["state"] == "open"
     assert out["lease_released"]["release_reason"] == "released"
@@ -1392,7 +1422,7 @@ def test_issue_heartbeat_posts_the_owner(mcp_ops_server, monkeypatch):
     _fake_urlopen(mcp_ops_server, monkeypatch, capture=seen,
                   payload={"lease": _lease(), "policy": {"grace_seconds": 14400}})
     out = json.loads(mcp_ops_server.issue_heartbeat("issue_a", owner="co-a"))
-    assert seen[0].full_url.endswith("/api/issues/issue_a/heartbeat")
+    assert seen[0].full_url.endswith("/items/issue_a/heartbeat")
     assert json.loads(seen[0].data) == {"owner": "co-a"}
     assert out["lease"]["id"] == "lease_1"
 
@@ -1673,7 +1703,7 @@ def test_course_get_returns_the_expansion_and_the_history(mcp_ops_server, monkey
         "events": [{"actor": "co-widget-0930", "action": "reordered",
                     "entries": ["issue_e1", "issue_e2"], "at": "2026-08-06T09:05:00Z"}]})
     out = json.loads(mcp_ops_server.course_get("course_1"))
-    assert seen[0].full_url.endswith("/api/courses/course_1")
+    assert seen[0].full_url.endswith("/courses/course_1")
     assert [i["id"] for i in out["course"]["items"]] == ["issue_e1", "issue_e2"]
     assert out["course"]["items"][1]["missing"] is True, (
         "a deleted epic must survive shaping — the id is what someone fixes, and "
@@ -1713,7 +1743,7 @@ def test_course_set_order_sends_the_version_it_was_given(mcp_ops_server, monkeyp
     out = json.loads(mcp_ops_server.course_set_order(
         "course_1", entries=["issue_e2", "issue_e1"], version=3, note="swap"))
     assert seen[0].method == "PUT"
-    assert seen[0].full_url.endswith("/api/courses/course_1/order")
+    assert seen[0].full_url.endswith("/courses/course_1/order")
     assert json.loads(seen[0].data) == {
         "entries": ["issue_e2", "issue_e1"], "version": 3, "note": "swap"}
     assert out["course"]["version"] == 4
@@ -1775,7 +1805,7 @@ def test_course_supersede_posts_the_note(mcp_ops_server, monkeypatch):
     _fake_urlopen(mcp_ops_server, monkeypatch, capture=seen,
                   payload=_course(status="superseded"))
     out = json.loads(mcp_ops_server.course_supersede("course_1", note="bead moved"))
-    assert seen[0].full_url.endswith("/api/courses/course_1/supersede")
+    assert seen[0].full_url.endswith("/courses/course_1/supersede")
     assert json.loads(seen[0].data) == {"note": "bead moved"}
     assert out["course"]["status"] == "superseded"
 
@@ -2020,7 +2050,7 @@ def test_issue_revise_sends_owner_and_only_the_fields_given(mcp_ops_server, monk
                   payload={"item": _item(title="New title"), "lease": _lease()})
     out = json.loads(mcp_ops_server.issue_revise(
         "issue_a", owner="co-widget-0930", title="New title"))
-    assert seen[0].full_url.endswith("/api/issues/issue_a/revision")
+    assert seen[0].full_url.endswith("/items/issue_a/revision")
     assert json.loads(seen[0].data) == {"owner": "co-widget-0930", "title": "New title"}
     assert out["item"]["title"] == "New title"
     assert out["lease"]["holder"] == "co-widget-0930"
@@ -2179,7 +2209,7 @@ def test_issue_correct_sends_only_the_fields_given(mcp_ops_server, monkeypatch):
     seen = []
     _fake_urlopen(mcp_ops_server, monkeypatch, capture=seen, payload=_item(type="nit"))
     mcp_ops_server.issue_correct("issue_a", type="nit")
-    assert seen[0].full_url.endswith("/api/issues/issue_a/correct")
+    assert seen[0].full_url.endswith("/items/issue_a/correct")
     assert json.loads(seen[0].data) == {"type": "nit"}
 
 
@@ -2408,7 +2438,7 @@ def test_issue_move_product_posts_to_the_product_route(mcp_ops_server, monkeypat
                                       "new_key": "E3·4"}],
                            "left_courses": ["course_widget"]})
     out = json.loads(mcp_ops_server.issue_move_product("issue_a", "beacon"))
-    assert seen[0].full_url.endswith("/api/issues/issue_a/product")
+    assert seen[0].full_url.endswith("/items/issue_a/product")
     assert json.loads(seen[0].data) == {"product": "beacon"}
     assert out["item"]["product"] == "beacon"
     assert out["moved"] == [{"id": "issue_a", "old_key": "E9·4", "new_key": "E3·4"}]
@@ -2542,7 +2572,7 @@ def test_course_rename_sends_the_title(mcp_ops_server, monkeypatch):
                   payload=_course(title="New name"))
     out = json.loads(mcp_ops_server.course_rename("course_1", "New name"))
     assert seen[0].method == "PATCH"
-    assert seen[0].full_url.endswith("/api/courses/course_1")
+    assert seen[0].full_url.endswith("/courses/course_1")
     assert json.loads(seen[0].data) == {"title": "New name"}
     assert out["course"]["title"] == "New name"
 
@@ -3449,3 +3479,231 @@ def test_an_unwritable_state_directory_comes_back_as_an_error_envelope(
     root.write_text("not a directory")
     out = json.loads(mcp_ops_server.slate_ask("which port?"))
     assert out["error"].startswith("FileExistsError: ")
+
+
+# --- carded mode (E15·2 PR 3, platform/specs/library-card-client-plan) -----------
+# A run dispatched with `--library-card` has its own harness (never the run
+# itself) write a card HANDLE to a file outside the run's sandbox, and this
+# server's `--mcp-config` names it in `ORIENT_OPS_CARD_HANDLE_FILE` instead of
+# `ORIENT_OPS_CREW_TOKEN_FILE`. From its first call, every request then goes
+# out over the Individuator's forwarding socket carrying the handle, never any
+# file credential (platform/decisions/0062). None of CARD_HANDLE_FILE_ENV,
+# CARD_HEADER, `_card_handle`, `_card_call` or `_carded_owner` exists on main
+# (c028f9044), so every test below fails there with AttributeError.
+
+
+@pytest.fixture(autouse=True)
+def _no_card_handle_in_the_caller_environment(monkeypatch):
+    """Same reasoning as `_no_crew_credential_in_the_caller_environment`
+    above, for the card handle path."""
+    monkeypatch.delenv("ORIENT_OPS_CARD_HANDLE_FILE", raising=False)
+
+
+def _fake_forwarding_request(module, monkeypatch, *, status=200, body=b"{}",
+                             reason_phrase="OK", ok=True, failure=None, capture=None):
+    """Routes the module's `_FT.request` (the forwarding-transport entry
+    point `_card_call` uses) to a canned `ForwardResult`, capturing each
+    call's `(method, target, headers, data)` in `capture` (a list) — the
+    carded-mode analogue of `_fake_urlopen` above."""
+    import forwarding_transport as FT
+
+    def fake(method, target, headers, data=b"", **kwargs):
+        if capture is not None:
+            capture.append({"method": method, "target": target,
+                            "headers": headers, "data": data})
+        if not ok:
+            return FT.ForwardResult(ok=False, reason=failure)
+        return FT.ForwardResult(ok=True, response=FT.ForwardResponse(
+            status=status, reason_phrase=reason_phrase, headers=(), body=body))
+    monkeypatch.setattr(module._FT, "request", fake)
+
+
+def _with_card_handle(module, monkeypatch, text="test-handle\n"):
+    """Point the server at a fresh card-handle file holding `text` and
+    return the module — the carded-mode analogue of `_with_token` above."""
+    fd, raw = tempfile.mkstemp()
+    os.close(fd)
+    f = Path(raw)
+    f.write_text(text)
+    monkeypatch.setenv(module.CARD_HANDLE_FILE_ENV, str(f))
+    return module
+
+
+def test_carded_mode_is_entered_with_no_crew_file_at_all(mcp_ops_server, monkeypatch):
+    """From its first call: carded mode is checked BEFORE `_token`, so a
+    carded run with no `ORIENT_OPS_CREW_TOKEN_FILE` in its environment at
+    all still succeeds — `_token`, and the crew file it would read, are
+    never consulted."""
+    monkeypatch.delenv("ORIENT_OPS_CREW_TOKEN_FILE", raising=False)
+    _with_card_handle(mcp_ops_server, monkeypatch)
+    seen = []
+    _fake_forwarding_request(mcp_ops_server, monkeypatch, capture=seen,
+                             body=json.dumps({"signals": []}).encode())
+
+    def _boom():
+        raise AssertionError("_token must never be called in carded mode")
+    monkeypatch.setattr(mcp_ops_server, "_token", _boom)
+
+    out = json.loads(mcp_ops_server.signal_search("anything"))
+    assert "error" not in out
+    assert len(seen) == 1
+
+
+def test_carded_call_presents_the_handle_header_and_never_a_bearer_token(
+        mcp_ops_server, monkeypatch):
+    _with_card_handle(mcp_ops_server, monkeypatch, text="  card-handle-xyz  \n")
+    seen = []
+    _fake_forwarding_request(
+        mcp_ops_server, monkeypatch, capture=seen,
+        body=json.dumps({"item": {}, "lease": {}, "policy": {}}).encode())
+    mcp_ops_server.issue_checkout("issue_a", owner="whatever")
+    headers = dict(seen[0]["headers"])
+    assert headers[mcp_ops_server.CARD_HEADER] == "card-handle-xyz"
+    assert "Authorization" not in headers
+    assert seen[0]["target"] == "/items/issue_a/checkout"
+
+
+def test_a_missing_handle_file_refuses_by_name_and_sends_no_request(
+        mcp_ops_server, tmp_path, monkeypatch):
+    monkeypatch.setenv(mcp_ops_server.CARD_HANDLE_FILE_ENV, str(tmp_path / "absent"))
+    seen = []
+    _fake_forwarding_request(mcp_ops_server, monkeypatch, capture=seen)
+    out = json.loads(mcp_ops_server.signal_search("anything"))
+    assert str(tmp_path / "absent") in out["error"]
+    assert seen == []
+
+
+@pytest.mark.parametrize("text", ["", "  \n"], ids=["empty", "blank"])
+def test_an_empty_or_blank_handle_file_refuses_by_name(
+        mcp_ops_server, tmp_path, monkeypatch, text):
+    f = tmp_path / "handle"
+    f.write_text(text)
+    monkeypatch.setenv(mcp_ops_server.CARD_HANDLE_FILE_ENV, str(f))
+    out = json.loads(mcp_ops_server.signal_search("anything"))
+    assert str(f) in out["error"]
+
+
+def test_a_403_from_the_library_reaches_the_agent_with_no_second_request(
+        mcp_ops_server, monkeypatch):
+    _with_card_handle(mcp_ops_server, monkeypatch)
+    seen = []
+    _fake_forwarding_request(
+        mcp_ops_server, monkeypatch, capture=seen, status=403,
+        reason_phrase="Forbidden",
+        body=json.dumps({"error": "card scope refused"}).encode())
+    out = json.loads(mcp_ops_server.issue_checkout("issue_a", owner="x"))
+    assert out["error"].startswith("HTTP 403:")
+    assert "card scope refused" in out["error"]
+    assert len(seen) == 1
+
+
+def test_the_issue_hint_is_never_added_in_carded_mode(mcp_ops_server, monkeypatch):
+    """A carded 403 is the Library's own refusal of the card's scope, not
+    the "wrong dispatch" case the `--issue` hint (platform/specs/library-
+    card-client-plan PR 5) names — carded mode must never get it added."""
+    _with_card_handle(mcp_ops_server, monkeypatch)
+    _fake_forwarding_request(
+        mcp_ops_server, monkeypatch, status=403, reason_phrase="Forbidden",
+        body=json.dumps({"error": "card scope refused"}).encode())
+    out = json.loads(mcp_ops_server.issue_checkout("issue_a", owner="x"))
+    assert "hint" not in out
+
+
+def test_a_local_401_from_the_daemon_reaches_the_agent_with_no_second_request(
+        mcp_ops_server, monkeypatch):
+    """An unknown handle, or another uid's, gets the daemon's own local 401 —
+    carried through the same `>= 400` branch a 403 from the Library is,
+    since this transport reads only the HTTP status the forwarding socket
+    hands back, never who refused."""
+    _with_card_handle(mcp_ops_server, monkeypatch)
+    seen = []
+    _fake_forwarding_request(mcp_ops_server, monkeypatch, capture=seen, status=401,
+                             reason_phrase="Unauthorized", body=b"")
+    out = json.loads(mcp_ops_server.issue_checkout("issue_a", owner="x"))
+    assert out["error"].startswith("HTTP 401:")
+    assert len(seen) == 1
+
+
+def test_the_forwarding_socket_itself_refusing_is_reported_readably(
+        mcp_ops_server, monkeypatch):
+    _with_card_handle(mcp_ops_server, monkeypatch)
+    _fake_forwarding_request(mcp_ops_server, monkeypatch, ok=False,
+                             failure="forwarding_socket_absent")
+    out = json.loads(mcp_ops_server.signal_search("anything"))
+    assert "forwarding_socket_absent" in out["error"]
+
+
+# --- carded owner override: every item call sends the run's own id --------------
+# (platform/specs/library-card-client-plan PR 3, section "Owner"): the
+# harness's own checkout took the item's lease under owner=run_id, so only
+# that owner's own later calls are a refresh rather than a 409 `held` against
+# it — whatever owner the model passes is overridden.
+
+
+def test_carded_issue_checkout_sends_the_runs_own_id_not_the_models(
+        mcp_ops_server, monkeypatch):
+    monkeypatch.setenv("AGENTCTL_RUN_ID", "run-the-harness-took")
+    _with_card_handle(mcp_ops_server, monkeypatch)
+    seen = []
+    _fake_forwarding_request(
+        mcp_ops_server, monkeypatch, capture=seen,
+        body=json.dumps({"item": {}, "lease": {}, "policy": {}}).encode())
+    mcp_ops_server.issue_checkout("issue_a", owner="model-chosen-owner")
+    sent = json.loads(seen[0]["data"])
+    assert sent["owner"] == "run-the-harness-took"
+
+
+def test_carded_issue_release_sends_the_runs_own_id_not_the_models(
+        mcp_ops_server, monkeypatch):
+    """Pinned explicitly by name (platform/specs/library-card-client-plan
+    PR 3's own "Tests show" list): a carded `issue_release` called with a
+    model-chosen owner sends the run's id."""
+    monkeypatch.setenv("AGENTCTL_RUN_ID", "run-the-harness-took")
+    _with_card_handle(mcp_ops_server, monkeypatch)
+    seen = []
+    _fake_forwarding_request(
+        mcp_ops_server, monkeypatch, capture=seen,
+        body=json.dumps({"id": "issue_a", "state": "open"}).encode())
+    mcp_ops_server.issue_release("issue_a", owner="model-chosen-owner")
+    sent = json.loads(seen[0]["data"])
+    assert sent["owner"] == "run-the-harness-took"
+
+
+def test_carded_issue_claim_refreshes_the_checkout_instead_of_calling_claim(
+        mcp_ops_server, monkeypatch):
+    """`/claim` takes no owner at all (posted with no body); a carded run's
+    own harness already checked out this item under `owner=run_id`, so
+    `issue_claim` here must call checkout with that same owner rather than
+    posting an unowned claim."""
+    monkeypatch.setenv("AGENTCTL_RUN_ID", "run-the-harness-took")
+    _with_card_handle(mcp_ops_server, monkeypatch)
+    seen = []
+    _fake_forwarding_request(
+        mcp_ops_server, monkeypatch, capture=seen,
+        body=json.dumps({"item": {}, "lease": {}, "policy": {}}).encode())
+    mcp_ops_server.issue_claim("issue_a")
+    assert len(seen) == 1
+    assert seen[0]["target"] == "/items/issue_a/checkout"
+    sent = json.loads(seen[0]["data"])
+    assert sent["owner"] == "run-the-harness-took"
+
+
+def test_not_carded_owner_passes_through_unchanged(mcp_ops_server, monkeypatch):
+    """The override is carded-only: an ordinary session's own `owner`
+    reaches the request unchanged, exactly as before this change."""
+    _with_token(mcp_ops_server, monkeypatch)
+    seen = []
+    _fake_urlopen(mcp_ops_server, monkeypatch, capture=seen,
+                  payload={"item": {}, "lease": {}, "policy": {}})
+    mcp_ops_server.issue_checkout("issue_a", owner="co-a")
+    assert json.loads(seen[0].data)["owner"] == "co-a"
+
+
+def test_a_co_session_never_enters_carded_mode(agentctl):
+    """`bin/co` builds its own `--mcp-config` directly in bash, naming only
+    `ORIENT_OPS_CREW_TOKEN_FILE` (an ordinary session) or a co's own
+    `ops-co-...` file — it never names the card-handle env var at all, so a
+    co session cannot enter carded mode no matter what a dispatched run
+    does."""
+    co_source = (Path(agentctl.__file__).resolve().parent / "co").read_text()
+    assert "ORIENT_OPS_CARD_HANDLE_FILE" not in co_source

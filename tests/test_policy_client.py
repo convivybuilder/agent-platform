@@ -232,8 +232,8 @@ def test_only_a_usable_tool_identifier_reaches_argv(name, safe):
     That flag is variadic, so its collection stops at the next token beginning
     with `-`. A policy record whose `explicit` key were `--append-system-prompt`
     would terminate the list early and be re-parsed as a NEW FLAG to an
-    unattended agent running under bypassPermissions: argument injection into the
-    very process this policy constrains (security review, PR #487).
+    unattended agent: argument injection into the very process this policy
+    constrains (security review, PR #487).
 
     REFUSED, NOT ESCAPED — no quoting makes a leading dash safe inside a variadic
     flag's collection, so the only correct answer is not to pass it.
@@ -354,7 +354,7 @@ def _resolve_in_subprocess(env_extra, target, tmp_path):
     lib = str(pathlib.Path(__file__).resolve().parents[1] / "lib" / "agent-platform")
     tokfile = tmp_path / "token"
     tokfile.write_text("tok-from-file\n")
-    drop = ("LIBRARY_BASE_URL", "VAULTS_ON_LIBRARY", "ORIENT_BASE_URL", "AGENT_SIGNAL_TOKEN",
+    drop = ("LIBRARY_BASE_URL", "VAULTS_ON_LIBRARY", "AGENT_SIGNAL_TOKEN",
             "no_proxy", "NO_PROXY")
     env = {k: v for k, v in os.environ.items()
            if k not in drop and "proxy" not in k.lower()}
@@ -381,11 +381,10 @@ def test_the_policy_fetch_ignores_every_proxy_variable(var, listeners, tmp_path)
 
 
 def test_the_policy_fetch_ignores_the_callers_base_urls_and_plane(listeners, tmp_path):
-    """Every variable that can name a plane or an address, and the proxy, set at once to
+    """Every variable that can name an address, and the proxy, set at once to
     one listener. The fetch reaches the fixed address and the listener receives nothing."""
     target, attacker = listeners(_LIBRARY_RECORD), listeners(_LIBRARY_RECORD)
-    env = {"LIBRARY_BASE_URL": attacker.url, "ORIENT_BASE_URL": attacker.url,
-           "VAULTS_ON_LIBRARY": "0", "http_proxy": attacker.url}
+    env = {"LIBRARY_BASE_URL": attacker.url, "http_proxy": attacker.url}
     got = _resolve_in_subprocess(env, target.url, tmp_path)
     assert attacker.requests == [], "the policy fetch went to a caller-named listener"
     assert got == _LIVE_SHAPE
@@ -394,7 +393,6 @@ def test_the_policy_fetch_ignores_the_callers_base_urls_and_plane(listeners, tmp
 
 @pytest.mark.parametrize("env_extra_fn", [
     lambda a: {"LIBRARY_BASE_URL": a},
-    lambda a: {"VAULTS_ON_LIBRARY": "0", "ORIENT_BASE_URL": a},
 ])
 def test_the_policy_fetch_ignores_the_callers_base_urls(env_extra_fn, listeners, tmp_path):
     target, attacker = listeners(_LIBRARY_RECORD), listeners(_LIBRARY_RECORD)

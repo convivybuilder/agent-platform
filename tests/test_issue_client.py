@@ -97,6 +97,21 @@ def test_list_issues_by_state_raises_rather_than_reading_as_empty(monkeypatch):
         bc.list_issues_by_state("pr-open", tok="t")
 
 
+def test_list_issues_by_state_raises_on_a_non_object_body(monkeypatch):
+    """A 200 whose body is valid JSON but not an object (a bare list, a
+    string, a number) must come back as IssueQueueUnavailable, not
+    AttributeError out of `payload.get` — this function has five other
+    callers (bin/issue-pr-reconcile, bin/work-item-cost, bin/agentctl,
+    bin/model-scorecard, lib/agent-platform/ledger.py) besides
+    bosun_merge_reconcile's own, so this guard is pinned here directly
+    rather than only through that one caller's integration test (round 3
+    of #1158, reviewer finding)."""
+    monkeypatch.setattr(bc.urllib.request, "urlopen",
+                        lambda *_a, **_k: _Resp(200, [1, 2, 3]))
+    with pytest.raises(bc.IssueQueueUnavailable):
+        bc.list_issues_by_state("pr-open", tok="t")
+
+
 def test_list_issues_by_state_raises_without_a_token(monkeypatch):
     monkeypatch.setattr(bc, "token", lambda: None)
     with pytest.raises(bc.IssueQueueUnavailable):
@@ -388,7 +403,7 @@ def test_claim_issue_posts_and_returns_item(monkeypatch):
     monkeypatch.setattr(bc.urllib.request, "urlopen", fake_urlopen)
     res = bc.claim_issue("bug_1", tok="t")
     assert res["status"] == "ok" and res["item"]["state"] == "claimed"
-    assert captured["url"].endswith("/api/issues/bug_1/claim")
+    assert captured["url"].endswith("/items/bug_1/claim")
 
 
 def test_claim_issue_409_is_error_status(monkeypatch):
@@ -410,7 +425,7 @@ def test_link_pr_posts_pr_and_url(monkeypatch):
     monkeypatch.setattr(bc.urllib.request, "urlopen", fake_urlopen)
     res = bc.link_pr_to_issue("bug_1", "42", url="https://github.com/convivy/widget/pull/42", tok="t")
     assert res["status"] == "ok" and res["item"]["state"] == "pr-open"
-    assert captured["url"].endswith("/api/issues/bug_1/link-pr")
+    assert captured["url"].endswith("/items/bug_1/link-pr")
     assert captured["body"] == {"pr": "42", "url": "https://github.com/convivy/widget/pull/42"}
 
 
@@ -425,7 +440,7 @@ def test_escalate_issue_posts_decision_id(monkeypatch):
     monkeypatch.setattr(bc.urllib.request, "urlopen", fake_urlopen)
     res = bc.escalate_issue("bug_1", "dec_ABC", tok="t")
     assert res["item"]["state"] == "awaiting-decision"
-    assert captured["url"].endswith("/api/issues/bug_1/escalate")
+    assert captured["url"].endswith("/items/bug_1/escalate")
     assert captured["body"] == {"decision_id": "dec_ABC"}
 
 
@@ -455,7 +470,7 @@ def test_reconcile_pr_posts_the_outcome(monkeypatch):
     monkeypatch.setattr(bc.urllib.request, "urlopen", fake_urlopen)
     res = bc.reconcile_pr("issue_1", "merged", tok="t")
     assert res["status"] == "ok" and res["item"]["state"] == "open"
-    assert captured["url"].endswith("/api/issues/issue_1/reconcile-pr")
+    assert captured["url"].endswith("/items/issue_1/reconcile-pr")
     assert captured["body"] == {"outcome": "merged"}
 
 
@@ -585,7 +600,7 @@ def test_comment_on_issue_posts_body_and_kind(monkeypatch):
     res = bc.comment_on_issue("issue_1", "root cause: stale fixture",
                               kind="diagnosis", run_id="run-9", tok="t")
     assert res["status"] == "ok"
-    assert captured["url"].endswith("/api/issues/issue_1/comments")
+    assert captured["url"].endswith("/items/issue_1/comments")
     assert captured["body"] == {"body": "root cause: stale fixture",
                                 "kind": "diagnosis", "run_id": "run-9"}
 
@@ -788,7 +803,7 @@ def test_checkout_posts_owner_and_run_id_and_returns_the_lease(monkeypatch):
 
     monkeypatch.setattr(bc.urllib.request, "urlopen", fake_urlopen)
     res = bc.checkout_issue("issue_a", owner="co-a", run_id="run-7f3a91", tok="t")
-    assert captured["url"].endswith("/api/issues/issue_a/checkout")
+    assert captured["url"].endswith("/items/issue_a/checkout")
     assert captured["body"] == {"owner": "co-a", "run_id": "run-7f3a91"}
     assert res["status"] == "ok"
     assert res["item"]["lease"]["expires_at"] == "2026-08-05T14:00:00Z"
@@ -827,7 +842,7 @@ def test_heartbeat_posts_the_owner(monkeypatch):
 
     monkeypatch.setattr(bc.urllib.request, "urlopen", fake_urlopen)
     assert bc.heartbeat_issue("issue_a", owner="co-a", tok="t")["status"] == "ok"
-    assert captured["url"].endswith("/api/issues/issue_a/heartbeat")
+    assert captured["url"].endswith("/items/issue_a/heartbeat")
     assert captured["body"] == {"owner": "co-a"}
 
 
@@ -929,7 +944,7 @@ def _fixed_read(env_extra, target, tmp_path):
     lib = str(pathlib.Path(__file__).resolve().parents[1] / "lib" / "agent-platform")
     tokfile = tmp_path / "token"
     tokfile.write_text("tok-from-file\n")
-    drop = ("LIBRARY_BASE_URL", "VAULTS_ON_LIBRARY", "ORIENT_BASE_URL", "AGENT_SIGNAL_TOKEN",
+    drop = ("LIBRARY_BASE_URL", "VAULTS_ON_LIBRARY", "AGENT_SIGNAL_TOKEN",
             "no_proxy", "NO_PROXY")
     env = {k: v for k, v in os.environ.items()
            if k not in drop and "proxy" not in k.lower()}
@@ -953,7 +968,6 @@ def test_the_item_read_ignores_every_proxy_variable(var, listeners, tmp_path):
 
 @pytest.mark.parametrize("env_extra_fn", [
     lambda a: {"LIBRARY_BASE_URL": a},
-    lambda a: {"VAULTS_ON_LIBRARY": "0", "ORIENT_BASE_URL": a},
 ])
 def test_the_item_read_ignores_the_callers_base_urls(env_extra_fn, listeners, tmp_path):
     target, attacker = listeners(), listeners()
@@ -1286,6 +1300,231 @@ def test_list_ledger_entries_raises_without_a_token(monkeypatch):
         bc.list_ledger_entries(epic_id="issue_E")
 
 
+# --- list_leases: Goal 4's own data source (platform/contracts/library-protocol §3.7) ---
+
+
+def test_list_leases_builds_the_url_with_state_and_limit(monkeypatch):
+    captured = {}
+
+    def fake_urlopen(req, timeout=None):
+        captured["url"] = req.full_url
+        return _Resp(200, {"leases": [], "truncated": False})
+
+    monkeypatch.setattr(bc.urllib.request, "urlopen", fake_urlopen)
+    bc.list_leases(state="all", tok="t")
+    url = captured["url"]
+    assert "/leases?" in url
+    assert "state=all" in url and "limit=200" in url and "offset=0" in url
+
+
+def test_list_leases_follows_pagination(monkeypatch):
+    """A Goal 4 reading that read only the first page would report fewer root
+    items ever held than the lease table actually records."""
+    pages = [
+        {"leases": [{"id": "lease_1"}, {"id": "lease_2"}], "truncated": True},
+        {"leases": [{"id": "lease_3"}], "truncated": False},
+    ]
+    seen = []
+
+    def fake_urlopen(req, timeout=None):
+        seen.append(req.full_url)
+        return _Resp(200, pages[len(seen) - 1])
+
+    monkeypatch.setattr(bc.urllib.request, "urlopen", fake_urlopen)
+    leases = bc.list_leases(state="all", tok="t")
+    assert [lease["id"] for lease in leases] == ["lease_1", "lease_2", "lease_3"]
+    assert "offset=0" in seen[0] and "offset=2" in seen[1]
+
+
+def test_list_leases_stops_on_an_empty_truncated_page(monkeypatch):
+    monkeypatch.setattr(bc.urllib.request, "urlopen",
+                        lambda *_a, **_k: _Resp(200, {"leases": [], "truncated": True}))
+    assert bc.list_leases(state="all", tok="t") == []
+
+
+def test_list_leases_refuses_to_page_forever(monkeypatch):
+    monkeypatch.setattr(bc, "_MAX_PAGES", 3)
+    monkeypatch.setattr(bc.urllib.request, "urlopen",
+                        lambda *_a, **_k: _Resp(200, {"leases": [{"id": "x"}],
+                                                      "truncated": True}))
+    with pytest.raises(bc.IssueQueueUnavailable, match="refusing to keep paging"):
+        bc.list_leases(state="all", tok="t")
+
+
+def test_list_leases_raises_rather_than_reading_as_empty(monkeypatch):
+    """A Goal 4 reading that read [] on an outage would report zero root items
+    in flight while blind — the same ARCH-311 shape list_issues_by_state
+    guards against."""
+    monkeypatch.setattr(bc.urllib.request, "urlopen",
+                        lambda *_a, **_k: (_ for _ in ()).throw(OSError("down")))
+    with pytest.raises(bc.IssueQueueUnavailable):
+        bc.list_leases(state="all", tok="t")
+
+
+def test_list_leases_raises_without_a_token(monkeypatch):
+    monkeypatch.setattr(bc, "token", lambda: None)
+    with pytest.raises(bc.IssueQueueUnavailable):
+        bc.list_leases(state="all")
+
+
+# --- list_lease_refusals: Goal 1's own data source (platform/contracts/library-protocol §3.7) ---
+
+
+def test_list_lease_refusals_builds_the_url_with_limit(monkeypatch):
+    captured = {}
+
+    def fake_urlopen(req, timeout=None):
+        captured["url"] = req.full_url
+        return _Resp(200, {"refusals": [], "truncated": False})
+
+    monkeypatch.setattr(bc.urllib.request, "urlopen", fake_urlopen)
+    bc.list_lease_refusals(tok="t")
+    url = captured["url"]
+    assert "/lease-refusals?" in url
+    assert "limit=200" in url and "offset=0" in url
+
+
+def test_list_lease_refusals_follows_pagination(monkeypatch):
+    """A Goal 1 reading that read only the first page would report fewer
+    refusals than the Library actually recorded, and its own `series_start`
+    (the earliest kept refusal) could land on a page never read."""
+    pages = [
+        {"refusals": [{"id": "refusal_1"}, {"id": "refusal_2"}], "truncated": True},
+        {"refusals": [{"id": "refusal_3"}], "truncated": False},
+    ]
+    seen = []
+
+    def fake_urlopen(req, timeout=None):
+        seen.append(req.full_url)
+        return _Resp(200, pages[len(seen) - 1])
+
+    monkeypatch.setattr(bc.urllib.request, "urlopen", fake_urlopen)
+    refusals = bc.list_lease_refusals(tok="t")
+    assert [r["id"] for r in refusals] == ["refusal_1", "refusal_2", "refusal_3"]
+    assert "offset=0" in seen[0] and "offset=2" in seen[1]
+
+
+def test_list_lease_refusals_stops_on_an_empty_truncated_page(monkeypatch):
+    monkeypatch.setattr(bc.urllib.request, "urlopen",
+                        lambda *_a, **_k: _Resp(200, {"refusals": [], "truncated": True}))
+    assert bc.list_lease_refusals(tok="t") == []
+
+
+def test_list_lease_refusals_refuses_to_page_forever(monkeypatch):
+    monkeypatch.setattr(bc, "_MAX_PAGES", 3)
+    monkeypatch.setattr(bc.urllib.request, "urlopen",
+                        lambda *_a, **_k: _Resp(200, {"refusals": [{"id": "x"}],
+                                                      "truncated": True}))
+    with pytest.raises(bc.IssueQueueUnavailable, match="refusing to keep paging"):
+        bc.list_lease_refusals(tok="t")
+
+
+def test_list_lease_refusals_raises_rather_than_reading_as_empty(monkeypatch):
+    """A churn reading that read [] on an outage would report a quiet week
+    while blind — the same ARCH-311 shape list_issues_by_state guards
+    against."""
+    monkeypatch.setattr(bc.urllib.request, "urlopen",
+                        lambda *_a, **_k: (_ for _ in ()).throw(OSError("down")))
+    with pytest.raises(bc.IssueQueueUnavailable):
+        bc.list_lease_refusals(tok="t")
+
+
+def test_list_lease_refusals_raises_without_a_token(monkeypatch):
+    monkeypatch.setattr(bc, "token", lambda: None)
+    with pytest.raises(bc.IssueQueueUnavailable):
+        bc.list_lease_refusals()
+
+
+# --- get_runs_view / get_sessions_view: Goal 3's own crew-view layer
+# (platform/contracts/library-protocol §3.7) ---------------------------------
+
+
+def test_get_runs_view_builds_the_url_and_returns_the_body(monkeypatch):
+    captured = {}
+    body = {"runs": [{"run_id": "run-a", "repo": "widget", "holds": None}],
+           "available": True, "reason": None, "generated_at": "t", "stale_after_seconds": 2}
+
+    def fake_urlopen(req, timeout=None):
+        captured["url"] = req.full_url
+        return _Resp(200, body)
+
+    monkeypatch.setattr(bc.urllib.request, "urlopen", fake_urlopen)
+    assert bc.get_runs_view(tok="t") == body
+    assert captured["url"].endswith("/runs")
+
+
+def test_get_runs_view_passes_through_an_unavailable_body_rather_than_raising(monkeypatch):
+    """`available: false` is §3.7's own documented answer for "the registry
+    cannot be read" or "the register cannot be reached" — a fact about the
+    Bosun's own register, not a transport failure, so this is NOT raised."""
+    body = {"runs": [], "available": False, "reason": "register unreachable",
+           "generated_at": "t", "stale_after_seconds": 2}
+    monkeypatch.setattr(bc.urllib.request, "urlopen", lambda *_a, **_k: _Resp(200, body))
+    assert bc.get_runs_view(tok="t") == body
+
+
+def test_get_runs_view_raises_rather_than_reading_as_empty(monkeypatch):
+    monkeypatch.setattr(bc.urllib.request, "urlopen",
+                        lambda *_a, **_k: (_ for _ in ()).throw(OSError("down")))
+    with pytest.raises(bc.IssueQueueUnavailable):
+        bc.get_runs_view(tok="t")
+
+
+def test_get_runs_view_raises_on_a_body_with_no_runs_list(monkeypatch):
+    monkeypatch.setattr(bc.urllib.request, "urlopen",
+                        lambda *_a, **_k: _Resp(200, {"available": True}))
+    with pytest.raises(bc.IssueQueueUnavailable):
+        bc.get_runs_view(tok="t")
+
+
+def test_get_runs_view_raises_without_a_token(monkeypatch):
+    monkeypatch.setattr(bc, "token", lambda: None)
+    with pytest.raises(bc.IssueQueueUnavailable):
+        bc.get_runs_view()
+
+
+def test_get_sessions_view_builds_the_url_and_returns_the_body(monkeypatch):
+    captured = {}
+    body = {"sessions": [{"session": "co-a", "crew": "widget", "progressing": True,
+                          "working_on": {"text": "t", "age": 1, "since": "s", "stale": False}}],
+           "available": True, "reason": None, "generated_at": "t"}
+
+    def fake_urlopen(req, timeout=None):
+        captured["url"] = req.full_url
+        return _Resp(200, body)
+
+    monkeypatch.setattr(bc.urllib.request, "urlopen", fake_urlopen)
+    assert bc.get_sessions_view(tok="t") == body
+    assert captured["url"].endswith("/sessions")
+
+
+def test_get_sessions_view_passes_through_an_unavailable_body_rather_than_raising(monkeypatch):
+    body = {"sessions": [], "available": False, "reason": "registry unreadable",
+           "generated_at": "t"}
+    monkeypatch.setattr(bc.urllib.request, "urlopen", lambda *_a, **_k: _Resp(200, body))
+    assert bc.get_sessions_view(tok="t") == body
+
+
+def test_get_sessions_view_raises_rather_than_reading_as_empty(monkeypatch):
+    monkeypatch.setattr(bc.urllib.request, "urlopen",
+                        lambda *_a, **_k: (_ for _ in ()).throw(OSError("down")))
+    with pytest.raises(bc.IssueQueueUnavailable):
+        bc.get_sessions_view(tok="t")
+
+
+def test_get_sessions_view_raises_on_a_body_with_no_sessions_list(monkeypatch):
+    monkeypatch.setattr(bc.urllib.request, "urlopen",
+                        lambda *_a, **_k: _Resp(200, {"available": True}))
+    with pytest.raises(bc.IssueQueueUnavailable):
+        bc.get_sessions_view(tok="t")
+
+
+def test_get_sessions_view_raises_without_a_token(monkeypatch):
+    monkeypatch.setattr(bc, "token", lambda: None)
+    with pytest.raises(bc.IssueQueueUnavailable):
+        bc.get_sessions_view()
+
+
 # --- check_merge_admission: POST /merge/admission (CQ·534, library-protocol §6.7) ---
 #
 # Runs through pinned_opener() against the Library's FIXED default address, the
@@ -1398,3 +1637,112 @@ def test_check_merge_admission_raises_without_a_token(monkeypatch):
         bc.check_merge_admission("convivy/knowledge", 7, "a" * 40, "agentctl kb merge")
     assert excinfo.value.status == "no-token"
     assert calls == []
+
+
+# --- merge_reconcile: POST /items/{id}/merge-reconcile (E5·2, library-protocol §6.9) ---
+#
+# Same posture as check_merge_admission: pinned_opener(), the Library's FIXED
+# default address, stubbed at the opener for the same reason _no_live_
+# pinned_opener_calls exists.
+
+
+def test_merge_reconcile_sends_the_documented_fields(monkeypatch):
+    captured = {}
+
+    def handler(req, timeout):
+        captured["url"] = req.full_url
+        captured["auth"] = req.headers.get("Authorization")
+        captured["protocol"] = req.headers.get("Library-protocol")
+        captured["body"] = json.loads(req.data)
+        return _Resp(200, {"id": "issue_X", "state": "fixed",
+                           "lease_released": {"holder": "co-bosun-1", "crew": "bosun", "id": "lease_1"}})
+
+    monkeypatch.setattr(bc, "pinned_opener", lambda: _StubOpener(handler))
+    res = bc.merge_reconcile(
+        "issue_X", pr_url="https://github.com/example-org/example-repo/pull/7",
+        merge_commit_sha="a" * 40, merged_at="2026-11-08T00:00:00Z",
+        merged_by="octocat", owner="bosun-merge-reconcile", tok="t")
+    assert res["status"] == "ok"
+    assert res["item"]["state"] == "fixed"
+    assert captured["url"] == bc.vault_plane.fixed_library_url(
+        "/items/issue_X/merge-reconcile")
+    assert captured["auth"] == "Bearer t"
+    assert captured["protocol"] == "1"
+    assert captured["body"] == {
+        "pr_url": "https://github.com/example-org/example-repo/pull/7",
+        "merge_commit_sha": "a" * 40, "merged_at": "2026-11-08T00:00:00Z",
+        "merged_by": "octocat", "owner": "bosun-merge-reconcile"}
+
+
+def test_merge_reconcile_held_reads_the_lease_from_the_409_body(monkeypatch):
+    def handler(req, timeout):
+        body = json.dumps({"error": "item is held", "hint": "wait for the lease",
+                           "reason": "held",
+                           "lease": {"holder": "co-deck-1", "crew": "deck", "id": "lease_2"}}).encode()
+        raise bc.urllib.error.HTTPError(req.full_url, 409, "held", {}, io.BytesIO(body))
+
+    monkeypatch.setattr(bc, "pinned_opener", lambda: _StubOpener(handler))
+    res = bc.merge_reconcile(
+        "issue_X", pr_url="https://github.com/example-org/example-repo/pull/7",
+        merge_commit_sha="a" * 40, merged_at="2026-11-08T00:00:00Z",
+        merged_by="octocat", owner="bosun-merge-reconcile", tok="t")
+    assert res["status"] == "held"
+    assert res["lease"] == {"holder": "co-deck-1", "crew": "deck", "id": "lease_2"}
+
+
+def test_merge_reconcile_already_fixed_is_read_as_done(monkeypatch):
+    def handler(req, timeout):
+        body = json.dumps({"error": "already fixed", "hint": "nothing to do"}).encode()
+        raise bc.urllib.error.HTTPError(req.full_url, 409, "already fixed", {}, io.BytesIO(body))
+
+    monkeypatch.setattr(bc, "pinned_opener", lambda: _StubOpener(handler))
+    res = bc.merge_reconcile(
+        "issue_X", pr_url="https://github.com/example-org/example-repo/pull/7",
+        merge_commit_sha="a" * 40, merged_at="2026-11-08T00:00:00Z",
+        merged_by="octocat", owner="bosun-merge-reconcile", tok="t")
+    assert res["status"] == "already_fixed"
+
+
+def test_merge_reconcile_blocked_reads_the_prerequisites_from_the_409_body(monkeypatch):
+    """A 409 naming `reason: "blocked"` is the Library's own refusal to
+    reconcile an item whose prerequisites are unmet (CQ·694) — read the
+    same way `held` already is, never folded into the generic `error:409`
+    the pr-mismatch case below gets."""
+    def handler(req, timeout):
+        body = json.dumps({"error": "item is blocked", "reason": "blocked",
+                           "prerequisites": [{"text": "the post-merge check has not run"}]}).encode()
+        raise bc.urllib.error.HTTPError(req.full_url, 409, "blocked", {}, io.BytesIO(body))
+
+    monkeypatch.setattr(bc, "pinned_opener", lambda: _StubOpener(handler))
+    res = bc.merge_reconcile(
+        "issue_X", pr_url="https://github.com/example-org/example-repo/pull/7",
+        merge_commit_sha="a" * 40, merged_at="2026-11-08T00:00:00Z",
+        merged_by="octocat", owner="bosun-merge-reconcile", tok="t")
+    assert res["status"] == "blocked"
+    assert res["prerequisites"] == [{"text": "the post-merge check has not run"}]
+
+
+def test_merge_reconcile_pr_mismatch_is_a_plain_error_not_held_or_already_fixed(monkeypatch):
+    def handler(req, timeout):
+        body = json.dumps({"error": "pr_url does not match the item's linked url",
+                           "reason": "pr-mismatch"}).encode()
+        raise bc.urllib.error.HTTPError(req.full_url, 409, "pr-mismatch", {}, io.BytesIO(body))
+
+    monkeypatch.setattr(bc, "pinned_opener", lambda: _StubOpener(handler))
+    res = bc.merge_reconcile(
+        "issue_X", pr_url="https://github.com/example-org/example-repo/pull/7",
+        merge_commit_sha="a" * 40, merged_at="2026-11-08T00:00:00Z",
+        merged_by="octocat", owner="bosun-merge-reconcile", tok="t")
+    assert res["status"] == "error:409"
+
+
+def test_merge_reconcile_a_transport_failure_is_an_error_status_not_a_raise(monkeypatch):
+    def handler(req, timeout):
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(bc, "pinned_opener", lambda: _StubOpener(handler))
+    res = bc.merge_reconcile(
+        "issue_X", pr_url="https://github.com/example-org/example-repo/pull/7",
+        merge_commit_sha="a" * 40, merged_at="2026-11-08T00:00:00Z",
+        merged_by="octocat", owner="bosun-merge-reconcile", tok="t")
+    assert res["status"] == "error:TimeoutError"

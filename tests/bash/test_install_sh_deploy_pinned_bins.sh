@@ -1,14 +1,15 @@
 #!/bin/bash
 # tests/bash/test_install_sh_deploy_pinned_bins.sh — install.sh's phase-2 bin/
 # symlink loop must never create ~/.local/bin/<name> for a DEPLOY_PINNED_BINS
-# daemon (platform/decisions/0059 rules 1, 2): run-register-api and
-# bosun-server each ship their own deploy-pinned installer
-# (bin/install-run-register-api, bin/install-bosun-server) and are read from
-# their own ~/.local/deploy/<name>/ area, never from a symlink into this
-# checkout — a routine re-install recreating that symlink is the stale trap
-# a plist edited by hand later could get re-pointed at. #891 round 1 found
-# bosun-server missing from the list entirely, so a routine install.sh run
-# would have (re)created exactly that symlink.
+# daemon (platform/decisions/0059 rules 1, 2): run-register-api, bosun-server
+# and kb-document-api each ship their own deploy-pinned installer
+# (bin/install-run-register-api, bin/install-bosun-server,
+# bin/install-kb-document-api) and are read from their own
+# ~/.local/deploy/<name>/ area, never from a symlink into this checkout — a
+# routine re-install recreating that symlink is the stale trap a plist edited
+# by hand later could get re-pointed at. #891 round 1 found bosun-server
+# missing from the list entirely, so a routine install.sh run would have
+# (re)created exactly that symlink.
 #
 # Hermetic and fast on purpose: no git, no clone, no venv/pip over the
 # network, unlike tests/bash/test_install_new_plists.sh's full end-to-end
@@ -37,16 +38,24 @@ _seed_stub_knowledge_venv() { # <home>
 
 # A from-scratch $HOME/repo with only what phase 2's bin/ loop reads: one
 # normal tool (agentctl, standing in for any interactive command) and the
-# two deploy-pinned daemon binaries.
+# two deploy-pinned daemon binaries. bin/sessions-only-mode plus the real,
+# stdlib-only lib/agent-platform/builder_root.py it imports are also seeded —
+# install.sh's sessions-only check (E12·2 S6) runs before phase 1 on every
+# invocation now, and with no session-agent.env here it reads unset (a full
+# install), exactly what this fixture always meant to exercise.
 setup() { # -> echoes fake HOME, with $HOME/repo seeded and $HOME/.local/bin ready
     local home
     home=$(mktemp -d)
-    mkdir -p "$home/repo/bin" "$home/.local/bin"
+    mkdir -p "$home/repo/bin" "$home/repo/lib/agent-platform" "$home/.local/bin"
     cp "$REPO_ROOT/install.sh" "$home/repo/install.sh"
+    cp "$REPO_ROOT/bin/sessions-only-mode" "$home/repo/bin/sessions-only-mode"
+    cp "$REPO_ROOT/lib/agent-platform/builder_root.py" "$home/repo/lib/agent-platform/builder_root.py"
     printf '#!/bin/sh\necho agentctl\n' > "$home/repo/bin/agentctl"
     printf '#!/bin/sh\necho run-register-api\n' > "$home/repo/bin/run-register-api"
     printf '#!/bin/sh\necho bosun-server\n' > "$home/repo/bin/bosun-server"
-    chmod +x "$home/repo/bin/agentctl" "$home/repo/bin/run-register-api" "$home/repo/bin/bosun-server"
+    printf '#!/bin/sh\necho kb-document-api\n' > "$home/repo/bin/kb-document-api"
+    chmod +x "$home/repo/bin/agentctl" "$home/repo/bin/run-register-api" \
+        "$home/repo/bin/bosun-server" "$home/repo/bin/kb-document-api"
     _seed_stub_knowledge_venv "$home"
     echo "$home"
 }
@@ -68,6 +77,8 @@ assert_eq "0" "$(test -e "$H/.local/bin/run-register-api" && echo 1 || echo 0)" 
     "a fresh install creates no ~/.local/bin/run-register-api at all"
 assert_eq "0" "$(test -e "$H/.local/bin/bosun-server" && echo 1 || echo 0)" \
     "a fresh install creates no ~/.local/bin/bosun-server at all (#891 round 1: this was missing)"
+assert_eq "0" "$(test -e "$H/.local/bin/kb-document-api" && echo 1 || echo 0)" \
+    "a fresh install creates no ~/.local/bin/kb-document-api at all"
 assert_eq "1" "$(test -L "$H/.local/bin/agentctl" && echo 1 || echo 0)" \
     "a normal tool is still symlinked, so the loop itself is not broken"
 assert_eq "$H/repo/bin/agentctl" "$(readlink "$H/.local/bin/agentctl")" \
@@ -80,12 +91,15 @@ rm -rf "$H"
 H=$(setup)
 ln -sfn "$H/repo/bin/run-register-api" "$H/.local/bin/run-register-api"
 ln -sfn "$H/repo/bin/bosun-server" "$H/.local/bin/bosun-server"
+ln -sfn "$H/repo/bin/kb-document-api" "$H/.local/bin/kb-document-api"
 run_install "$H"
 
 assert_eq "0" "$(test -e "$H/.local/bin/run-register-api" && echo 1 || echo 0)" \
     "a stale run-register-api symlink into the checkout is removed, not refreshed"
 assert_eq "0" "$(test -e "$H/.local/bin/bosun-server" && echo 1 || echo 0)" \
     "a stale bosun-server symlink into the checkout is removed, not refreshed"
+assert_eq "0" "$(test -e "$H/.local/bin/kb-document-api" && echo 1 || echo 0)" \
+    "a stale kb-document-api symlink into the checkout is removed, not refreshed"
 assert_contains "$(cat "$H/out.log")" "Removing stale symlink" \
     "and the removal is announced (platform/decisions/0059 rule 1)"
 rm -rf "$H"

@@ -76,12 +76,11 @@ ALLOWLIST_SWIFT = (
 _Route = tuple[str, str]
 
 # One entry per (file relative to the repo root, enclosing function name) —
-# a nested function (e.g. `deck_signature.py`'s `pending`, closed inside
-# `verify`; `bin/github-activity-capture`'s `counting_opener`, closed inside
-# `main`) is named by its own def, not its outer function, matching what
-# `_discover_call_sites` finds. Mapped to the route(s) that call site
-# reaches; a purely-generic dispatcher (one whose own path/method argument
-# is itself supplied by ITS caller, e.g. `issue_client._post`,
+# a nested function (e.g. `bin/github-activity-capture`'s `counting_opener`,
+# closed inside `main`) is named by its own def, not its outer function,
+# matching what `_discover_call_sites` finds. Mapped to the route(s) that
+# call site reaches; a purely-generic dispatcher (one whose own path/method
+# argument is itself supplied by ITS caller, e.g. `issue_client._post`,
 # `github_app.request`) maps to the union of every route its own callers
 # use it for — this walk finds the dispatcher, never the callers that merely
 # pass it a literal, so there is one entry here per dispatcher, not one per
@@ -113,6 +112,10 @@ CALL_SITE_ROUTES: dict[tuple[str, str], frozenset[_Route]] = {
     ("lib/agent-platform/issue_client.py", "list_courses"): frozenset({("GET", "/courses")}),
     ("lib/agent-platform/issue_client.py", "list_corrections_queues"): frozenset({("GET", "/corrections-queues")}),
     ("lib/agent-platform/issue_client.py", "list_ledger_entries"): frozenset({("GET", "/ledger-entries")}),
+    ("lib/agent-platform/issue_client.py", "list_leases"): frozenset({("GET", "/leases")}),
+    ("lib/agent-platform/issue_client.py", "list_lease_refusals"): frozenset({("GET", "/lease-refusals")}),
+    ("lib/agent-platform/issue_client.py", "get_runs_view"): frozenset({("GET", "/runs")}),
+    ("lib/agent-platform/issue_client.py", "get_sessions_view"): frozenset({("GET", "/sessions")}),
     ("lib/agent-platform/issue_client.py", "list_claimable_issues"): frozenset({("GET", "/items")}),
     ("lib/agent-platform/issue_client.py", "_assert_server_understands_claimable"): frozenset({("GET", "/items")}),
 
@@ -144,9 +147,6 @@ CALL_SITE_ROUTES: dict[tuple[str, str], frozenset[_Route]] = {
     # could not see this call site; this is the fix.
     ("lib/agent-platform/crew_roster.py", "push_roster_name"): frozenset({("PUT", "/roster/{name}")}),
 
-    # --- lib/agent-platform/deck_signature.py ---------------------------
-    ("lib/agent-platform/deck_signature.py", "registry_active"): frozenset({("GET", "/signing-certificates/{fingerprint}")}),
-
     # --- lib/agent-platform/projects.py ----------------------------------
     ("lib/agent-platform/projects.py", "_fetch_registry_from_library"): frozenset({("GET", "/registry")}),
 
@@ -176,8 +176,13 @@ CALL_SITE_ROUTES: dict[tuple[str, str], frozenset[_Route]] = {
     # known — never hand-copied, so it cannot drift from that set.
 
     # --- bin/mcp-ops-server ----------------------------------------------
-    # `_call` (L161) is the shared dispatcher every tool function uses; its
-    # own entry is the union of all of them.
+    # `_call` is the shared dispatcher every tool function uses for an
+    # ordinary (crew-file) session; its own entry is the union of all of
+    # them. `_card_call` (E15·2 PR 3, platform/specs/library-card-client-
+    # plan) is `_call`'s OWN carded-mode dispatcher — reached from the
+    # identical tool functions, over the Individuator's forwarding socket
+    # (`forwarding_transport.request`) rather than `urlopen`, so it carries
+    # the identical route set rather than a hand-kept duplicate of it.
     ("bin/mcp-ops-server", "_call"): frozenset({
         ("GET", "/signals/search"), ("GET", "/signals/{id}"), ("GET", "/signals"), ("POST", "/signals"),
         ("POST", "/items"), ("GET", "/items"), ("GET", "/items/{id}"),
@@ -217,8 +222,13 @@ CALL_SITE_ROUTES: dict[tuple[str, str], frozenset[_Route]] = {
     }),
     ("bin/agentctl", "_library_post"): frozenset({
         ("POST", "/items/{id}/checkout"), ("POST", "/items/{id}/release"), ("POST", "/reference/admission"),
+        ("POST", "/reference/person-saves"),
     }),
     ("bin/agentctl", "_read_hard_cap_signal"): frozenset({("GET", "/signals")}),
+    # `_read_project_ledger` (CQ·716) is the one dispatcher now: both
+    # `_read_project_ledger_cap` and `_hard_cap_breach_reason`'s ledger
+    # confirmation call it rather than building the request themselves.
+    ("bin/agentctl", "_read_project_ledger"): frozenset({("GET", "/ledgers")}),
     # `_post_review_record_to` — `IC.post_review_record` aimed at a loopback
     # stand-in (`RV.RECORD_URL_ENV`), dispatching directly through
     # `IC.pinned_opener().open(req, ...)`; found only by this round's walk
@@ -255,7 +265,36 @@ CALL_SITE_ROUTES: dict[tuple[str, str], frozenset[_Route]] = {
 
     # --- bin/trial-escaped-defects -----------------------------------------
     ("bin/trial-escaped-defects", "_default_signal_search"): frozenset({("GET", "/signals/search")}),
+
+    # --- bin/metric-alerts -------------------------------------------------
+    ("bin/metric-alerts", "load_health"): frozenset({("GET", "/signals"), ("GET", "/signals/{id}/blob")}),
+
+    # --- lib/agent-platform/reference_sync.py -----------------------------
+    # `_call` is `get_sync_state`, `post_repository_bundle` and `post_index`'s
+    # shared dispatcher, the same shape as `issue_client._post` above; its
+    # own entry is the union of all three. Reached from `bin/agentctl`'s
+    # `kb sync`/`kb merge` subcommands, which carry no check confining them
+    # to a host with direct network access, so — like `check_merge_admission`
+    # just above, and unlike `bosun_registration.library_machine_verify` —
+    # this is a call site a sessions-only host's forwarding socket can see.
+    ("lib/agent-platform/reference_sync.py", "_call"): frozenset({
+        ("GET", "/reference/sync"), ("POST", "/reference/sync/repository"),
+        ("POST", "/reference/sync/index"),
+    }),
 }
+
+# The Bosun routes a Deck client reaches through this same forwarding
+# socket, destined `.bosun` rather than `.library`. Hand-maintained rather
+# than discovered: `_discover_call_sites()` walks this repo's own Python,
+# and nothing in this repo DISPATCHES to one of these — they are RECEIVED
+# by `bin/bosun-server` (`lib/agent-platform/bosun_registration.py`'s
+# `_RegistrationHandler.do_POST`). Add a future Bosun route here only once
+# that handler actually serves it (ForwardingAllowlist.swift's own "What is
+# NOT here" paragraph exists precisely to keep this list from outrunning
+# what is really served).
+KNOWN_BOSUN_ROUTES: frozenset[_Route] = frozenset({
+    ("POST", "/merge-reports"),
+})
 
 # `vault_plane._forward_via_socket` reaches the Library only by forwarding a
 # request one of the clients above already built — see the comment on it,
@@ -264,6 +303,14 @@ CALL_SITE_ROUTES: dict[tuple[str, str], frozenset[_Route]] = {
 # drift from it.
 CALL_SITE_ROUTES[("lib/agent-platform/vault_plane.py", "_forward_via_socket")] = frozenset(
     route for routes in CALL_SITE_ROUTES.values() for route in routes)
+
+# `bin/mcp-ops-server`'s `_card_call` (E15·2 PR 3) is reached by the SAME
+# tool functions that call `_call`, switched at runtime on whether this
+# session is carded (`CARD_HANDLE_FILE_ENV` set) — so it carries that
+# entry's own route set directly, rather than a second hand-kept copy that
+# could drift from it the moment a tool function gains a new route.
+CALL_SITE_ROUTES[("bin/mcp-ops-server", "_card_call")] = CALL_SITE_ROUTES[
+    ("bin/mcp-ops-server", "_call")]
 
 KNOWN_LIBRARY_ROUTES: frozenset[_Route] = frozenset(
     route for routes in CALL_SITE_ROUTES.values() for route in routes)
@@ -301,6 +348,15 @@ NOT_LIBRARY_CALL_SITES: dict[tuple[str, str], str] = {
     ("bin/gateway-mint-keys", "_mint"): (
         "the local LiteLLM model gateway (http://127.0.0.1:4000 by default), "
         "never the Library"),
+    ("bin/gateway-rotate-master", "_wait_for_health"): (
+        "the local LiteLLM model gateway's own health route "
+        "(http://127.0.0.1:4000 by default), never the Library"),
+    ("bin/gateway-rotate-master", "_authed_get"): (
+        "the local LiteLLM model gateway (http://127.0.0.1:4000 by default), "
+        "to verify a key's admission after the master key rotates — never the Library"),
+    ("bin/gateway-mint-keys", "_update_budget"): (
+        "the local LiteLLM model gateway (http://127.0.0.1:4000 by default), "
+        "never the Library"),
     # --- the Keel's bosun-server, never the Library ------------------------
     ("bin/agentctl", "cmd_bosun_revoke_machine"): (
         "the Bosun's own operator-only loopback listener (bosun-server), "
@@ -312,10 +368,43 @@ NOT_LIBRARY_CALL_SITES: dict[tuple[str, str], str] = {
         "the Keel's host, which always has direct network access and is never a "
         "sessions-only client — never forwarded, so deliberately absent "
         "from the allowlist census; see this file's own module docstring"),
+    # --- the Library's own route, reached by an ordinary subcommand --------
+    ("lib/agent-platform/kb_audit.py", "fetch_signer_line"): (
+        "the Library's own GET /reference/person-saves/signer route. Unlike "
+        "`bosun_registration.library_machine_verify` just above, nothing in "
+        "the code confines this call to one host: `agentctl kb audit` is an "
+        "ordinary subcommand with no check that refuses to run on a "
+        "sessions-only host. No caller today runs it anywhere but the "
+        "weekly kb-audit launchd job, which is not a forwarding host, so "
+        "the route is deliberately absent from the allowlist census — but "
+        "that is a fact about today's callers, not a guarantee the code "
+        "enforces. If it ever ran on a forwarding host, the unlisted route "
+        "fails closed and `fetch_signer_line` reports a failure, so the "
+        "audit reads unjudged/not-clean, never falsely clean"),
+    # --- the Library's own route, but a root-under-sudo-only call (CQ·714) -
+    ("lib/agent-platform/crew_scope.py", "_scope_request"): (
+        "the Library's own PUT/DELETE /registry/crews/{slug}/reference_scope "
+        "route, but ONLY from `agentctl crew-scope`, run as root under sudo, "
+        "with the root-owned scope credential at `crew_scope.SCOPE_TOKEN_"
+        "PATH` as its bearer — no agent process can read that credential and "
+        "no agent session can `sudo` to reach it, so the route is deliberately "
+        "absent from the allowlist census. That is a fact about how the "
+        "command is run, not something this code enforces beyond `bin/"
+        "agentctl`'s own `os.geteuid()` check"),
+    # --- the Library's own route, but a Bosun-server-only call (E5·2) ------
+    ("lib/agent-platform/issue_client.py", "merge_reconcile"): (
+        "the Library's own POST /items/{id}/merge-reconcile route "
+        "(library-protocol §6.9), but ONLY from bosun_merge_reconcile.py, "
+        "itself only ever called from bosun_registration.py's own mTLS "
+        "listener on the Keel's host — the same always-direct-network-"
+        "access posture library_machine_verify above has, never forwarded, "
+        "so deliberately absent from the allowlist census"),
 }
 
 _ENTRY_RE = re.compile(
     r'ForwardingRoute\(method:\s*"([A-Z]+)",\s*path:\s*"([^"]+)"\)')
+_ENTRY_WITH_DESTINATION_RE = re.compile(
+    r'ForwardingRoute\(method:\s*"([A-Z]+)",\s*path:\s*"([^"]+)"\),\s*destination:\s*\.(\w+)\)')
 
 
 def _swift_allowlist_routes() -> set[_Route]:
@@ -327,6 +416,17 @@ def _swift_allowlist_routes() -> set[_Route]:
     start = text.index("public static let entries")
     body = text[start:]
     return set(_ENTRY_RE.findall(body))
+
+
+def _swift_allowlist_entries() -> list[tuple[_Route, str]]:
+    """Every (route, destination) pair actually inside `ForwardingAllowlist.
+    entries`'s own array literal — the route-and-destination pairing
+    `test_every_route_is_destined_bosun_only_when_known_as_a_bosun_route`
+    needs and `_swift_allowlist_routes` above (route only) does not carry."""
+    text = ALLOWLIST_SWIFT.read_text()
+    start = text.index("public static let entries")
+    body = text[start:]
+    return [((m.group(1), m.group(2)), m.group(3)) for m in _ENTRY_WITH_DESTINATION_RE.finditer(body)]
 
 
 def test_the_swift_allowlist_has_every_known_route():
@@ -343,24 +443,30 @@ def test_the_swift_allowlist_has_every_known_route():
 def test_the_swift_allowlist_has_no_route_no_client_calls():
     """An entry no call site uses is a defect (E12-2 slice S5c task):
     it widens what a sessions-only host's forwarding socket will dial for
-    no client that needs it."""
+    no client that needs it. `KNOWN_BOSUN_ROUTES` is subtracted too — those
+    routes have no Python call site by construction (see that constant's
+    own comment), so they would otherwise always read as "extra"."""
     swift_routes = _swift_allowlist_routes()
-    extra = swift_routes - KNOWN_LIBRARY_ROUTES
+    extra = swift_routes - KNOWN_LIBRARY_ROUTES - KNOWN_BOSUN_ROUTES
     assert not extra, (
         f"these entries in {ALLOWLIST_SWIFT.relative_to(REPO)} match no known "
-        f"Python call site:\n  " + "\n  ".join(sorted(map(str, extra))))
+        f"Python call site or KNOWN_BOSUN_ROUTES entry:\n  "
+        + "\n  ".join(sorted(map(str, extra))))
 
 
-def test_every_known_route_destination_is_library():
-    """Every entry this slice adds is `.library` — see
-    `ForwardingAllowlist.swift`'s own doc comment for why there is no
-    `.bosun` entry yet."""
-    text = ALLOWLIST_SWIFT.read_text()
-    start = text.index("public static let entries")
-    body = text[start:text.index("\n    ]")]
-    assert ".bosun" not in body, (
-        "a .bosun-destined entry appeared; confirm bosun-server actually "
-        "serves that route before allowlisting it (see the doc comment)")
+def test_every_route_is_destined_bosun_only_when_known_as_a_bosun_route():
+    """Every entry is `.library` UNLESS it is one of `KNOWN_BOSUN_ROUTES`,
+    in which case it must be `.bosun` — replaces the slice-S5c-era "every
+    entry is .library" check now that one genuinely isn't (see
+    `ForwardingAllowlist.swift`'s own doc comment for why no OTHER `.bosun`
+    entry exists). Catches a `.bosun`-destined entry this file does not
+    already know about, which is exactly what the superseded check caught,
+    while allowing the one this slice adds on purpose."""
+    for route, destination in _swift_allowlist_entries():
+        expected = "bosun" if route in KNOWN_BOSUN_ROUTES else "library"
+        assert destination == expected, (
+            f"{route} is destined .{destination} in "
+            f"{ALLOWLIST_SWIFT.relative_to(REPO)}, expected .{expected}")
 
 
 # ---------------------------------------------------------------------------

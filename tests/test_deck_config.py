@@ -99,6 +99,21 @@ def test_the_reported_bug_a_file_with_no_sessions_block(DC):
     assert filled == ["sessions"]
 
 
+def test_a_seed_with_no_sessions_key_leaves_the_laptops_own_session_picks(DC):
+    """`co_style_render.render_deck_theme` no longer writes a `sessions` key
+    into the seed at all (CQ-695): a crew's Deck colour now comes from its
+    crews.d `theme` field instead. A seed missing the key entirely must
+    leave the laptop's own picks untouched, exactly as an absent key
+    always does."""
+    merged, filled = DC.merge(
+        {"sessions": {"widget": "rose"}},
+        {"appearance": "system", "railNames": {"widget": "Widget Co"}},
+    )
+    assert merged["sessions"] == {"widget": "rose"}
+    assert merged["appearance"] == "system"
+    assert "sessions" not in filled
+
+
 def test_merging_is_idempotent(DC):
     seed = {"sessions": {"deck": "gold"}, "appearance": "system"}
     once, _ = DC.merge({}, seed)

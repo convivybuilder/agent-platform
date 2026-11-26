@@ -69,7 +69,8 @@ _seed_repo() { # <path> <tool body>
     # required — projects.py reads the registry from an absolute path into
     # the live checkout, deliberately, so no deploy carries a copy.
     mkdir -p "$repo/bin" "$repo/lib/agent-platform" "$repo/lib/knowledge" \
-             "$repo/eval" "$repo/gateway" "$repo/tools/review-eval/variant-agents" \
+             "$repo/eval" "$repo/gateway" "$repo/gateway/providers" \
+             "$repo/tools/review-eval/variant-agents" \
              "$repo/tools/review-eval/pre828-agents" "$repo/tools/review-eval/post828-agents" \
              "$repo/tools/review-eval/fix832-agents"
     git -C "$repo" init -q
@@ -88,6 +89,13 @@ _seed_repo() { # <path> <tool body>
     # DEPLOY_PATHS now requires both to exist at the installed commit, or the
     # installer's preflight refuses before archiving anything.
     echo "model_list: []" > "$repo/gateway/config.yaml"
+    # gateway/render_config.py and gateway/providers (CQ·670 / E34) joined
+    # DEPLOY_PATHS alongside gateway/config.yaml: render_config.py merges the base
+    # config with whichever provider fragment is enabled, and
+    # lib/agent-platform/review_eval_spend.py's price reader reads the fragments the
+    # same way, so both need to exist at the installed commit too.
+    echo "# seed render_config.py" > "$repo/gateway/render_config.py"
+    echo "model_list: []" > "$repo/gateway/providers/synthetic-provider.yaml"
     printf '%s\n' "---" "model: sonnet" "---" "seed" \
         > "$repo/tools/review-eval/variant-agents/reviewer.md"
     # bin/review-eval's sonnet-pre828/sonnet-post828 arms (agent-platform#828)
@@ -153,6 +161,10 @@ assert_eq "0" "$(test -L "$H$DEPLOY/lib/agent-platform/helper.py" && echo 1 || e
 # now covers.
 assert_eq "1" "$(test -f "$H$DEPLOY/eval/kb-golden.example.jsonl" && echo 1 || echo 0)" \
     "the KB synthetic example golden set is deployed, not left behind in the checkout"
+assert_eq "1" "$(test -f "$H$DEPLOY/gateway/render_config.py" && echo 1 || echo 0)" \
+    "gateway/render_config.py is deployed alongside gateway/config.yaml (CQ·670)"
+assert_eq "1" "$(test -f "$H$DEPLOY/gateway/providers/synthetic-provider.yaml" && echo 1 || echo 0)" \
+    "gateway/providers fragments are deployed alongside gateway/config.yaml (CQ·670)"
 assert_eq "1" "$(test -x "$H$DEPLOY/venv/bin/python3" && echo 1 || echo 0)" \
     "a pinned interpreter is built inside the deploy area (rule 4)"
 

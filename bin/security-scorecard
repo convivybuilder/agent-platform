@@ -1,4 +1,4 @@
-#!/usr/bin/env python3.11
+#!/usr/bin/env python3
 """security-scorecard — per-PR security-review catch record for agent-generated PRs
 (ARCH-306; the "later phase" model-scorecard's PRODUCER_AGENTS note anticipated).
 
@@ -47,11 +47,16 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib" / "agent-platform"))
+
+import python_floor  # noqa: E402
+python_floor.ensure_floor("security-scorecard", __file__)
+
 import projects         # noqa: E402
 import review_protocol as RP  # noqa: E402
 import github_app as GA  # noqa: E402
+import signal_client     # noqa: E402
 
-import builder_root as BR
+import builder_root as BR  # noqa: E402
 RUNS_ROOT = BR.runs_root()
 SCORECARD_LEDGER = RUNS_ROOT / "scorecard" / "scorecard.jsonl"   # the agent-PR set (ARCH-107)
 LEDGER_PATH = RUNS_ROOT / "scorecard" / "security.jsonl"
@@ -117,8 +122,9 @@ def agent_prs(days: int) -> dict[str, dict[int, dict]]:
     for r in load_ledger(SCORECARD_LEDGER):
         pr = r.get("pr_number")
         repo = r.get("repo")
-        # `repo` reached this ledger row from a run's own meta.json, a file the
-        # dispatched run itself can write — refuse an owner-qualified forgery
+        # `repo` reached this ledger row from a run's own meta.json, a file any
+        # process running as the operator's user outside the run's own sandbox
+        # can write — refuse an owner-qualified forgery
         # here, at the same attribution-failure check `not pr or not repo`
         # already makes, rather than let it reach harvest_pr's gh query
         # (security-reviewer, PR #881 round 2).
@@ -367,7 +373,14 @@ def main() -> int:
     if not args.no_write and fresh:
         write_ledger(args.ledger, merged)
         REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
-        REPORT_PATH.write_text(json.dumps(report, separators=(",", ":")) + "\n")
+        text = json.dumps(report, separators=(",", ":")) + "\n"
+        REPORT_PATH.write_text(text)
+        # Archives record (E39, issue_01M6F1PQKEGVVHEF75FF40BF74): the disk
+        # write above stays the source of truth; this is the second,
+        # independent copy of the same bytes Orient reads through the
+        # Library once its own builder switches.
+        signal_client.post_report_snapshot("security-report", "security-scorecard", text,
+                                           report["generated_at"])
 
     if args.json:
         print(json.dumps(report, separators=(",", ":")))

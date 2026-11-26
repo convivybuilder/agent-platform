@@ -1,4 +1,4 @@
-#!/usr/bin/env python3.11
+#!/usr/bin/env python3
 """model-scorecard — per-(agent, model) success-vs-cost harvester (ARCH-107, Phase 1).
 
 A read-only harvester that joins each PR-producing run to its PR and resolves the
@@ -53,13 +53,18 @@ import math
 import re
 import subprocess
 import sys
-from collections import defaultdict
+import time
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from importlib.machinery import SourceFileLoader
 from itertools import zip_longest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib" / "agent-platform"))
+
+import python_floor  # noqa: E402
+python_floor.ensure_floor("model-scorecard", __file__)
+
 import telemetry as T  # noqa: E402
 import signal_client   # noqa: E402  (structured Reports signal, ARCH-353 Build 2c)
 import issue_client    # noqa: E402  (POST /ledger-entries, the Bosun's first ledger writer)
@@ -70,7 +75,7 @@ import projects         # noqa: E402
 import review_protocol as RP  # noqa: E402
 import github_app as GA  # noqa: E402
 
-import builder_root as BR
+import builder_root as BR  # noqa: E402
 RUNS_ROOT = BR.runs_root()
 LEDGER_PATH = RUNS_ROOT / "scorecard" / "scorecard.jsonl"
 JUDGE_PATH = RUNS_ROOT / "scorecard" / "judge.jsonl"
@@ -171,7 +176,9 @@ def is_producer_shaped(meta: dict) -> bool:
 
 def _validated_run_repo(meta: dict) -> str | None:
     """`meta["repo"]`, but only when `projects.registered_repo_github_slug`
-    accepts it — `meta.json` is a file the dispatched run itself can write, so
+    accepts it — `meta.json` is a file any process running as the operator's
+    user outside the run's own sandbox can write (a sandboxed dispatch's own
+    Bash is denied that write under the runs root), so
     an owner-qualified forgery there must not reach a `gh` query (security-
     reviewer, PR #881 round 2). A missing or unregistered-owner repo reads as
     None, the same attribution-failure value an absent `meta["repo"]` already
@@ -381,7 +388,8 @@ def report_to_ledger(rows: list[dict]) -> dict:
     this lane, read FRESH from the Library's OWN ledger** (`ledger.
     remaining_after_live`, fed by `ledger.read_live_ledger_state(run_id)` —
     CQ·446 round 2; never a cumulative figure cached on the run's own
-    meta.json, which is writable by the run being measured — security
+    meta.json, which any process running as the operator's user outside the
+    run's own sandbox can write (security
     review, PR #1018 round 1), BEFORE every check and the post itself — the
     same subtraction `ledger.post_run_ledger_entry` makes before its own
     at-finish post, so a run whose at-finish post failed outright (the only
@@ -411,8 +419,8 @@ def report_to_ledger(rows: list[dict]) -> dict:
     post_run_ledger_entry` makes on agentctl's side, so the two posters can't
     drift on what counts as "the same figure"; round 2, PR #1021: the
     decision reads `run_id`'s own refusal marker under the account's state
-    tree, never the run's meta.json, which a dispatched run can write for
-    its whole execution window): an identical (post-live-reduction)
+    tree, never the run's meta.json, which any process running as the
+    operator's user outside the run's own sandbox can write): an identical (post-live-reduction)
     `cost_usd` is skipped (status `"skip:refused-unchanged"`) rather than
     sent again, since it is the same figure the Library already refused for
     this run. A row whose cost has since been corrected (a different
@@ -813,6 +821,79 @@ def write_ledger(path: Path, rows: list[dict]) -> None:
     path.write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows))
 
 
+# --backfill deadline (CQ·638 post-merge, issue_01M6F1PCACWXP85WCQFCZP71MZ): the
+# Library's POST /signals rate gate is 120 signals per 60-second sliding window
+# per submitter (library#176; see signal_client.py's comment above
+# `_RETRY_AFTER_FALLBACK_SECONDS`, confirmed against the Library's own
+# tests/test_signal_rate_limit.py). The 2026-11-07 backfill posts 6,027
+# scorecard.jsonl rows + 63 judge.jsonl rows = 6,090 records; at the ceiling
+# that is at least (6090 / 120) * 60 ≈ 3,045s (~51 minutes) to post serially
+# with zero contention. 4 hours is generous headroom over that floor for
+# retry waits and a ledger that has grown since this was sized.
+_BACKFILL_DEADLINE_SECONDS = 4 * 60 * 60
+
+# Scheduled-run deadline (CQ·638 post-merge, issue_01M6F1PCACWXP85WCQFCZP71MZ):
+# the 07:30 MST daily run (launchd/com.convivy.model-scorecard.plist) harvests
+# the whole `--days` window (14 days, ~840 rows) and re-posts every one of
+# those rows every day, not just the day's new ones — a dedup no-op still
+# counts against the Library's 120-signals-per-60s-per-submitter gate (see the
+# comment above `_BACKFILL_DEADLINE_SECONDS`), so the window size, not the
+# day's actual new rows, is what sizes this. At the ceiling that is
+# (840 / 120) * 60 = 420s (7 minutes) to post serially with zero contention.
+# 20 minutes leaves roughly 3x headroom over that floor for retry waits and
+# contention from other scheduled jobs sharing the same agent-platform
+# submitter token. It bounds the scorecard-record post
+# (`post_scorecard_records`) and, when `--judge` runs, the judge-record post
+# (`post_judge_records`) that follows later in the same pass. The
+# `report_to_ledger` call runs between them (see `main`'s scheduled-run
+# branch) with no deadline of its own, and its
+# `issue_client.list_all_items()` item lookup is documented in
+# `issue_client.py` as unbounded for this caller. On a daily pass that, on
+# 2026-11-08, reached `write_ledger` and started posting at 07:33, three
+# minutes after the 07:30 start, the record posts stop by about 07:53,
+# leaving `report_to_ledger` the rest of the 30-minute gap before the weekly
+# run's Monday 08:00 start (launchd/com.convivy.model-scorecard-weekly.plist)
+# — but, with no deadline of its own, that post is not bounded to fit in it.
+# Shared by both scheduled posts in one pass (the scorecard rows and, when
+# `--judge` runs, the judge verdicts) the same way
+# `_BACKFILL_DEADLINE_SECONDS` is shared by backfill's two post calls.
+_SCHEDULED_DEADLINE_SECONDS = 20 * 60
+
+
+def post_scorecard_records(rows: list[dict], *, deadline: float | None = None) -> list[str]:
+    """Post each fresh scorecard row to the Archives as its own memory (CQ·638,
+    ARCH E39) — called only after `write_ledger` has already written the row
+    to disk, which stays the source of truth until Orient switches off it.
+    `record_dedup_key` (kind + the row's own content) makes a row re-resolved
+    unchanged on a later pass a no-op, and a row whose fields changed (a PR
+    merging) a new memory. Never raises: `signal_client.post_report_record`
+    is best-effort and logs its own failures.
+
+    `deadline` passes straight through to `post_report_record` — `main`'s
+    `--backfill` branch passes one for the whole run, and so does the
+    scheduled (non-`--backfill`) harvest path, sized by `_SCHEDULED_
+    DEADLINE_SECONDS` rather than `_BACKFILL_DEADLINE_SECONDS` — either way
+    a 429 waits out the Library's rate gate instead of being dropped.
+    Returns each row's post result, in order, so `--backfill` can count
+    outcomes; the scheduled caller discards it."""
+    return [signal_client.post_report_record(
+                "scorecard-record", "model-scorecard", row,
+                generated_at=row.get("date") or None, deadline=deadline)
+            for row in rows]
+
+
+def post_judge_records(rows: list[dict], *, deadline: float | None = None) -> list[str]:
+    """Post each newly-judged verdict to the Archives as its own memory
+    (CQ·638, ARCH E39) — the judge-record counterpart of
+    `post_scorecard_records`, called only after `write_ledger` has already
+    appended the verdict to `judge.jsonl`. `deadline` behaves exactly as it
+    does there."""
+    return [signal_client.post_report_record(
+                "judge-record", "model-scorecard", row,
+                generated_at=row.get("judged_at") or None, deadline=deadline)
+            for row in rows]
+
+
 def list_candidate_runs(days: int, *, include_close_loop: bool = False) -> list[dict]:
     """Load every non-close-loop run (any agent) started within the last `days`,
     each annotated with its pr_link (pr-link.json, or None). Ledger membership
@@ -1048,9 +1129,9 @@ def render_weekly_slack(ru: dict) -> dict:
 
 
 def _agg_key_order(kv: tuple) -> tuple:
-    """Sort key for an (agent, model) -> stats item. A PR without a `model:<id>`
-    label yields a None model (and a judge row may lack an agent); a bare
-    sorted() over those keys raises TypeError against a str beside a None."""
+    """Sort key for an (agent, model) -> stats item. A run whose meta.json
+    records no model yields a None model (and a judge row may lack an agent); a
+    bare sorted() over those keys raises TypeError against a str beside a None."""
     return tuple(part or "" for part in kv[0])
 
 
@@ -1275,8 +1356,14 @@ def _task_for_run(run_id: str) -> str:
 
 
 def judge_sample(rows: list[dict], judge_path: Path, *, sample: int, model: str,
-                 write: bool = True) -> list[dict]:
-    """Judge up to `sample` un-judged merged PRs; append verdicts to judge.jsonl."""
+                 write: bool = True, deadline: float | None = None) -> list[dict]:
+    """Judge up to `sample` un-judged merged PRs; append verdicts to judge.jsonl.
+
+    `deadline` passes straight through to `post_judge_records` — `main`
+    passes one for both its scheduled and `--backfill` callers (see
+    `post_scorecard_records`'s docstring); a caller that passes none (every
+    test in this file that calls `judge_sample` directly) keeps `post_signal`'s
+    own short, `_DELIVERY_ATTEMPTS`-bounded retry on a 429."""
     judged = load_ledger(judge_path)
     judged_ids = {j.get("run_id") for j in judged}
     now = datetime.now(timezone.utc)
@@ -1324,6 +1411,7 @@ def judge_sample(rows: list[dict], judge_path: Path, *, sample: int, model: str,
                   f"(${jr['judge_cost_usd']:.4f})", file=sys.stderr)
     if write and new_rows:
         write_ledger(judge_path, upsert_ledger(judged, new_rows))
+        post_judge_records(new_rows, deadline=deadline)
     return new_rows
 
 
@@ -1431,14 +1519,42 @@ def main(argv=None) -> int:
                    help=f"model for the judge (default {JUDGE_MODEL})")
     p.add_argument("--judge-report", action="store_true",
                    help="print the per-(agent, model) judge-score summary from judge.jsonl")
+    p.add_argument("--backfill", action="store_true",
+                   help="post every record already in scorecard.jsonl and judge.jsonl to the "
+                        "Archives (CQ·638), then exit — run once by hand after deploy, no "
+                        "harvest, no judge sample")
     args = p.parse_args(argv)
 
     ledger_path = Path(args.ledger)
+    judge_path = ledger_path.parent / "judge.jsonl"
+
+    if args.backfill:
+        scorecard_rows = load_ledger(ledger_path)
+        judge_rows = load_ledger(judge_path)
+        # One deadline for the whole run (see _BACKFILL_DEADLINE_SECONDS) so a
+        # 429 from the Library's rate gate waits out Retry-After and resends,
+        # rather than being dropped after a few posts (CQ·638 post-merge).
+        deadline = time.monotonic() + _BACKFILL_DEADLINE_SECONDS
+        results = (post_scorecard_records(scorecard_rows, deadline=deadline)
+                   + post_judge_records(judge_rows, deadline=deadline))
+        counts = Counter("error" if r.startswith("error") else r for r in results)
+        print(f"backfill: {counts['created']} created, {counts['duplicate']} duplicate, "
+              f"{counts['error']} failed, of {len(scorecard_rows)} scorecard-record and "
+              f"{len(judge_rows)} judge-record memories", file=sys.stderr)
+        return 1 if counts["error"] else 0
+
     fresh, skipped, finished = harvest(args.days)
     merged = upsert_ledger(load_ledger(ledger_path), fresh)
     ledger_report = None
+    # One deadline for this whole scheduled pass (see _SCHEDULED_DEADLINE_
+    # SECONDS), shared by the scorecard post below and, when --judge also
+    # runs this pass, the judge post — the same one-deadline-for-the-run
+    # shape --backfill uses, so a 429 waits out Retry-After and resends
+    # instead of being dropped (CQ·638 post-merge).
+    scheduled_deadline = time.monotonic() + _SCHEDULED_DEADLINE_SECONDS
     if not args.no_write:
         write_ledger(ledger_path, merged)
+        post_scorecard_records(fresh, deadline=scheduled_deadline)
         # Every finished run in the window, ledger member or not — a run
         # still in flight has no cost.json yet, so its row carries a $0.00
         # placeholder that must never be posted under dedup_key=run_id (see
@@ -1485,10 +1601,10 @@ def main(argv=None) -> int:
                 meta={"report": "model-scorecard", "week": ru["this_start"],
                       "window_days": ru["window_days"], "rows": rows},
                 dedup_key=f"scorecard:weekly:{ru['this_start']}")
-    judge_path = ledger_path.parent / "judge.jsonl"
     if args.judge:
         judge_sample(merged, judge_path, sample=args.judge_sample,
-                     model=args.judge_model, write=not args.no_write)
+                     model=args.judge_model, write=not args.no_write,
+                     deadline=scheduled_deadline)
     if args.judge_report:
         sys.stdout.write(render_judge_report(load_ledger(judge_path)))
     return 0

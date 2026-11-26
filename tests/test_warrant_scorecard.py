@@ -7,7 +7,17 @@ mis-parse or a wrong denominator would misstate the warrant axis. gh IO excluded
 """
 from __future__ import annotations
 
+import json
+
 import pytest
+
+from mint_token_lifecycle import RevocationLedger
+
+
+class _CreatedResp:
+    status = 201
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
 
 # --- _parse_revert -----------------------------------------------------------
 
@@ -179,8 +189,12 @@ def test_harvest_threads_the_minted_tokens_env_into_find_reverts(
     """Drives `harvest`'s real `GA.read_token_env` (only `GA.installed_app`
     and `GA.mint_token` are stubbed — `GA.gh_env` runs for real): the minted
     token lands in `GH_TOKEN`, and `GH_CONFIG_DIR` is an empty, throwaway
-    directory, on the one `gh` call `find_reverts` makes for the repo."""
-    from contextlib import contextmanager
+    directory, on the one `gh` call `find_reverts` makes for the repo.
+
+    The stubbed `mint_token` revokes its token the instant the `with` block
+    that yielded it exits; `fake_run` asserts the token it was handed is
+    still live, catching a `gh` call that ran after that block had already
+    closed (PR #1254's `publish_scan` shape)."""
     from pathlib import Path
 
     monkeypatch.setattr(warrant_scorecard, "merged_agent_prs",
@@ -191,20 +205,20 @@ def test_harvest_threads_the_minted_tokens_env_into_find_reverts(
         warrant_scorecard.GA, "installed_app",
         lambda: warrant_scorecard.GA.InstalledApp(app_id="1", key_path=Path("/dev/null"), slug=None))
 
-    @contextmanager
-    def fake_mint_token(repo_slug, verb, *, key_path, app_id,
-                        label="the install's GitHub App", opener=None):
+    ledger = RevocationLedger()
+
+    def _check(repo_slug, verb):
         assert repo_slug == "convivy/widget"
         assert verb == "read"
-        yield "ghs_minted_token"
-
-    monkeypatch.setattr(warrant_scorecard.GA, "mint_token", fake_mint_token)
+    monkeypatch.setattr(warrant_scorecard.GA, "mint_token",
+                        ledger.mint_token_stub(token="ghs_minted_token", check=_check))
 
     captured = []
 
     def fake_run(argv, **kwargs):
         env = kwargs.get("env")
         assert env["GH_TOKEN"] == "ghs_minted_token"
+        ledger.assert_live(env["GH_TOKEN"])
         config_dir = Path(env["GH_CONFIG_DIR"])
         assert config_dir.is_dir()
         assert list(config_dir.iterdir()) == []
@@ -248,3 +262,60 @@ def test_a_mint_failure_runs_no_gh_process_for_that_repo(
     err = capsys.readouterr().err
     assert "cannot mint a GitHub token for widget" in err
     assert "no App key configured" in err
+
+
+# --- main() records warrant-report.json in the Archives (E39, CQ·642) ------
+
+
+def _main_args(warrant_scorecard, monkeypatch, tmp_path, argv):
+    ws = warrant_scorecard
+    monkeypatch.setattr(ws, "harvest", lambda days: [])
+    monkeypatch.setattr(ws, "merged_agent_prs", lambda days: {})
+    monkeypatch.setattr(ws, "LEDGER_PATH", tmp_path / "warrant.jsonl")
+    monkeypatch.setattr(ws, "REPORT_PATH", tmp_path / "warrant-report.json")
+    monkeypatch.setattr(ws.sys, "argv", argv)
+    return ws
+
+
+def test_main_posts_the_warrant_report_to_the_archives(warrant_scorecard, monkeypatch, tmp_path):
+    ws = _main_args(warrant_scorecard, monkeypatch, tmp_path, ["warrant-scorecard"])
+    monkeypatch.setenv(ws.signal_client.TOKEN_ENV, "t")
+
+    seen = {}
+
+    def fake_urlopen(req, timeout=None):
+        seen["body"] = json.loads(req.data)
+        return _CreatedResp()
+
+    monkeypatch.setattr(ws.signal_client.urllib.request, "urlopen", fake_urlopen)
+
+    assert ws.main() == 0
+    on_disk = (tmp_path / "warrant-report.json").read_text()
+    body = seen["body"]
+    assert body["kind"] == "warrant-report"
+    assert body["product"] == "platform"
+    assert body["stream"] == "warrant-scorecard"
+    assert body["content"] == on_disk
+    assert body["meta"]["job"] == "warrant-scorecard"
+    assert body["meta"]["generated_at"] == json.loads(on_disk)["generated_at"]
+
+
+def test_no_write_mode_posts_nothing(warrant_scorecard, monkeypatch, tmp_path):
+    """`--no-write` produced no report, so nothing is recorded either."""
+    ws = _main_args(warrant_scorecard, monkeypatch, tmp_path,
+                    ["warrant-scorecard", "--no-write"])
+    posted = []
+    monkeypatch.setattr(ws.signal_client, "post_report_snapshot",
+                        lambda *a, **k: posted.append(a) or "created")
+
+    assert ws.main() == 0
+    assert posted == []
+    assert not (tmp_path / "warrant-report.json").exists()
+
+
+def test_report_file_still_written_when_the_post_fails(warrant_scorecard, monkeypatch, tmp_path):
+    ws = _main_args(warrant_scorecard, monkeypatch, tmp_path, ["warrant-scorecard"])
+    monkeypatch.setattr(ws.signal_client, "post_report_snapshot", lambda *a, **k: "error:boom")
+
+    assert ws.main() == 0
+    assert (tmp_path / "warrant-report.json").exists()

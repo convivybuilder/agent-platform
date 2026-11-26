@@ -13,14 +13,17 @@ counts an APPROVE only when its `reviewed-commit` equals the PR's current head.
 That is what makes a stale review or a coder's "merge anyway" claim
 unmergeable by construction.
 
-Authenticity (ARCH-193): because every agentctl run is dispatched
-`bypassPermissions`, the per-agent `tools:` scoping is not actually enforced — any
-agent can post a `gh pr comment` with a hand-written APPROVE stamp. So the gate
-also `authenticate()`s each stamp: its `run-id` must resolve to a dispatch run
-whose meta.json independently records a review-class agent, the same repo, and the
-same pinned reviewed-commit. A worker forging a stamp fails because its own run is
-not a review-class run, and a real reviewer's run-id replayed onto a newer head
-fails the commit-binding check.
+Authenticity (ARCH-193): a build-class agent's tool policy is unenforced
+(`tool_policy.resolve`'s own honest state — deny-list only), and `dontAsk`
+auto-approves anything that deny-list doesn't name, so any agent can still reach
+the PR thread through `gh api .../issues/N/comments` or a raw shell-escape, even
+though `gh pr comment` itself is denied (`bin/agentctl`'s `_PR_REVIEW_DENY`
+comment names this residual gap) — and so can post a hand-written APPROVE stamp.
+So the gate also `authenticate()`s each stamp: its `run-id` must resolve to a
+dispatch run whose meta.json independently records a review-class agent, the same
+repo, and the same pinned reviewed-commit. A worker forging a stamp fails because
+its own run is not a review-class run, and a real reviewer's run-id replayed onto
+a newer head fails the commit-binding check.
 
 The posted record (CQ·399): `review-post` writes the verdict and PR it posted into
 the run's meta.json. A stamp edited to another verdict, or copied onto another PR,
@@ -85,6 +88,13 @@ class ReviewStamp:
     # a comment cannot name it. Empty when the stamp has no authenticated run or the run pins
     # no sha. The merge gate reads a stamp's head from this pin, not from `reviewed_commit`.
     pinned_sha: str = ""
+    # When this stamp's PR comment was created, set by `bin/agentctl`'s `_authenticated_stamps`
+    # from GitHub's own `createdAt` on that comment — not parsed from the comment body, so a
+    # comment cannot forge it, the same reasoning as `pinned_sha` above. Empty for a stamp whose
+    # comment carried no `createdAt` (a test fixture predating this field). `_review_status_decision`
+    # reads this to tell a stamp posted before the PR's base branch was last retargeted (stale)
+    # from one posted after (current) — PR #1245 round 1, security-reviewer finding.
+    posted_at: str = ""
 
 
 def render_header(*, pr: str, repo: str, reviewed_commit: str, verdict: str,
@@ -595,11 +605,14 @@ def authenticate_run(stamp: ReviewStamp, facts: RunFacts, *,
     provably originates from a real review-class run, or return a human-readable
     reason it can't be trusted.
 
-    Every agentctl run is dispatched `bypassPermissions`, so the `tools:` scoping
-    is not enforced and *any* agent — a coder included — physically can post a
-    `gh pr comment` carrying a hand-written APPROVE stamp. The merge gate must
-    therefore not trust the stamp's self-declared `agent`; it confirms the stamp's
-    `run-id` resolves to a dispatch run whose meta.json independently records a
+    A build-class agent's tool policy is unenforced (deny-list only) and `dontAsk`
+    auto-approves anything that deny-list doesn't name, so *any* agent — a coder
+    included — physically can still post a hand-written APPROVE stamp through
+    `gh api .../issues/N/comments` or a raw shell-escape, even though `gh pr
+    comment` itself is denied (`bin/agentctl`'s `_PR_REVIEW_DENY` names this
+    residual gap). The merge gate must therefore not trust the stamp's self-declared
+    `agent`; it confirms the stamp's `run-id` resolves to a dispatch run whose
+    meta.json independently records a
     review-class agent, the same repo, and (when pinned) the same reviewed commit.
 
     "INDEPENDENTLY" HAS A NARROWER MEANING THAN IT SOUNDS: meta.json is

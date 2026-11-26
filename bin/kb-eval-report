@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""kb-eval-report — runs kb-eval and records the evaluation in the Archives
+(platform/decisions/0084, CQ·645).
+
+Orient's own `com.convivy.kb-observability` job (its `kb_build.py`) runs
+agent-platform's `bin/kb-eval` and writes the dashboard JSON `/kb` reads.
+Under the witnessing rule the Keel observes the knowledge base, so a Bosun
+job runs the same evaluation and posts it to the Library — a second,
+independent record of what `/kb` is showing, read back under the Bosun's
+own credential rather than Orient's.
+
+This script does not score anything itself: it runs the real `bin/kb-eval`
+(the sibling script, same tree) exactly as it is invoked today, so the
+scoring logic lives in exactly one place. The disk write `bin/kb-eval`
+already does — `agent-runs/scorecard/kb-eval.json`, resolved through
+`builder_root` the same way every other Bosun report's own path is — is
+left untouched; this is the second, independent copy of those same bytes
+that the Library's `GET /signals` can read back, matching the pattern
+`velocity-report` and `agent-cost-report` already use for their own
+snapshots.
+
+Best-effort posting, never raising: a Library outage must not make this
+script report a worse failure than kb-eval's own disk write already would.
+A failure to RUN kb-eval itself (the thing the dashboard reads) is the real
+failure here, so that still exits non-zero.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "lib" / "agent-platform"))
+
+import python_floor  # noqa: E402
+python_floor.ensure_floor("kb-eval-report", __file__)
+
+KB_EVAL = REPO / "bin" / "kb-eval"
+import builder_root as BR  # noqa: E402
+import signal_client  # noqa: E402
+
+OUT_DEFAULT = BR.runs_root() / "scorecard" / "kb-eval.json"
+
+
+def run_kb_eval(out_path: Path) -> subprocess.CompletedProcess:
+    """Run the sibling `bin/kb-eval` with the same interpreter this process is
+    running under, writing its dashboard JSON to `out_path`. Never raises —
+    the caller reads `returncode`."""
+    return subprocess.run(
+        [sys.executable, str(KB_EVAL), "--out", str(out_path)],
+        capture_output=True, text=True,
+    )
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(
+        description="Run kb-eval and record the evaluation in the Archives.")
+    ap.add_argument("--out", default=str(OUT_DEFAULT),
+                     help="kb-eval's own dashboard JSON path (default: "
+                          "agent-runs/scorecard/kb-eval.json)")
+    args = ap.parse_args(argv)
+    out_path = Path(args.out)
+
+    result = run_kb_eval(out_path)
+    sys.stdout.write(result.stdout)
+    sys.stderr.write(result.stderr)
+    if result.returncode != 0:
+        print(f"kb-eval-report: kb-eval exited {result.returncode}; not posting",
+              file=sys.stderr)
+        return result.returncode
+
+    try:
+        report_text = out_path.read_text()
+    except OSError as e:
+        print(f"kb-eval-report: cannot read {out_path}: {e}", file=sys.stderr)
+        return 1
+
+    try:
+        generated_at = json.loads(report_text).get("generated") or ""
+    except json.JSONDecodeError:
+        generated_at = ""
+    if not generated_at:
+        generated_at = datetime.now(timezone.utc).isoformat()
+
+    signal_client.post_report_snapshot("kb-eval", "kb-eval-report", report_text,
+                                       generated_at)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

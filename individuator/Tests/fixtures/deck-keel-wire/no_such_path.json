@@ -1,0 +1,8 @@
+{
+  "ok": false,
+  "error": {
+    "kind": "no_such_path",
+    "message": "no file at that path",
+    "detail": {}
+  }
+}

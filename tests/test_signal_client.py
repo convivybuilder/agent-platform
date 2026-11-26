@@ -176,7 +176,7 @@ def test_post_signal_created(monkeypatch):
 
     monkeypatch.setattr(sc.urllib.request, "urlopen", fake_urlopen)
     assert sc.post_signal({"source": "slack", "kind": "notification"}, tok="t") == "created"
-    assert captured["url"].endswith("/api/signals")
+    assert captured["url"].endswith("/signals")
     assert captured["auth"] == "Bearer t"
 
 
@@ -325,6 +325,25 @@ def test_post_structured_carries_produced_at_only_when_given(monkeypatch):
 
 
 # --- delivery retries: only what can be sent twice without a second row --------
+
+
+def _patch_post_signal_sleep(monkeypatch, fn):
+    """`post_signal`'s `sleep=time.sleep` default is bound to that function
+    object once, at module-load time — a later `monkeypatch.setattr(sc.time,
+    "sleep", ...)` changes the module's attribute, not the already-captured
+    default, so a caller that never passes its own `sleep=` (every caller of
+    `post_report_snapshot`, which forwards none) keeps calling the REAL
+    `time.sleep` no matter what the `time` module's attribute is reset to —
+    this is why `test_post_report_snapshot_with_a_deadline_waits_out_retry_
+    after_then_succeeds` really slept 3 wall-clock seconds the first time it
+    was written against `sc.time.sleep`. Patching `time.sleep` at the module
+    level to fix that would also repoint every OTHER caller already running
+    in the same process onto `fn`, `subprocess`'s own wait loop included (see
+    tests/test_agentctl.py's `_hold_sleep` comment for the outage that caused
+    on PR #716). This patches only the one default `post_signal` itself
+    would use, restored by `monkeypatch` like any other attribute."""
+    monkeypatch.setattr(sc.post_signal, "__kwdefaults__",
+                        {**sc.post_signal.__kwdefaults__, "sleep": fn})
 
 
 def _sequence(monkeypatch, results):
@@ -621,6 +640,194 @@ def test_post_structured_with_no_tok_leaves_post_signal_to_fall_back(monkeypatch
     assert seen["tok"] is None
 
 
+# --- post_report_snapshot: a whole report, recorded once per run (E39) --------
+
+
+def test_post_report_snapshot_shape(monkeypatch):
+    """The payload the Archives record carries: `content` is the whole report
+    text (the field `post_structured` never sends), `kind`/`product`/`stream`
+    match the contract, and both metadata fields plus `produced_at` carry the
+    generation time."""
+    sent = []
+    monkeypatch.setattr(sc, "post_signal", lambda payload, **k: sent.append(payload) or "created")
+    result = sc.post_report_snapshot("cost-report", "agent-cost-report", '{"total": 1.0}',
+                                     "2026-11-06T00:15:00Z")
+    assert result == "created"
+    payload = sent[0]
+    assert payload["kind"] == "cost-report"
+    assert payload["product"] == "platform"
+    assert payload["stream"] == "agent-cost-report"
+    assert payload["content"] == '{"total": 1.0}'
+    assert payload["meta"] == {"generated_at": "2026-11-06T00:15:00Z", "job": "agent-cost-report"}
+    assert payload["produced_at"] == "2026-11-06T00:15:00Z"
+    assert "dedup_key" not in payload
+
+
+def test_post_report_snapshot_sends_dedup_key_only_when_given(monkeypatch):
+    sent = []
+    monkeypatch.setattr(sc, "post_signal", lambda payload, **k: sent.append(payload) or "created")
+    sc.post_report_snapshot("activity-outcomes", "agent-activity-report", "{}",
+                            "2026-11-06T00:15:00Z", dedup_key="outcome-123")
+    sc.post_report_snapshot("activity-outcomes", "agent-activity-report", "{}",
+                            "2026-11-06T00:15:00Z")
+    assert sent[0]["dedup_key"] == "outcome-123"
+    assert "dedup_key" not in sent[1]
+
+
+def test_post_report_snapshot_over_the_cap_posts_nothing_and_returns_a_distinct_result(
+        monkeypatch, capsys):
+    """A report over the Library's 20,000,000-byte MAX_BLOB_BYTES is refused
+    here, never truncated — and `post_signal` must never even be called."""
+    called = []
+    monkeypatch.setattr(sc, "post_signal", lambda payload, **k: called.append(payload) or "created")
+    oversized = "x" * (sc._MAX_REPORT_BYTES + 1)
+    result = sc.post_report_snapshot("activity-outcomes", "agent-activity-report", oversized,
+                                     "2026-11-06T00:15:00Z")
+    assert called == []
+    assert result == "error:too_large"
+    err = capsys.readouterr().err
+    assert "activity-outcomes" in err and "agent-activity-report" in err
+    assert str(sc._MAX_REPORT_BYTES) in err
+
+
+def test_post_report_snapshot_a_server_error_returns_an_error_and_does_not_raise(monkeypatch):
+    """A 500 — never raised, surfaced as an 'error:' result like
+    `post_structured`'s own contract."""
+    def fake_urlopen(req, timeout=None):
+        raise sc.urllib.error.HTTPError(req.full_url, 500, "Internal Server Error", {}, None)
+
+    monkeypatch.setattr(sc, "token", lambda: "t")
+    monkeypatch.setattr(sc.urllib.request, "urlopen", fake_urlopen)
+    result = sc.post_report_snapshot("cost-report", "agent-cost-report", "{}",
+                                     "2026-11-06T00:15:00Z")
+    assert result == "error:500"
+
+
+def test_post_report_snapshot_meta_merges_into_the_generated_pair(monkeypatch):
+    """`meta`'s keys join `{generated_at, job}` on the wire — a caller recording
+    more than one memory of a kind per run (CQ·640's per-session worker tree)
+    relies on getting both its own fields AND the two every call gets for
+    free, not one or the other."""
+    captured = {}
+
+    class _Resp:
+        status = 201
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    def fake_urlopen(req, timeout=None):
+        captured["body"] = json.loads(req.data)
+        return _Resp()
+
+    monkeypatch.setattr(sc, "token", lambda: "t")
+    monkeypatch.setattr(sc.urllib.request, "urlopen", fake_urlopen)
+    sc.post_report_snapshot("activity-session-tree", "agent-activity-report", "[]",
+                            "2026-11-06T00:15:00Z",
+                            meta={"session_id": "sess-acme-1", "tree_sha256": "deadbeef"})
+    assert captured["body"]["meta"] == {
+        "generated_at": "2026-11-06T00:15:00Z",
+        "job": "agent-activity-report",
+        "session_id": "sess-acme-1",
+        "tree_sha256": "deadbeef",
+    }
+
+
+def test_post_report_snapshot_with_a_deadline_waits_out_retry_after_then_succeeds(monkeypatch):
+    """Through the real `post_signal`/`_post_once`, not a mock of `post_signal`
+    — the same 429 wait-and-resend path `post_signal`'s own tests cover,
+    reached here through `post_report_snapshot`'s `deadline`."""
+    calls = []
+
+    class _Resp:
+        status = 201
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    def fake_urlopen(req, timeout=None):
+        calls.append(json.loads(req.data))
+        if len(calls) == 1:
+            raise sc.urllib.error.HTTPError(req.full_url, 429, "Too Many Requests",
+                                            {"Retry-After": "3"}, None)
+        return _Resp()
+
+    monkeypatch.setattr(sc, "token", lambda: "t")
+    monkeypatch.setattr(sc.urllib.request, "urlopen", fake_urlopen)
+    slept = []
+    _patch_post_signal_sleep(monkeypatch, slept.append)
+    result = sc.post_report_snapshot("activity-session-tree", "agent-activity-report", "[]",
+                                     "2026-11-06T00:15:00Z",
+                                     deadline=sc.time.monotonic() + 600)
+    assert result == "created"
+    assert len(calls) == 2
+    assert slept == [3.0]
+
+
+def test_post_report_snapshot_with_a_deadline_returns_an_error_once_it_passes(monkeypatch):
+    """A 429 still unresolved when `deadline` is reached comes back as
+    'error:429' — a reported failure, never raised and never silently
+    dropped."""
+    calls = []
+
+    def fake_urlopen(req, timeout=None):
+        calls.append(req)
+        raise sc.urllib.error.HTTPError(req.full_url, 429, "Too Many Requests",
+                                        {"Retry-After": "2"}, None)
+
+    monkeypatch.setattr(sc, "token", lambda: "t")
+    monkeypatch.setattr(sc.urllib.request, "urlopen", fake_urlopen)
+    # deadline=3.0, a 2s wait from "now"=2.0 would land at 4.0 — past it.
+    monkeypatch.setattr(sc.time, "monotonic", lambda: 2.0)
+    slept = []
+    _patch_post_signal_sleep(monkeypatch, slept.append)
+    result = sc.post_report_snapshot("activity-session-tree", "agent-activity-report", "[]",
+                                     "2026-11-06T00:15:00Z", deadline=3.0)
+    assert result == "error:429"
+    assert len(calls) == 1
+    assert slept == []
+
+
+def test_post_report_snapshot_with_neither_meta_nor_deadline_is_unchanged(monkeypatch):
+    """No `meta`, no `deadline`: the payload carries only the free
+    `{generated_at, job}` pair, and a 503 is retried inside the ordinary
+    `_DELIVERY_ATTEMPTS` jittered backoff — `post_report_snapshot`'s
+    pre-CQ·640 behaviour, unaffected by adding the two parameters."""
+    calls = []
+
+    class _Resp:
+        status = 201
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    def fake_urlopen(req, timeout=None):
+        calls.append(json.loads(req.data))
+        if len(calls) < 2:
+            raise sc.urllib.error.HTTPError(req.full_url, 503, "Busy", {}, None)
+        return _Resp()
+
+    monkeypatch.setattr(sc, "token", lambda: "t")
+    monkeypatch.setattr(sc.urllib.request, "urlopen", fake_urlopen)
+    slept = []
+    _patch_post_signal_sleep(monkeypatch, slept.append)
+    result = sc.post_report_snapshot("cost-report", "agent-cost-report", "{}",
+                                     "2026-11-06T00:15:00Z", dedup_key="dk-1")
+    assert result == "created"
+    assert len(calls) == 2
+    assert calls[0]["meta"] == {"generated_at": "2026-11-06T00:15:00Z",
+                                "job": "agent-cost-report"}
+    assert slept  # the ordinary jittered backoff, not a Retry-After wait
+
+
+def test_post_report_snapshot_reuses_post_signal_with_its_delivery_attempts(monkeypatch):
+    """Reuses `post_signal`'s own delivery attempts rather than a second POST
+    implementation — the same `_DELIVERY_ATTEMPTS`/`_DELIVERY_TIMEOUT` budget
+    `post_structured` uses."""
+    seen = {}
+    monkeypatch.setattr(sc, "post_signal", lambda payload, **kw: seen.update(kw) or "created")
+    sc.post_report_snapshot("cost-report", "agent-cost-report", "{}", "2026-11-06T00:15:00Z")
+    assert seen["attempts"] == sc._DELIVERY_ATTEMPTS
+    assert seen["timeout"] == sc._DELIVERY_TIMEOUT
+
+
 def test_post_structured_tok_reaches_the_authorization_header_over_the_shared_token(monkeypatch):
     """End to end through the real `post_signal`/`_post_once`: a caller's own
     `tok=` must reach the wire, not the shared token `sc.token()` would
@@ -640,3 +847,118 @@ def test_post_structured_tok_reaches_the_authorization_header_over_the_shared_to
     monkeypatch.setattr(sc.urllib.request, "urlopen", fake_urlopen)
     sc.post_structured("pr_state", "pr-state", "b", tok="own-token")
     assert seen["auth"] == "Bearer own-token"
+
+
+# --- canonical_json / record_dedup_key / post_report_record: one memory per --
+# accumulating-report record (CQ·638, ARCH E39) --------------------------------
+
+
+def test_canonical_json_is_sorted_and_whitespace_free():
+    assert sc.canonical_json({"b": 1, "a": 2}) == '{"a":2,"b":1}'
+
+
+def test_record_dedup_key_is_the_kind_plus_a_sha256_of_the_canonical_json():
+    record = {"run_id": "run-1", "cost_usd": 0.5}
+    expected_digest = hashlib.sha256(sc.canonical_json(record).encode("utf-8")).hexdigest()
+    assert sc.record_dedup_key("scorecard-record", record) == f"scorecard-record:{expected_digest}"
+
+
+def test_record_dedup_key_is_stable_regardless_of_key_order():
+    a = {"run_id": "run-1", "cost_usd": 0.5}
+    b = {"cost_usd": 0.5, "run_id": "run-1"}
+    assert sc.record_dedup_key("scorecard-record", a) == sc.record_dedup_key("scorecard-record", b)
+
+
+def test_record_dedup_key_differs_by_kind_for_the_same_record():
+    record = {"run_id": "run-1"}
+    assert (sc.record_dedup_key("scorecard-record", record)
+            != sc.record_dedup_key("judge-record", record))
+
+
+def test_record_dedup_key_differs_when_the_record_changes():
+    assert (sc.record_dedup_key("scorecard-record", {"run_id": "run-1", "merged": None})
+            != sc.record_dedup_key("scorecard-record", {"run_id": "run-1", "merged": True}))
+
+
+def test_post_report_record_shape(monkeypatch):
+    """The payload one record's memory carries: `kind`/`product`/`stream`
+    match the contract, `content` is the record's own canonical JSON, `meta`
+    carries `job` and `generated_at`, and `dedup_key` is `record_dedup_key`."""
+    sent = []
+    monkeypatch.setattr(sc, "post_signal", lambda payload, **k: sent.append(payload) or "created")
+    record = {"run_id": "run-42", "agent": "widget-coder", "model": "claude-sonnet-5"}
+    result = sc.post_report_record("scorecard-record", "model-scorecard", record,
+                                   generated_at="2026-11-05")
+    assert result == "created"
+    payload = sent[0]
+    assert payload["kind"] == "scorecard-record"
+    assert payload["product"] == "platform"
+    assert payload["stream"] == "model-scorecard"
+    assert payload["content"] == sc.canonical_json(record)
+    assert payload["meta"] == {"job": "model-scorecard", "generated_at": "2026-11-05"}
+    assert payload["dedup_key"] == sc.record_dedup_key("scorecard-record", record)
+
+
+def test_post_report_record_omits_generated_at_from_meta_when_the_record_has_none(monkeypatch):
+    sent = []
+    monkeypatch.setattr(sc, "post_signal", lambda payload, **k: sent.append(payload) or "created")
+    sc.post_report_record("judge-record", "model-scorecard", {"run_id": "run-1"})
+    assert sent[0]["meta"] == {"job": "model-scorecard"}
+
+
+def test_post_report_record_posting_the_same_record_twice_sends_the_same_dedup_key(monkeypatch):
+    sent = []
+    monkeypatch.setattr(sc, "post_signal", lambda payload, **k: sent.append(payload) or "created")
+    record = {"run_id": "run-1", "cost_usd": 1.0}
+    sc.post_report_record("scorecard-record", "model-scorecard", record, generated_at="2026-11-05")
+    sc.post_report_record("scorecard-record", "model-scorecard", record, generated_at="2026-11-05")
+    assert sent[0]["dedup_key"] == sent[1]["dedup_key"]
+
+
+def test_post_report_record_a_server_error_returns_an_error_and_does_not_raise(monkeypatch):
+    def fake_urlopen(req, timeout=None):
+        raise sc.urllib.error.HTTPError(req.full_url, 500, "Internal Server Error", {}, None)
+
+    monkeypatch.setattr(sc, "token", lambda: "t")
+    monkeypatch.setattr(sc.urllib.request, "urlopen", fake_urlopen)
+    result = sc.post_report_record("scorecard-record", "model-scorecard", {"run_id": "run-1"})
+    assert result == "error:500"
+
+
+def test_post_report_record_a_failed_post_logs_the_dedup_key_and_the_reason(monkeypatch, capsys):
+    monkeypatch.setattr(sc, "post_signal", lambda payload, **k: "error:503")
+    record = {"run_id": "run-1"}
+    sc.post_report_record("scorecard-record", "model-scorecard", record)
+    err = capsys.readouterr().err
+    assert sc.record_dedup_key("scorecard-record", record) in err
+    assert "error:503" in err
+
+
+def test_post_report_record_reuses_post_signal_with_its_delivery_attempts(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(sc, "post_signal", lambda payload, **kw: seen.update(kw) or "created")
+    sc.post_report_record("scorecard-record", "model-scorecard", {"run_id": "run-1"})
+    assert seen["attempts"] == sc._DELIVERY_ATTEMPTS
+    assert seen["timeout"] == sc._DELIVERY_TIMEOUT
+
+
+def test_post_report_record_forwards_deadline_to_post_signal(monkeypatch):
+    """`bin/model-scorecard --backfill` passes a `time.monotonic()` deadline
+    for the whole run so a 429 waits out the Library's rate gate instead of
+    being dropped. Fails against the unfixed code: `post_report_record` takes
+    no `deadline` keyword, so this raises TypeError."""
+    seen = {}
+    monkeypatch.setattr(sc, "post_signal", lambda payload, **kw: seen.update(kw) or "created")
+    sc.post_report_record("scorecard-record", "model-scorecard", {"run_id": "run-1"},
+                          deadline=99.0)
+    assert seen["deadline"] == 99.0
+
+
+def test_post_report_record_defaults_deadline_to_none(monkeypatch):
+    """Every caller except `--backfill` passes no `deadline` — `post_signal`
+    must still see it explicitly as None, not merely absent, so a caller
+    reading `post_signal`'s own kwargs sees the same contract either way."""
+    seen = {}
+    monkeypatch.setattr(sc, "post_signal", lambda payload, **kw: seen.update(kw) or "created")
+    sc.post_report_record("scorecard-record", "model-scorecard", {"run_id": "run-1"})
+    assert seen["deadline"] is None

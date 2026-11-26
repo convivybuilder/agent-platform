@@ -35,6 +35,48 @@ model_list:
     assert "gpt5" not in prices
 
 
+def test_load_gateway_prices_also_reads_sibling_provider_fragments(tmp_path):
+    """gateway/config.yaml now defines Anthropic and OpenAI model groups only
+    (CQ·670 / E34); every other provider's pricing lives in its own
+    gateway/providers/<name>.yaml fragment, a sibling of config_path's
+    directory. The harness must still find it there, regardless of which
+    provider any one install has enabled — it prices whatever model a replay
+    names."""
+    config = tmp_path / "config.yaml"
+    config.write_text("""
+model_list:
+  - model_name: gpt5
+    litellm_params:
+      model: openai/gpt-5
+""")
+    providers_dir = tmp_path / "providers"
+    providers_dir.mkdir()
+    (providers_dir / "deepseek.yaml").write_text("""
+model_list:
+  - model_name: deepseek
+    litellm_params:
+      model: deepseek/deepseek-flash
+    model_info:
+      input_cost_per_token: 0.0000003
+      cache_read_input_token_cost: 0.000000006
+      output_cost_per_token: 0.0000012
+""")
+    prices = RES.load_gateway_prices(config)
+    assert prices["deepseek"] == {"in": 0.0000003, "cache_read": 0.000000006,
+                                  "out": 0.0000012}
+
+
+def test_load_gateway_prices_with_no_providers_dir_reads_only_the_base(tmp_path):
+    config = tmp_path / "config.yaml"
+    config.write_text("""
+model_list:
+  - model_name: gpt5
+    litellm_params:
+      model: openai/gpt-5
+""")
+    assert RES.load_gateway_prices(config) == {}
+
+
 def test_estimate_cost_prices_every_token_as_a_cache_miss_by_default():
     # prices are dollars PER TOKEN, matching the real gateway's model_info rates
     prices = {"in": 1e-6, "cache_read": 1e-7, "out": 2e-6}

@@ -1,12 +1,13 @@
-#!/usr/bin/env python3.11
+#!/usr/bin/env python3
 """metric-alerts — threshold alerts on the cost/quality + code-health metrics (ARCH-112).
 
 Reads the same data the two convivy-orient dashboards surface — the scorecard
-ledgers (cost/quality) and the code-health snapshot (`health.json`) — evaluates a
-small set of thresholds, and posts breaches to Slack. **Edge-triggered**: a breach
-posts once when it starts (and a brief "recovered" when it clears), tracked in a
-state file, so a sustained problem doesn't re-alert every day. Alert-on-change, not
-a daily digest (the digests already exist).
+ledgers (cost/quality) and the code-health report Orient records as a memory in
+the Library's Archives — evaluates a small set of thresholds, and posts breaches
+to Slack. **Edge-triggered**: a breach posts once when it starts (and a brief
+"recovered" when it clears), tracked in a state file, so a sustained problem
+doesn't re-alert every day. Alert-on-change, not a daily digest (the digests
+already exist).
 
 Routing:
   code-health breaches  → #alerts-code-health
@@ -21,17 +22,24 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib" / "agent-platform"))
-import signal_client
-import projects
 
-import builder_root as BR
+import python_floor  # noqa: E402
+python_floor.ensure_floor("metric-alerts", __file__)
+
+import signal_client  # noqa: E402
+import vault_plane  # noqa: E402
+import projects  # noqa: E402
+
+import builder_root as BR  # noqa: E402
 SCORECARD_DIR = BR.runs_root() / "scorecard"
-HEALTH_SNAPSHOT = SCORECARD_DIR / "health.json"
 SCORECARD = SCORECARD_DIR / "scorecard.jsonl"
 # Own-coverage products (ARCH-358) are too telemetry-thin for the
 # shared SCORECARD pipeline and carry their own per-product scorecard file,
@@ -43,6 +51,11 @@ OWN_COVERAGE_LEDGERS = [SCORECARD_DIR / f"{slug}.jsonl" for slug in projects.own
                         if projects.valid_name(slug)]
 KB_EVAL = SCORECARD_DIR / "kb-eval.json"
 STATE = SCORECARD_DIR / "alert-state.json"
+
+# The code-health report's memory, in the Library's Archives (CQ·656): Orient
+# records one memory per job run, newest current, of this kind and product.
+HEALTH_KIND = "code-health-report"
+HEALTH_PRODUCT = "convivy-orient"
 
 CH_HEALTH = "alerts-code-health"
 CH_COST = "alerts-agent-cost-perf"
@@ -377,11 +390,59 @@ def _own_drain_rows() -> list[dict]:
     return rows
 
 
-def load_health(path: Path = HEALTH_SNAPSHOT) -> list[dict]:
-    try:
-        return json.loads(path.read_text()).get("repos", [])
-    except (OSError, json.JSONDecodeError):
+def load_health() -> list[dict]:
+    """The newest code-health report's repos, read from the Library's Archives
+    (CQ·656) — `GET /api/signals` filtered by `kind`/`product`, newest first,
+    then that signal's `GET /signals/{id}/blob`, whose JSON is `{"snapshot":
+    {"asof": ..., "repos": [...]}, "history": [...]}` (the `snapshot` is the
+    document the old `health.json` held exactly).
+
+    On any miss — no token, an HTTP/network error, no signal, or a blob
+    that isn't shaped as above — returns `[]`, the same empty read a missing
+    file gave before, but never silently: a line goes to stderr naming why.
+    `changelog-drain` logged clean passes for three months while silently
+    reading nothing; this is the stderr line that catches the same mistake
+    here."""
+    tok = signal_client.token()
+    if not tok:
+        print("metric-alerts: no signal token; cannot read the code-health report",
+              file=sys.stderr)
         return []
+    try:
+        list_url = vault_plane.url("/api/signals?" + urllib.parse.urlencode(
+            {"kind": HEALTH_KIND, "product": HEALTH_PRODUCT, "limit": 1}))
+        req = urllib.request.Request(list_url, headers=vault_plane.headers(token=tok))
+        with urllib.request.urlopen(req, timeout=signal_client._DELIVERY_TIMEOUT) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        print(f"metric-alerts: could not list the code-health report: "
+              f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        return []
+    signals = payload.get("signals") if isinstance(payload, dict) else None
+    if not signals:
+        print("metric-alerts: no code-health-report signal found", file=sys.stderr)
+        return []
+    signal_id = signals[0].get("id")
+    if not signal_id:
+        print("metric-alerts: newest code-health-report signal has no id", file=sys.stderr)
+        return []
+    try:
+        blob_url = vault_plane.url(
+            f"/api/signals/{urllib.parse.quote(str(signal_id), safe='')}/blob")
+        req = urllib.request.Request(blob_url, headers=vault_plane.headers(token=tok))
+        with urllib.request.urlopen(req, timeout=signal_client._DELIVERY_TIMEOUT) as resp:
+            blob = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        print(f"metric-alerts: could not read the code-health report blob: "
+              f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        return []
+    snapshot = blob.get("snapshot") if isinstance(blob, dict) else None
+    repos = snapshot.get("repos") if isinstance(snapshot, dict) else None
+    if not isinstance(repos, list):
+        print("metric-alerts: code-health-report blob has no snapshot.repos",
+              file=sys.stderr)
+        return []
+    return repos
 
 
 def load_kb_eval(path: Path = KB_EVAL) -> dict:

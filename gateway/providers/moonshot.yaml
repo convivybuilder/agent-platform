@@ -1,0 +1,61 @@
+# Moonshot model groups (CQ·670 / E34). Moonshot is disabled on a fresh install
+# (steward ruling, 2026-10-23) — this fragment is merged into the gateway's
+# active configuration by gateway/render_config.py only when the operator has
+# enabled the `moonshot` provider. See gateway/README.md.
+#
+# MODEL STRINGS (coder notes for the operator's review):
+#   moonshot/kimi-k2.6  — Moonshot AI direct (256k context window).
+#       Confirmed available on the existing MOONSHOT_API_KEY (GET /v1/models,
+#       2026-06-11) — no OpenRouter key needed, contrary to the original note.
+#       Replaced moonshot-v1-32k (ARCH-130): as the deepseek fallback it must
+#       absorb deepseek-sized contexts (50k+ tokens), which 32k cannot, and it
+#       must accept response_format json_schema (verified 2026-06-11; emits a
+#       whitespace run before the JSON body, which JSON parsers tolerate).
+#       Keep this and MODEL_ALIASES in bin/agentctl in sync.
+#
+#   moonshot/kimi-k2.7-code  — Moonshot's coding-specialized model (released
+#       2026-06-12, 256k context). Wired as the `kimi-code` group for the
+#       refactorer experiment (replacing deepseek there; "watch it" via the
+#       scorecard). Distinct from the `kimi` (k2.6) generalist that backs the
+#       deepseek fallback — k2.7-code is coding-tuned, so it stays scoped to
+#       coding agents, not the general fallback. New enough that it is absent
+#       from LiteLLM's pricing map, so pricing is pinned below. Falls back to
+#       `kimi` (k2.6) on failure since k2.7-code is unproven on our json_schema
+#       adapter path. Keep this and MODEL_ALIASES/GATEWAY_MODEL_GROUPS in
+#       bin/agentctl in sync.
+
+model_list:
+  - model_name: kimi
+    litellm_params:
+      model: moonshot/kimi-k2.6
+      api_key: "os.environ/MOONSHOT_API_KEY"
+    # Pin pricing for the same reason as deepseek above: if Moonshot's API
+    # echoes a model name absent from the installed LiteLLM map (the
+    # deepseek-flash failure mode), completion_cost() errors → usd:0 in the
+    # spend log. Source: litellm upstream map 2026-06-11 (matches Azure's
+    # kimi-k2.6 listing): input cache-miss $0.95/M, cache-hit $0.16/M,
+    # output $4.00/M.
+    model_info:
+      input_cost_per_token: 0.00000095
+      cache_read_input_token_cost: 0.00000016
+      output_cost_per_token: 0.000004
+
+  - model_name: kimi-code
+    litellm_params:
+      model: moonshot/kimi-k2.7-code
+      api_key: "os.environ/MOONSHOT_API_KEY"
+    # Pin pricing — k2.7-code (released 2026-06-12) is too new for the installed
+    # LiteLLM map, so completion_cost() would error → usd:0 (the deepseek-flash
+    # failure mode). Source: Moonshot's published k2.7-code rates (platform.kimi.ai,
+    # 2026-06): input cache-miss $0.95/M, cache-hit $0.19/M, output $4.00/M. The
+    # cache-read tier (added ARCH-181) matters: agent loops are cache-read-dominated
+    # (system prompt + tools + history re-sent each turn). With NO cache_read tier
+    # set, LiteLLM's completion_cost billed cache-read tokens at $0 (verified on the
+    # 5 past kimi-k2.7-code runs: logged usd == cache_miss*$0.95 + out*$4 exactly),
+    # which UNDER-counted cost and biased the refactorer experiment in kimi's favor —
+    # NOT an overcharge. Pinning $0.19/M (up from k2.6's $0.16/M) bills cache reads
+    # at the real rate; past run costs were retroactively corrected (+~15%) too.
+    model_info:
+      input_cost_per_token: 0.00000095
+      cache_read_input_token_cost: 0.00000019
+      output_cost_per_token: 0.000004

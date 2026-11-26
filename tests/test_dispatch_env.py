@@ -4,6 +4,7 @@ any subprocess that starts a claude process or an agent run
 """
 from __future__ import annotations
 
+import base64
 import os
 import shlex
 import subprocess
@@ -12,6 +13,7 @@ from pathlib import Path
 import pytest
 
 import dispatch_env as DE
+import github_app as GA
 
 
 @pytest.fixture(autouse=True)
@@ -88,6 +90,23 @@ def test_strips_the_co_credential_path_so_no_spawned_run_inherits_it(monkeypatch
 
     assert "ORIENT_OPS_CREW_TOKEN_FILE" not in env
     assert env["PATH"].endswith(os.pathsep + "/usr/bin")  # everything else still passes through
+
+
+@pytest.mark.parametrize("deny_push", [False, True])
+def test_strips_orient_ops_token_and_library_token(monkeypatch, deny_push):
+    """platform/specs/library-card-client-plan PR 5 (S7, CQ·676): neither var
+    is ever set by anything in this repo today, but a hand export in the
+    calling shell would otherwise reach every dispatched run the same way
+    `ORIENT_OPS_CREW_TOKEN_FILE` could before the strip above."""
+    monkeypatch.setenv("ORIENT_OPS_TOKEN", "zzz-synthetic-ops-token")
+    monkeypatch.setenv("LIBRARY_TOKEN", "zzz-synthetic-library-token")
+    monkeypatch.setenv("PATH", "/usr/bin")
+
+    env = DE.dispatch_env(deny_push=deny_push)
+
+    assert "ORIENT_OPS_TOKEN" not in env
+    assert "LIBRARY_TOKEN" not in env
+    assert env["PATH"].endswith(os.pathsep + "/usr/bin")
 
 
 def test_strips_tmux_from_an_explicit_base_dict():
@@ -422,6 +441,24 @@ def test_object_store_redirect_wrapper_vars_absent_without_a_private_dir():
 
     assert "AGENTCTL_REAL_GIT" not in env
     assert "AGENTCTL_OWN_GIT_COMMON_DIR" not in env
+
+
+def test_dispatch_env_never_resolves_the_codex_developer_dir_path_prefix(monkeypatch):
+    """CQ·728's fix (`run_sandbox.codex_git_path_prefix`, prepended to PATH by
+    `codex_probe.probe_env`) is a Codex-lane-only fix — the Claude dispatch
+    lane's own `dispatch_env()` must stay exactly as it was: its PATH carries
+    only the swift and git wrapper directories, never a developer-directory
+    `usr/bin` resolved for a Codex launch. `dispatch_env.py` imports neither
+    `run_sandbox` nor `codex_probe`, so patching the resolver here cannot
+    reach this call at all; a sentinel return value proves it stayed that way
+    rather than merely reading the import list."""
+    import run_sandbox as RS
+    sentinel = "/sentinel/codex-developer-dir/usr/bin"
+    monkeypatch.setattr(RS, "codex_git_path_prefix", lambda: sentinel)
+
+    env = DE.dispatch_env()
+
+    assert sentinel not in env["PATH"]
 
 
 def test_resolve_real_git_skips_an_inherited_wrapper_elsewhere_on_path(tmp_path):
@@ -1036,6 +1073,41 @@ def test_dispatch_env_without_a_worktree_probes_with_cwd_none(monkeypatch):
     assert env["GIT_AUTHOR_NAME"] == DE._FALLBACK_COMMIT_NAME
 
 
+def test_agent_name_overrides_the_identity_even_when_one_already_resolves(tmp_path):
+    """CQ·506 slice S8's seventh gap: unlike the sixth gap's own fallback (which
+    only fires when NO identity resolves), `agent_name` must override a real,
+    already-configured identity — a dispatched run's commit is attributed to the
+    agent, never to whatever this repo's `user.name`/`user.email` happen to be."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git("init", "-q", "-b", "main", cwd=repo)
+    _git("config", "user.name", "Someone Else", cwd=repo)
+    _git("config", "user.email", "someone@example.com", cwd=repo)
+
+    env = DE.dispatch_env({**os.environ, "PATH": os.environ["PATH"]}, worktree=repo,
+                         agent_name="platform-coder")
+
+    assert env["GIT_AUTHOR_NAME"] == "platform-coder"
+    assert env["GIT_AUTHOR_EMAIL"] == GA.RUN_COMMIT_EMAIL
+    assert env["GIT_COMMITTER_NAME"] == "platform-coder"
+    assert env["GIT_COMMITTER_EMAIL"] == GA.RUN_COMMIT_EMAIL
+
+
+def test_agent_name_none_leaves_the_sixth_gap_probe_in_charge(tmp_path):
+    """The default (`agent_name=None`, every caller but the dispatch lane) must
+    change nothing about the existing probe-and-fallback behaviour."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git("init", "-q", "-b", "main", cwd=repo)
+    _git("config", "user.name", "Someone Else", cwd=repo)
+    _git("config", "user.email", "someone@example.com", cwd=repo)
+
+    env = DE.dispatch_env({**os.environ, "PATH": os.environ["PATH"]}, worktree=repo)
+
+    for key in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"):
+        assert key not in env
+
+
 def test_github_token_sets_gh_token_and_github_token():
     env = DE.dispatch_env(github_token="ghs_run_specific")
 
@@ -1064,6 +1136,119 @@ def test_github_token_overwrites_whatever_was_already_in_base():
 
     assert env["GH_TOKEN"] == "ghs_run_specific"
     assert env["GITHUB_TOKEN"] == "ghs_run_specific"
+
+
+# --- github_repo_slug: a run's own git fetches over https with its read token
+# (CQ·506 slice S8, platform/specs/github-credential-seam, the seventh gap) ----
+
+
+def _git_config_pairs(env: dict) -> dict:
+    count = int(env.get("GIT_CONFIG_COUNT") or 0)
+    return {env[f"GIT_CONFIG_KEY_{i}"]: env[f"GIT_CONFIG_VALUE_{i}"] for i in range(count)}
+
+
+def test_github_repo_slug_adds_the_header_scoped_to_exactly_that_repo():
+    env = DE.dispatch_env(github_token="ghs_tok", github_repo_slug="example-org/example-repo")
+
+    pairs = _git_config_pairs(env)
+    header_keys = [k for k in pairs if k.startswith("http.") and k.endswith(".extraHeader")]
+    assert header_keys == ["http.https://github.com/example-org/example-repo.git.extraHeader"]
+
+
+def test_github_repo_slug_sets_credential_helper_empty():
+    env = DE.dispatch_env(github_token="ghs_tok", github_repo_slug="example-org/example-repo")
+
+    assert _git_config_pairs(env)["credential.helper"] == ""
+
+
+def test_github_repo_slug_adds_the_instead_of_rewrite():
+    env = DE.dispatch_env(github_token="ghs_tok", github_repo_slug="example-org/example-repo")
+
+    assert _git_config_pairs(env)["url.https://github.com/.insteadOf"] == "git@github.com:"
+
+
+def test_github_repo_slug_none_adds_no_git_config_pairs_at_all():
+    """The default — a non-repo dispatch, or a caller with no GitHub slug to
+    give — must add none of the three pairs."""
+    env = DE.dispatch_env({"PATH": "/x"}, github_token="ghs_tok")
+
+    assert "GIT_CONFIG_COUNT" not in env
+
+
+def test_github_repo_slug_with_no_token_omits_the_header_but_keeps_the_rewrite():
+    env = DE.dispatch_env(github_token=None, github_repo_slug="example-org/example-repo")
+
+    pairs = _git_config_pairs(env)
+    assert not any(k.startswith("http.") and k.endswith(".extraHeader") for k in pairs)
+    assert pairs["url.https://github.com/.insteadOf"] == "git@github.com:"
+    assert pairs["credential.helper"] == ""
+
+
+def test_github_repo_slug_pairs_appended_after_existing_git_config_pairs():
+    """`base`'s own `GIT_CONFIG_*` pairs (the object-store redirect wrapper, say)
+    must survive — this appends after them, never starting back at index 0."""
+    base = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "user.name",
+            "GIT_CONFIG_VALUE_0": "someone", "PATH": "/x"}
+
+    env = DE.dispatch_env(base, github_token="ghs_tok", github_repo_slug="example-org/example-repo")
+
+    assert env["GIT_CONFIG_KEY_0"] == "user.name"
+    assert env["GIT_CONFIG_VALUE_0"] == "someone"
+    assert int(env["GIT_CONFIG_COUNT"]) == 1 + len(
+        GA.run_git_config_pairs("ghs_tok", "example-org/example-repo"))
+    pairs = _git_config_pairs(env)
+    assert pairs["url.https://github.com/.insteadOf"] == "git@github.com:"
+
+
+def test_github_repo_slug_token_appears_in_no_file_this_call_creates(tmp_path):
+    """The token travels only in the returned env dict — never into a file.
+    `dispatch_env` creates a `GH_CONFIG_DIR` and, when both object-store dirs
+    are given, a git-wrapper directory holding a wrapper script; neither may
+    carry the token's text anywhere on disk."""
+    secret = "ghs_super_secret_run_token"
+    shared = tmp_path / "shared" / "objects"
+    shared.mkdir(parents=True)
+    private = tmp_path / "private"
+    private.mkdir()
+
+    env = DE.dispatch_env(github_token=secret, github_repo_slug="example-org/example-repo",
+                         private_object_dir=private, shared_object_dir=shared)
+
+    for directory_key in ("GH_CONFIG_DIR",):
+        directory = Path(env[directory_key])
+        for f in directory.rglob("*"):
+            if f.is_file():
+                assert secret not in f.read_text(errors="ignore")
+    wrapper_dir = Path(env["PATH"].split(os.pathsep)[0])
+    for f in wrapper_dir.rglob("*"):
+        if f.is_file():
+            assert secret not in f.read_text(errors="ignore")
+    # The secret itself (plaintext) is in no env value at all — the header carries
+    # it only base64-encoded, as `_authorization_header_pair`/`scrub` both expect.
+    for key, value in env.items():
+        if key in ("GH_TOKEN", "GITHUB_TOKEN"):
+            continue
+        assert secret not in str(value)
+    # The encoded form IS present, on exactly the one header value.
+    pairs = _git_config_pairs(env)
+    header_values = [v for k, v in pairs.items() if k.endswith(".extraHeader")]
+    basic = base64.b64encode(f"x-access-token:{secret}".encode()).decode()
+    assert any(basic in v for v in header_values)
+
+
+def test_github_repo_slug_with_token_strips_inherited_trace_vars():
+    """The header pair this adds carries the Authorization header in plain
+    text; an inherited `GIT_TRACE*` or `GIT_CURL_VERBOSE` would print it to
+    stderr or a configured trace file on the run's first `git fetch` — the
+    same leak CQ·418 already closed for the publish path's `push_env`."""
+    base = {"GIT_TRACE": "1", "GIT_TRACE_PACKET": "2", "GIT_TRACE_CURL": "3",
+           "GIT_CURL_VERBOSE": "1", "PATH": "/x"}
+
+    env = DE.dispatch_env(base, github_token="ghs_tok",
+                          github_repo_slug="example-org/example-repo")
+
+    assert not any(k.startswith("GIT_TRACE") for k in env)
+    assert "GIT_CURL_VERBOSE" not in env
 
 
 def test_gh_config_dir_is_a_private_empty_directory():

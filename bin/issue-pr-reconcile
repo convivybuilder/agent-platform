@@ -77,8 +77,10 @@ Usage:
     issue-pr-reconcile --product X  # narrow to one product
 
 Exits 0 on a clean pass (including a pass with nothing to do), 1 if the queue could
-not be read. An unreadable queue is a failure, not an empty queue — the ARCH-311
-silent no-op is exactly the class of bug this tool was written to end.
+not be read, or if this job's own Library credential (TOKEN_FILE, below) is
+missing, unreadable, empty or blank — before any call to the Library. An
+unreadable queue is a failure, not an empty queue — the ARCH-311 silent no-op is
+exactly the class of bug this tool was written to end.
 """
 from __future__ import annotations
 
@@ -106,6 +108,28 @@ from signal_client import post_alert, sanitise  # noqa: E402
 # hand subprocess the unfiltered PATH to search instead, reopening exactly
 # the gap this routes around. None here means main() fails closed below.
 GH_BIN = os.environ.get("GH_BIN") or SP.safe_which("gh")
+
+# THIS JOB'S OWN LIBRARY CREDENTIAL, never the shared agent-platform-token and
+# never AGENT_SIGNAL_TOKEN. The shared token (`signal_client.token()`, which
+# `issue_client`'s calls fall back to when no `tok` is given) holds
+# `item.claim`/`item.resolve` — scopes the Library is narrowing away from every
+# dispatched run so none can write work items (platform/specs/library-card-
+# client-plan, request 5). The Library minted this job its own entry
+# (`issue-pr-reconcile`) with exactly the `item.claim`/`item.resolve` scopes
+# this sweep needs, so every Library call below passes its token explicitly.
+# A module-level constant so a test can repoint it.
+TOKEN_FILE = Path.home() / ".orient-control" / "issue-pr-reconcile-token"
+
+
+def _own_token() -> str | None:
+    """This job's own Library token from TOKEN_FILE, stripped; None when the
+    file is missing, unreadable, empty or blank. Never falls back to
+    AGENT_SIGNAL_TOKEN or the shared agent-platform-token file — see TOKEN_FILE
+    above."""
+    try:
+        return TOKEN_FILE.read_text().strip() or None
+    except OSError:
+        return None
 
 # Accept only a convivy PR URL. Anything else is unresolvable rather than a hint —
 # `pr_url` is stored as supplied, so it is attacker-influenced in a way `pr_repo`
@@ -208,8 +232,13 @@ def main() -> int:
               "in a directory safe_which checks)", file=sys.stderr)
         return 1
 
+    tok = _own_token()
+    if not tok:
+        print(f"issue-pr-reconcile: no Library credential at {TOKEN_FILE}", file=sys.stderr)
+        return 1
+
     try:
-        issues = ic.list_issues_by_state("pr-open", product=args.product)
+        issues = ic.list_issues_by_state("pr-open", product=args.product, tok=tok)
     except ic.IssueQueueUnavailable as e:
         print(f"issue-pr-reconcile: {e}", file=sys.stderr)
         return 1
@@ -273,7 +302,7 @@ def main() -> int:
             if state == "CLOSED":
                 abandoned.append(f"{iid} [{product}] {repo}#{number} — {title}")
                 if not args.dry_run:
-                    res = ic.reconcile_pr(iid, "closed")
+                    res = ic.reconcile_pr(iid, "closed", tok=tok)
                     if res.get("status") != "ok":
                         reconcile_failed.append(
                             f"{iid} [{product}] {repo}#{number} — reconcile(closed) "
@@ -296,7 +325,7 @@ def main() -> int:
                 epics.append(line)
                 epic_keys.append(f"reconcile-epic-held:{iid}:{repo}#{number}")
                 if not args.dry_run:
-                    res = ic.reconcile_pr(iid, "merged")
+                    res = ic.reconcile_pr(iid, "merged", tok=tok)
                     if res.get("status") != "ok":
                         reconcile_failed.append(
                             f"{iid} [{product}] {repo}#{number} — reconcile(merged) "
@@ -312,7 +341,7 @@ def main() -> int:
                 blocked_merged.append(f"{line} — prerequisites unmet: {prereqs}")
                 blocked_merged_keys.append(f"reconcile-blocked-merged-held:{iid}:{repo}#{number}")
                 if not args.dry_run:
-                    res = ic.reconcile_pr(iid, "merged")
+                    res = ic.reconcile_pr(iid, "merged", tok=tok)
                     if res.get("status") != "ok":
                         reconcile_failed.append(
                             f"{iid} [{product}] {repo}#{number} — reconcile(merged) "
@@ -324,7 +353,7 @@ def main() -> int:
             res = ic.resolve_issue(
                 iid, "fixed",
                 outcome_note=f"Fix PR {repo}#{number} merged; reconciled by issue-pr-reconcile.",
-                fix_pr=url)
+                fix_pr=url, tok=tok)
             if res.get("status") == "ok":
                 resolved.append(line)
             else:
@@ -377,7 +406,7 @@ def main() -> int:
                        "An epic ships in slices, so one merged PR does not mean done — "
                        "check its definition_of_done, then either resolve it or link the "
                        f"next slice's PR.\n\n  {line}",
-                       dedup_key=key)
+                       dedup_key=key, tok=tok)
 
     # Deduped the same way as the epic alert above, on the item AND the merged PR,
     # keyed separately so one alert's dedup never suppresses the other — a nightly
@@ -391,7 +420,7 @@ def main() -> int:
                        "A merged PR does not finish an item whose prerequisites are "
                        "unmet — check them, then either resolve the item or link the PR "
                        f"that completes them.\n\n  {line}",
-                       dedup_key=key)
+                       dedup_key=key, tok=tok)
 
     if not args.dry_run and (abandoned or unresolvable or write_failed or reconcile_failed):
         body = ["issue-pr-reconcile found issues needing a human call.", ""]
@@ -419,7 +448,7 @@ def main() -> int:
                         "operator flag, until the next pass retries; a repeat across "
                         "passes means the write path is broken rather than flaky:")
             body.extend(f"  {r}" for r in reconcile_failed)
-        post_alert("agent-platform", "\n".join(body))
+        post_alert("agent-platform", "\n".join(body), tok=tok)
 
     return 0
 

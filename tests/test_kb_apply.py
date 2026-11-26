@@ -6,6 +6,7 @@ git layer would assume away exactly the race this exists to close.
 """
 from __future__ import annotations
 
+import base64
 import json
 import shutil
 import subprocess
@@ -1207,307 +1208,9 @@ def test_an_in_session_write_is_journaled_as_agent(cage, agentctl):
     assert ("in-session", "ok", "agent", None) in _author_rows()
 
 
-# --- provenance `person`: a Deck signature, the second proof on stdin --------
-#
-# Deck's editor signs a save with a Touch-ID-gated Secure Enclave key; the
-# Library's root certifies the certificate and its registry answers whether it
-# is active (library-protocol.md §2.2). No network: `deck_signature`'s registry
-# call and root-CA file are both stubbed per test. `tests/test_deck_signature.py`
-# owns the exhaustive certificate/window edge cases; these drive the same
-# checks through the real `cmd_kb_apply`.
-
-import datetime as _dt  # noqa: E402
-
-import deck_signature as ds  # noqa: E402
-from test_deck_signature import (  # noqa: E402
-    make_root, make_signing_cert, make_machine_cert, pem, sign, signed_at_str, stdin_object,
-)
-
-DECK_PERSON = "avery@example.com"
-
-
-class _FakeRegistryResp:
-    def __init__(self, active: bool):
-        self.status = 200
-        self._body = json.dumps(
-            {"fingerprint_sha256": "x", "status": "active" if active else "revoked",
-             "active": active}).encode()
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *a):
-        return False
-
-    def read(self):
-        return self._body
-
-
-def _deck_content(body: str) -> str:
-    """A whole valid document. A Deck signature carries the whole file, never
-    an anchor edit (--edits is refused), so every test body needs the real
-    frontmatter the indexer requires — a bare string would refuse at exit 6
-    (`no frontmatter delimiter`) before ever reaching a Deck check."""
-    return DOC.format(slug="seeded", title="A doc", body=body)
-
-
-@pytest.fixture
-def deck(cage, monkeypatch):
-    root_key, root_cert = make_root()
-    ca_path = cage.tmp / "library-ca.crt"
-    ca_path.write_text(pem(root_cert))
-    monkeypatch.setattr(ds, "ROOT_CA_PATH", ca_path)
-    key, cert = make_signing_cert(root_key, root_cert, email=DECK_PERSON)
-    monkeypatch.setattr(ds.signal_client, "token", lambda: "test-agent-token")
-    monkeypatch.delenv("AGENTCTL_RUN_ID", raising=False)
-    state = {"active": True, "raise": None}
-
-    def fake_urlopen(req, timeout=None):
-        if state["raise"] is not None:
-            raise state["raise"]
-        return _FakeRegistryResp(state["active"])
-
-    monkeypatch.setattr(ds.urllib.request, "urlopen", fake_urlopen)
-
-    def present(document, base_sha, body, *, signing_key=None, signing_cert=None,
-                signed_at=None):
-        signing_key = signing_key or key
-        signing_cert = signing_cert or cert
-        sat = signed_at or signed_at_str(_dt.datetime.now(_dt.timezone.utc))
-        # `_deck_content` already ends in "\n" (the DOC template does), so this
-        # is exactly the byte string kb apply will hash and write — sign what
-        # will actually land, exactly as kb apply itself always does.
-        envelope = ds.build_envelope(document, base_sha, kw.content_sha(_deck_content(body)), sat)
-        raw = stdin_object(signing_cert, signed_at=sat, signature=sign(signing_key, envelope))
-        monkeypatch.setattr(sys, "stdin", io.StringIO(raw))
-
-    def present_raw(raw: str):
-        monkeypatch.setattr(sys, "stdin", io.StringIO(raw))
-
-    return Namespace(root_key=root_key, root_cert=root_cert, key=key, cert=cert,
-                     state=state, present=present, present_raw=present_raw)
-
-
-def _assert_no_stray_cage_commit(cage):
-    """A Deck signature's phase 2 needs the cage worktree open before it can
-    even check the signature, so — unlike an Access refusal, which never opens
-    it — the worktree may exist after a refused write. What must not exist is
-    a commit IN it that `origin` does not already have; `_history`'s dict
-    equality would flag the worktree merely coming into existence as if it
-    were one."""
-    hist = _history(cage)
-    stray = set(hist.get("cage", [])) - set(hist["origin"])
-    assert not stray, f"a refused Deck-signed write left a commit behind: {stray}"
-
-
-def _deck_args(doc, base_sha, body, **kw_):
-    kw_.setdefault("content", _deck_content(body))
-    kw_.setdefault("allow_overwrite", True)
-    return _args(doc, base_sha, provenance="person", **kw_)
-
-
-def test_a_deck_signed_write_records_the_certificates_person(cage, agentctl, deck):
-    sha = _sha_on_origin(cage, SEEDED)
-    deck.present(SEEDED, sha, "Signed by Deck.")
-    rc = agentctl.cmd_kb_apply(_deck_args(SEEDED, sha, "Signed by Deck."))
-    assert rc == 0
-    assert "Signed by Deck." in _origin_content(cage, SEEDED)
-    _git(cage.checkout, "fetch", "--quiet", "origin", "main")
-    msg = _git(cage.checkout, "log", "-1", "--format=%B", "origin/main").stdout
-    assert f"KB-Write: update {SEEDED} person run-test" in msg
-    assert f"KB-Person: {DECK_PERSON}" in msg
-    assert ("person", "ok", "person", DECK_PERSON) in _author_rows()
-
-
-def test_a_deck_signature_with_edits_is_refused(cage, agentctl, deck, capsys):
-    sha = _sha_on_origin(cage, SEEDED)
-    deck.present(SEEDED, sha, "Signed by Deck.")
-    before = _history(cage)
-    rc = agentctl.cmd_kb_apply(_args(SEEDED, sha, provenance="person", edits=EDIT))
-    assert rc == 8
-    assert "edits-not-allowed" in capsys.readouterr().err
-    assert _history(cage) == before
-
-
-def test_a_forged_deck_signature_is_refused(cage, agentctl, deck, capsys):
-    sha = _sha_on_origin(cage, SEEDED)
-    deck.present(SEEDED, sha, "Signed by Deck.")
-    tampered = json.loads(sys.stdin.read())
-    sig = tampered["signature"]
-    tampered["signature"] = sig[:-4] + ("AAAA" if sig[-4:] != "AAAA" else "BBBB")
-    deck.present_raw(json.dumps(tampered))
-    rc = agentctl.cmd_kb_apply(_deck_args(SEEDED, sha, "Signed by Deck."))
-    assert rc == 8
-    assert "bad-signature" in capsys.readouterr().err
-    _assert_no_stray_cage_commit(cage)
-    assert "Original body." in _origin_content(cage, SEEDED)
-
-
-def test_a_deck_signature_for_a_different_document_is_refused(cage, agentctl, deck, capsys):
-    sha = _sha_on_origin(cage, SEEDED)
-    other_sha = _sha_on_origin(cage, ROSTER)
-    deck.present(ROSTER, other_sha, "Signed by Deck.")  # signed for a DIFFERENT doc
-    rc = agentctl.cmd_kb_apply(_deck_args(SEEDED, sha, "Signed by Deck."))
-    assert rc == 8
-    assert "bad-signature" in capsys.readouterr().err
-    _assert_no_stray_cage_commit(cage)
-
-
-def test_a_deck_signature_over_a_stale_base_is_refused_at_the_generic_precondition(
-        cage, agentctl, deck, capsys):
-    """The base-sha precondition is generic — checked well before any Deck
-    check runs — so a signature cannot make a stale write land."""
-    stale = _sha_on_origin(cage, SEEDED)
-    deck.present(SEEDED, stale, "Signed by Deck.")
-
-    _write_doc(cage.seed, SEEDED, slug="seeded", body="Someone else got here first.")
-    _git(cage.seed, "add", "-A")
-    _git(cage.seed, "commit", "--quiet", "-m", "other writer")
-    _git(cage.seed, "push", "--quiet", "origin", "main")
-
-    rc = agentctl.cmd_kb_apply(_deck_args(SEEDED, stale, "Signed by Deck."))
-    assert rc == 5
-    assert "stale base" in capsys.readouterr().err
-    content = _origin_content(cage, SEEDED)
-    assert "Someone else got here first." in content
-    assert "Signed by Deck." not in content
-
-
-def test_a_deck_signature_over_bytes_that_differ_from_the_hash_is_refused(
-        cage, agentctl, deck, capsys):
-    sha = _sha_on_origin(cage, SEEDED)
-    deck.present(SEEDED, sha, "What was signed.")  # signs THIS content's hash
-    rc = agentctl.cmd_kb_apply(_deck_args(SEEDED, sha, "Different bytes entirely."))
-    assert rc == 8
-    assert "bad-signature" in capsys.readouterr().err
-    _assert_no_stray_cage_commit(cage)
-
-
-def test_a_signing_certificate_chained_to_another_root_is_refused(cage, agentctl, deck, capsys):
-    other_key, other_cert = make_root()
-    key, cert = make_signing_cert(other_key, other_cert, email=DECK_PERSON)
-    sha = _sha_on_origin(cage, SEEDED)
-    deck.present(SEEDED, sha, "Signed by Deck.", signing_key=key, signing_cert=cert)
-    before = _history(cage)
-    rc = agentctl.cmd_kb_apply(_deck_args(SEEDED, sha, "Signed by Deck."))
-    assert rc == 8
-    assert "chain-untrusted" in capsys.readouterr().err
-    assert _history(cage) == before
-
-
-def test_a_machine_certificate_presented_as_signing_is_refused(cage, agentctl, deck, capsys):
-    key, cert = make_machine_cert(deck.root_key, deck.root_cert)
-    sha = _sha_on_origin(cage, SEEDED)
-    deck.present(SEEDED, sha, "Signed by Deck.", signing_key=key, signing_cert=cert)
-    before = _history(cage)
-    rc = agentctl.cmd_kb_apply(_deck_args(SEEDED, sha, "Signed by Deck."))
-    assert rc == 8
-    assert "wrong-purpose" in capsys.readouterr().err
-    assert _history(cage) == before
-
-
-def test_a_revoked_certificate_is_refused(cage, agentctl, deck, capsys):
-    deck.state["active"] = False
-    sha = _sha_on_origin(cage, SEEDED)
-    deck.present(SEEDED, sha, "Signed by Deck.")
-    rc = agentctl.cmd_kb_apply(_deck_args(SEEDED, sha, "Signed by Deck."))
-    assert rc == 8
-    assert "not-active" in capsys.readouterr().err
-    _assert_no_stray_cage_commit(cage)
-
-
-def test_an_unreachable_library_is_refused(cage, agentctl, deck, capsys):
-    deck.state["raise"] = OSError("connection refused")
-    sha = _sha_on_origin(cage, SEEDED)
-    deck.present(SEEDED, sha, "Signed by Deck.")
-    rc = agentctl.cmd_kb_apply(_deck_args(SEEDED, sha, "Signed by Deck."))
-    assert rc == 8
-    assert "library-unreachable" in capsys.readouterr().err
-    _assert_no_stray_cage_commit(cage)
-
-
-def test_a_signed_at_outside_the_window_is_refused(cage, agentctl, deck, capsys):
-    sha = _sha_on_origin(cage, SEEDED)
-    too_old = signed_at_str(_dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(seconds=301))
-    deck.present(SEEDED, sha, "Signed by Deck.", signed_at=too_old)
-    before = _history(cage)
-    rc = agentctl.cmd_kb_apply(_deck_args(SEEDED, sha, "Signed by Deck."))
-    assert rc == 8
-    assert "signed-at-window" in capsys.readouterr().err
-    assert _history(cage) == before
-
-
-def test_a_path_that_resolves_off_its_canonical_form_is_refused(cage, agentctl, deck, capsys):
-    """A signed save names its file by its canonical path (library-protocol.md
-    §2.2): a symlink committed in the checkout must not carry it to another
-    file — this is the property the Access path has no envelope field to
-    check at all."""
-    linked = "projects/platform/reference/linked.md"
-    (cage.seed / linked).symlink_to("seeded.md")
-    _git(cage.seed, "add", "-A")
-    _git(cage.seed, "commit", "--quiet", "-m", "add a symlink")
-    _git(cage.seed, "push", "--quiet", "origin", "main")
-
-    sha = _sha_on_origin(cage, SEEDED)
-    deck.present(linked, sha, "Signed by Deck.")
-    rc = agentctl.cmd_kb_apply(_deck_args(linked, sha, "Signed by Deck."))
-    assert rc == 8
-    err = capsys.readouterr().err
-    assert linked in err and SEEDED in err and "symlink" in err
-    assert ("person", "refused-assertion", f"path-not-canonical; requested as {linked}") in _rows()
-    _assert_no_stray_cage_commit(cage)
-    assert "Original body." in _origin_content(cage, SEEDED)
-
-
-def test_an_unverified_deck_attempt_is_journaled_as_agent_not_person(
-        cage, agentctl, deck, capsys):
-    deck.state["active"] = False
-    sha = _sha_on_origin(cage, SEEDED)
-    deck.present(SEEDED, sha, "Signed by Deck.")
-    agentctl.cmd_kb_apply(_deck_args(SEEDED, sha, "Signed by Deck."))
-    assert ("person", "refused-assertion", "agent", None) in _author_rows()
-
-
-def test_kb_apply_bootstraps_before_reading_stdin_for_person_provenance(
-        cage, agentctl, deck, monkeypatch):
-    """Round-1 (PR 695) called `venv_bootstrap.ensure` only from inside
-    `_kb_person_from_stdin`, AFTER it had already read stdin — so the re-exec
-    that call could trigger (`os.execv`, which keeps the same stdin file
-    descriptor at whatever position the read left it) would restart the
-    process onto an already-drained pipe: the Deck signature or Access token
-    was gone, and `kb apply --provenance person` refused as `no-assertion`
-    having verified nothing. `cmd_kb_apply` now calls `ensure` itself, as its
-    first action, before anything — including stdin — is touched.
-
-    Proved here by recording the ORDER `venv_bootstrap.ensure` and
-    `sys.stdin.read` are actually called in, through the real `cmd_kb_apply`
-    and a real Deck signature (no forced re-exec needed: the ordering bug is
-    in what `cmd_kb_apply` calls first, not in whether a venv swap is needed
-    on this machine) — and by checking the write itself lands with the right
-    person recorded, the substance a dropped signature would have refused,
-    not only the exit code."""
-    order = []
-    monkeypatch.setattr(agentctl.venv_bootstrap, "ensure",
-                        lambda *a, **k: order.append("ensure"))
-
-    sha = _sha_on_origin(cage, SEEDED)
-    deck.present(SEEDED, sha, "Signed by Deck.")
-    stdin, real_read = sys.stdin, sys.stdin.read
-
-    def recording_read(*a, **k):
-        order.append("stdin-read")
-        return real_read(*a, **k)
-
-    monkeypatch.setattr(stdin, "read", recording_read, raising=False)
-
-    rc = agentctl.cmd_kb_apply(_deck_args(SEEDED, sha, "Signed by Deck."))
-
-    assert order and order[0] == "ensure", (
-        f"venv_bootstrap.ensure must run before anything reads stdin; got {order}")
-    assert "stdin-read" in order
-    assert rc == 0
-    assert "Signed by Deck." in _origin_content(cage, SEEDED)
-    assert ("person", "ok", "person", DECK_PERSON) in _author_rows()
+# --- provenance `person`: a signed save, routed to the Library
+# (platform/decisions/0104) — see the section after the admission tests below,
+# which reuses `_real_library_post`/`_Served` those tests define.
 
 
 # --- admission: `POST /reference/admission` before every commit (CQ·96 step
@@ -1833,6 +1536,26 @@ class _Served(io.BytesIO):
         return False
 
 
+class _PersonSaveOpener:
+    """Stands in for `issue_client.pinned_opener()` for exactly the
+    `POST /reference/person-saves` call `_library_post` makes — the same
+    shape as `_AdmissionOpener`, above, for `/reference/admission`."""
+
+    def __init__(self, status=200, answer=None):
+        self.status = status
+        self.answer = {} if answer is None else answer
+        self.requests: list = []
+
+    def open(self, req, timeout=None):
+        self.requests.append(req)
+        if self.status == 200:
+            return _Served(json.dumps(self.answer).encode())
+        import urllib.error
+        raise urllib.error.HTTPError(
+            req.full_url, self.status, "answered", None,
+            io.BytesIO(json.dumps(self.answer).encode()))
+
+
 @pytest.fixture(scope="session")
 def _real_library_post(agentctl):
     """`agentctl._library_post` as the module defines it, read once per
@@ -1899,3 +1622,317 @@ def test_an_encoding_failure_refuses_as_errored_and_writes_nothing(
     assert "errored" in err  # unfixed: a traceback on stderr, never this word
     assert "TypeError" in err  # unfixed: the traceback says this, but `cmd_kb_apply` never catches it
     assert real_admission.requests == []  # unfixed: also empty, but for the same reason the above fail
+
+
+# --- provenance `person`: a signed save, routed to the Library's
+# person-save route (platform/decisions/0104) --------------------------------
+#
+# `kb apply` no longer verifies a Deck signature or an Orient statement
+# itself. For any JSON-object proof on stdin (told apart from a Cloudflare
+# Access JWT by stdin's first non-whitespace byte, `{` vs anything else) it
+# builds the final bytes exactly as it always has, then sends them to
+# `POST /reference/person-saves` as the exact text read from stdin, unparsed,
+# and lets the Library verify, commit and push inside its own service
+# account (library-protocol.md §2.2's "The Library verifies, commits and
+# pushes a person save"). That route is specified and not served yet, so
+# every test below drives the real `cmd_kb_apply` against a FIXTURE standing
+# in for it — never a real Library, never a real GitHub push. The exact
+# shape of the proof (a Deck signature or an Orient statement) is immaterial
+# to `kb apply`, which never parses it, so one well-formed JSON object proof
+# stands in for both throughout.
+
+PERSON_SAVE_TOKEN = "test-person-save-token"
+
+SIGNED_SAVE_PROOF = json.dumps({
+    "proof": "deck-signature", "signed_at": "2026-11-07T20:45:00Z",
+    "signature": "AA==",
+    "certificate": "-----BEGIN CERTIFICATE-----\nMA==\n-----END CERTIFICATE-----\n",
+})
+
+
+def _signed_content(body: str) -> str:
+    """A whole valid document. A signed save carries the whole file, never an
+    anchor edit (--edits is refused), so every test body needs the real
+    frontmatter the indexer requires."""
+    return DOC.format(slug="seeded", title="A doc", body=body)
+
+
+def _signed_args(doc, base_sha, body, **kw_):
+    kw_.setdefault("content", _signed_content(body))
+    kw_.setdefault("allow_overwrite", True)
+    return _args(doc, base_sha, provenance="person", **kw_)
+
+
+def _present_proof(monkeypatch, raw: str):
+    monkeypatch.setattr(sys, "stdin", io.StringIO(raw))
+
+
+@pytest.fixture
+def person_save_token(cage, agentctl, monkeypatch):
+    """The token-file credential `_kb_person_save` reads, repointed at a tmp
+    file so no test ever touches the real `~/.orient-control/kb-person-save-
+    token`."""
+    path = cage.tmp / "kb-person-save-token"
+    path.write_text(PERSON_SAVE_TOKEN + "\n")
+    monkeypatch.setattr(agentctl, "KB_PERSON_SAVE_TOKEN_PATH", path)
+    return path
+
+
+def _stub_person_save(agentctl, monkeypatch, answer):
+    """Replace `agentctl._library_post` with a stub that answers exactly one
+    `/reference/person-saves` call with `answer` — a `(status, body)` pair,
+    or an exception instance to raise — and records every call's `(body,
+    credential)` in `.calls`. A signed save asks no admission of its own, so
+    `/reference/admission` must never reach this stub."""
+    calls = []
+
+    def fake(path, name, body, *, credential=None):
+        assert path == "/reference/person-saves", f"unexpected Library POST: {path}"
+        calls.append((body, credential))
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(agentctl, "_library_post", fake)
+    return calls
+
+
+def _save_200(commit_sha="c" * 40, content_sha=None, content="Signed."):
+    return (200, {"commit_sha": commit_sha,
+                 "content_sha": content_sha or kw.content_sha(_signed_content(content))})
+
+
+def test_a_signed_save_sends_exactly_the_six_keys_with_the_right_values(
+        cage, agentctl, person_save_token, monkeypatch):
+    calls = _stub_person_save(agentctl, monkeypatch, _save_200())
+    sha = _sha_on_origin(cage, SEEDED)
+    _present_proof(monkeypatch, SIGNED_SAVE_PROOF)
+    rc = agentctl.cmd_kb_apply(_signed_args(SEEDED, sha, "Signed."))
+    assert rc == 0
+    [(body, credential)] = calls
+    assert set(body) == {"path", "base_sha", "content_b64", "message", "proof", "owner"}
+    assert body["path"] == SEEDED
+    assert body["base_sha"] == sha
+    assert base64.b64decode(body["content_b64"]).decode("utf-8") == _signed_content("Signed.")
+    assert body["message"] == (
+        f"docs: update {SEEDED}\n\nWritten via `agentctl kb apply` (ARCH-408 cage).")
+    assert "KB-Write:" not in body["message"] and "KB-Person:" not in body["message"]
+    assert body["proof"] == SIGNED_SAVE_PROOF
+    assert body["owner"] == "run-test"
+    assert credential == person_save_token
+
+
+def test_a_signed_save_sends_the_credential_as_a_bearer_with_the_protocol_header(
+        cage, agentctl, person_save_token, monkeypatch, _real_library_post):
+    """Drives the REAL `agentctl._library_post` — overriding `cage`'s own
+    admission-only stub — against a fake opener, so the headers and the
+    serialized body are what `urllib.request` actually built, not the
+    pre-serialization dict `_stub_person_save` would have seen (the same
+    shape as `real_admission`'s own test of `/reference/admission`)."""
+    monkeypatch.setattr(agentctl, "_library_post", _real_library_post)
+    opener = _PersonSaveOpener(answer={"commit_sha": "c" * 40,
+                                       "content_sha": kw.content_sha(_signed_content("Signed."))})
+    monkeypatch.setattr(issue_client, "pinned_opener", lambda: opener)
+    sha = _sha_on_origin(cage, SEEDED)
+    _present_proof(monkeypatch, SIGNED_SAVE_PROOF)
+    rc = agentctl.cmd_kb_apply(_signed_args(SEEDED, sha, "Signed."))
+    assert rc == 0
+    [req] = opener.requests
+    assert req.full_url == "http://127.0.0.1:8100/reference/person-saves"
+    assert req.headers.get("Library-protocol") == "1"
+    assert req.headers.get("Authorization") == f"Bearer {PERSON_SAVE_TOKEN}"
+    sent = json.loads(req.data.decode("utf-8"))
+    assert sent["owner"] == "run-test"
+
+
+def test_a_200_records_the_journal_as_person_and_prints_the_commit(
+        cage, agentctl, person_save_token, monkeypatch, capsys):
+    _stub_person_save(agentctl, monkeypatch, _save_200(commit_sha="c" * 40))
+    sha = _sha_on_origin(cage, SEEDED)
+    _present_proof(monkeypatch, SIGNED_SAVE_PROOF)
+    rc = agentctl.cmd_kb_apply(_signed_args(SEEDED, sha, "Signed."))
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "c" * 12 in out
+    rows = _author_rows()
+    [row] = [r for r in rows if r[0] == "person" and r[1] == "ok"]
+    assert row[2] == "person"
+    assert row[3]  # a non-empty sentinel, never a guessed email
+    # `kb apply` never commits or pushes locally for a signed save.
+    assert _git(cage.origin, "log", "--all", "--format=%B").stdout.count("KB-Write:") == 0
+    # Nothing was ever committed in the cage worktree either, so the file it
+    # wrote there to validate and hash is restored, not left as an
+    # uncommitted change sitting on top of that worktree's own HEAD.
+    assert (cage.tmp / "cage-wt" / SEEDED).read_text() == DOC.format(
+        slug="seeded", title="A doc", body="Original body.")
+
+
+def test_edits_with_a_signed_proof_is_refused_before_any_network_call(
+        cage, agentctl, person_save_token, monkeypatch, capsys):
+    calls = _stub_person_save(agentctl, monkeypatch, AssertionError("must not be called"))
+    sha = _sha_on_origin(cage, SEEDED)
+    _present_proof(monkeypatch, SIGNED_SAVE_PROOF)
+    rc = agentctl.cmd_kb_apply(_args(SEEDED, sha, provenance="person", edits=EDIT))
+    assert rc == 8
+    assert "edits-not-allowed" in capsys.readouterr().err
+    assert calls == []
+
+
+@pytest.mark.parametrize("owner,path", [
+    ("run\x1btest", SEEDED),            # ESC in owner — not whitespace, so no
+                                        # earlier check (`valid_holder`'s Cc
+                                        # ban) can be credited for this one.
+    ("run-test", "projects/platform/reference/seed\x7fed.md"),  # DEL in path
+])
+def test_kb_person_save_refuses_a_control_character_before_sending(
+        cage, agentctl, person_save_token, monkeypatch, owner, path):
+    """Unit-level: `kb apply`'s own holder check (`valid_holder`, a wider ban
+    than this one) already keeps a control character out of `owner` on every
+    real call, so this drives `_kb_person_save` directly to prove its own
+    check holds regardless — the one place `path` (no such earlier guard)
+    actually needs it."""
+    calls = _stub_person_save(agentctl, monkeypatch, AssertionError("must not be called"))
+    with pytest.raises(agentctl._PersonSaveRefusal) as exc_info:
+        agentctl._kb_person_save(path=path, base_sha=kw.content_sha(""),
+                                 new_content="x", message="m", proof=SIGNED_SAVE_PROOF,
+                                 owner=owner)
+    assert exc_info.value.exit_code == 8
+    assert "control character" in str(exc_info.value)
+    assert calls == []
+
+
+@pytest.mark.parametrize("status,body,rc,needle", [
+    (403, {"error": "proof-refused", "reason": "signature"}, 8, "signature"),
+    (403, {"error": "proof-refused", "reason": "not-active"}, 8, "not-active"),
+    (403, {}, 8, "capability"),
+    (400, {}, 1, "unusable"),
+    (404, {"error": "non-canonical"}, 1, "non-canonical"),
+    (404, {"error": "not-found"}, 1, "not-found"),
+    (404, {}, 1, "does not yet serve"),
+    (409, {"error": "held"}, 3, "held"),
+    (422, {"error": "policy", "errors": ["audience value not in roster: nobody"]}, 9,
+     "not in roster"),
+    (503, {}, 7, "unavailable"),
+])
+def test_each_route_answer_maps_to_its_exit_code_and_writes_nothing(
+        cage, agentctl, person_save_token, monkeypatch, capsys, status, body, rc, needle):
+    _stub_person_save(agentctl, monkeypatch, (status, body))
+    sha = _sha_on_origin(cage, SEEDED)
+    _present_proof(monkeypatch, SIGNED_SAVE_PROOF)
+    got = agentctl.cmd_kb_apply(_signed_args(SEEDED, sha, "Signed."))
+    assert got == rc
+    assert needle in capsys.readouterr().err
+    assert "Original body." in _origin_content(cage, SEEDED)
+    expected_result = {8: "refused-assertion", 3: "leased", 9: "refused-admission"}.get(
+        rc, "error")
+    assert ("person", expected_result) in [(r[0], r[1]) for r in _rows()]
+
+
+def test_a_stale_base_from_the_route_carries_the_current_content_sha(
+        cage, agentctl, person_save_token, monkeypatch, capsys):
+    current = "d" * 64
+    _stub_person_save(agentctl, monkeypatch,
+                      (409, {"error": "stale-base", "content_sha": current}))
+    sha = _sha_on_origin(cage, SEEDED)
+    _present_proof(monkeypatch, SIGNED_SAVE_PROOF)
+    rc = agentctl.cmd_kb_apply(_signed_args(SEEDED, sha, "Signed."))
+    assert rc == 5
+    err = capsys.readouterr().err
+    assert "stale base" in err
+    assert current[:12] in err
+    assert ("person", "stale") in [(r[0], r[1]) for r in _rows()]
+
+
+def test_a_missing_credential_file_refuses_at_exit_8_naming_the_path_and_sends_nothing(
+        cage, agentctl, monkeypatch, capsys):
+    missing = cage.tmp / "no-such-kb-person-save-token"
+    monkeypatch.setattr(agentctl, "KB_PERSON_SAVE_TOKEN_PATH", missing)
+    calls = _stub_person_save(agentctl, monkeypatch, AssertionError("must not be called"))
+    sha = _sha_on_origin(cage, SEEDED)
+    _present_proof(monkeypatch, SIGNED_SAVE_PROOF)
+    rc = agentctl.cmd_kb_apply(_signed_args(SEEDED, sha, "Signed."))
+    assert rc == 8
+    err = capsys.readouterr().err
+    assert str(missing) in err
+    assert calls == []
+    assert "Original body." in _origin_content(cage, SEEDED)
+
+
+def test_an_empty_credential_file_refuses_at_exit_8(
+        cage, agentctl, person_save_token, monkeypatch, capsys):
+    person_save_token.write_text("   \n")
+    calls = _stub_person_save(agentctl, monkeypatch, AssertionError("must not be called"))
+    sha = _sha_on_origin(cage, SEEDED)
+    _present_proof(monkeypatch, SIGNED_SAVE_PROOF)
+    rc = agentctl.cmd_kb_apply(_signed_args(SEEDED, sha, "Signed."))
+    assert rc == 8
+    assert calls == []
+
+
+def test_an_unverified_signed_save_attempt_is_journaled_as_agent_not_person(
+        cage, agentctl, person_save_token, monkeypatch):
+    _stub_person_save(agentctl, monkeypatch,
+                      (403, {"error": "proof-refused", "reason": "not-active"}))
+    sha = _sha_on_origin(cage, SEEDED)
+    _present_proof(monkeypatch, SIGNED_SAVE_PROOF)
+    agentctl.cmd_kb_apply(_signed_args(SEEDED, sha, "Signed."))
+    assert ("person", "refused-assertion", "agent", None) in _author_rows()
+
+
+def test_an_access_assertion_save_still_takes_the_local_path_unchanged(
+        cage, agentctl, person, monkeypatch):
+    """A Cloudflare Access assertion is not accepted by the person-save route
+    (library-protocol.md §2.2); `kb apply` must never send one there."""
+    def refuse_any_person_save(path, name, body, *, credential=None):
+        raise AssertionError(f"an Access-assertion save must never POST {path}")
+
+    monkeypatch.setattr(agentctl, "_library_post", lambda path, name, body, **_: (
+        (200, _admit_body()) if path == "/reference/admission"
+        else refuse_any_person_save(path, name, body)))
+    person.present(person.token())
+    rc = agentctl.cmd_kb_apply(_person_args(_sha_on_origin(cage, SEEDED)))
+    assert rc == 0
+    assert "Edited by a person." in _origin_content(cage, SEEDED)
+    _git(cage.checkout, "fetch", "--quiet", "origin", "main")
+    msg = _git(cage.checkout, "log", "-1", "--format=%B", "origin/main").stdout
+    assert f"KB-Person: {PERSON}" in msg
+
+
+def test_kb_apply_bootstraps_before_reading_stdin_for_person_provenance(
+        cage, agentctl, person_save_token, monkeypatch):
+    """Round-1 (PR 695) called `venv_bootstrap.ensure` only from inside
+    `_kb_person_from_stdin`, AFTER it had already read stdin — so the re-exec
+    that call could trigger (`os.execv`, which keeps the same stdin file
+    descriptor at whatever position the read left it) would restart the
+    process onto an already-drained pipe: the signed save or Access token was
+    gone, and `kb apply --provenance person` refused as `no-assertion` having
+    verified nothing. `cmd_kb_apply` now calls `ensure` itself, as its first
+    action, before anything — including stdin — is touched.
+
+    Proved here by recording the ORDER `venv_bootstrap.ensure` and
+    `sys.stdin.read` are actually called in, through the real `cmd_kb_apply`
+    and a real JSON-object proof (no forced re-exec needed: the ordering bug
+    is in what `cmd_kb_apply` calls first, not in whether a venv swap is
+    needed on this machine) — and by checking the write itself lands, the
+    substance a dropped proof would have refused, not only the exit code."""
+    _stub_person_save(agentctl, monkeypatch, _save_200())
+    order = []
+    monkeypatch.setattr(agentctl.venv_bootstrap, "ensure",
+                        lambda *a, **k: order.append("ensure"))
+
+    sha = _sha_on_origin(cage, SEEDED)
+    _present_proof(monkeypatch, SIGNED_SAVE_PROOF)
+    stdin, real_read = sys.stdin, sys.stdin.read
+
+    def recording_read(*a, **k):
+        order.append("stdin-read")
+        return real_read(*a, **k)
+
+    monkeypatch.setattr(stdin, "read", recording_read, raising=False)
+
+    rc = agentctl.cmd_kb_apply(_signed_args(SEEDED, sha, "Signed."))
+
+    assert order and order[0] == "ensure", (
+        f"venv_bootstrap.ensure must run before anything reads stdin; got {order}")
+    assert "stdin-read" in order
+    assert rc == 0

@@ -112,13 +112,23 @@ import math
 import os
 import subprocess
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import telemetry as T
 
 _FIVE_HOUR_KEY = "five_hour"
 _SEVEN_DAY_KEY = "seven_day"
+
+# How long a run's recorded `hold_checked_at` (`bin/agentctl`'s
+# `_wait_for_rate_limit_hold`'s `on_recheck` hook) stays trusted as evidence the
+# run's sleeper is still draining its hold, before `hold_recently_checked_live`
+# stops treating that run as live. Also the recheck interval itself
+# (`bin/agentctl`'s `_wait_for_rate_limit_hold` re-checks the usage windows at
+# least this often while held), so a genuine recheck always lands within the
+# grace window below with margin to spare.
+HOLD_RECHECK_SECONDS = 300
+HOLD_RECHECK_GRACE_SECONDS = HOLD_RECHECK_SECONDS + 30
 
 MAX_CANDIDATES = 32
 TAIL_BYTES = 65_536
@@ -160,6 +170,92 @@ ACCOUNT_FILE = "claude_account"
 CLAUDE_SUB_CMD = "claude-sub"
 CLAUDE_SUB_TIMEOUT_SECONDS = 5
 CLAUDE_JSON_PATH: Path | None = None  # None: Path.home() / ".claude.json", at call time
+
+
+def pid_start_time(pid) -> str | None:
+    """The OS's record of when `pid` started, or None if it can't be read.
+
+    `ps -p <pid> -o lstart=` runs the same on darwin and the ubuntu CI runner
+    (unlike /proc, which darwin doesn't have). None covers every failure —
+    missing `ps`, the pid already gone, a non-numeric pid — so a caller treats
+    "can't tell" as absence of evidence rather than as a mismatch.
+
+    Shared rather than copied: `bin/agentctl` corroborates a pid against this
+    reading to tell "still the process we recorded" from "the OS recycled this
+    number" for the REGISTRY's own pid fields (`_run_process_gone`,
+    `_pid_never_recorded_dead`), and `worktrees._dispatcher_pid_alive` does the
+    identical corroboration for a usage-held run's `dispatcher_pid`, read from
+    meta.json instead of the registry because a held run has no registry entry
+    yet (`_wait_for_rate_limit_hold` runs before `registry.reserve_slot`).
+    `bin/agentctl` keeps `_pid_start_time` bound to this function so its
+    existing call sites and tests (which monkeypatch that name) are unchanged.
+    """
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return None
+    try:
+        cp = subprocess.run(["ps", "-p", str(pid), "-o", "lstart="],
+                            capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if cp.returncode != 0:
+        return None
+    return cp.stdout.strip() or None
+
+
+def hold_recently_checked_live(meta: dict, *, now: datetime | None = None) -> bool:
+    """True while the hold `meta` recorded may still be draining in ITS OWN
+    sleeper (`bin/agentctl`'s `_wait_for_rate_limit_hold`), even though a
+    fresh account-wide usage read might already report clear
+    (issue_01M7HFCTQBEQ9N1D73SK0MJ8TE, 2026-11-15).
+
+    The hold runs before `registry.reserve_slot` (see `bin/agentctl`'s
+    `_run_session`), so a held run has no registry entry and no recorded pid
+    for as long as it sleeps. Its sleeper only re-reads the usage windows
+    once every `HOLD_RECHECK_SECONDS`, so a hold that clears between two of
+    its rechecks reads clear to a fresh account-wide read for up to that
+    whole interval before the sleeper itself notices.
+
+    `_wait_for_rate_limit_hold`'s `on_recheck` hook stamps `hold_checked_at`
+    into the run's meta.json every time its sleeper re-evaluates the windows
+    while still held — on every iteration, unlike `held_until`/`hold_reason`,
+    which `on_hold` restamps only when the hold itself changes. A run with no
+    `held_until` was never held, so this returns False immediately without
+    even reading `hold_checked_at`.
+
+    BOUNDED PER WRITE, NOT IN TOTAL: meta.json is same-uid writable (the same
+    boundary `bin/agentctl`'s `_pid_never_recorded_dead` states for `pid` and
+    `dispatcher_pid`). A `hold_checked_at` reading in the future buys nothing
+    — treated the same as missing. Any other forged value buys at most
+    `HOLD_RECHECK_GRACE_SECONDS` per write, the same bound a genuine recheck
+    already carries.
+
+    A `hold_checked_at` THAT DOES NOT PARSE TO A TIMEZONE-AWARE DATETIME reads
+    the same as missing — no grace — rather than being compared against the
+    aware `now` below: a naive value (no offset) subtracts against an aware
+    `now` with a `TypeError`, and meta.json is same-uid writable, so this
+    reader must survive it (round 2 of CQ·704, security finding — a naive
+    stamp crashed `agentctl wait`, `status` and `close-orphaned-runs`
+    outright).
+    """
+    if not meta.get("held_until"):
+        return False
+    checked_at = meta.get("hold_checked_at")
+    if not checked_at:
+        return False
+    try:
+        checked_dt = datetime.fromisoformat(checked_at.replace("Z", "+00:00"))
+    except (AttributeError, ValueError):
+        return False
+    if checked_dt.tzinfo is None:
+        return False
+    if now is None:
+        now = datetime.now(timezone.utc)
+    elapsed = (now - checked_dt).total_seconds()
+    if elapsed < 0:
+        return False
+    return elapsed <= HOLD_RECHECK_GRACE_SECONDS
 
 
 def _account_digest(email: object) -> str | None:

@@ -662,6 +662,105 @@ def test_resolve_item_id_posts_with_no_item_and_records_why_on_a_failed_lookup(
     assert "IssueQueueUnavailable" in meta[LG.ITEM_LOOKUP_ERROR_FIELD]
 
 
+# --- resolve_item_id_outcome: the same rule as resolve_item_id above, but
+# telling a caller (the live checkpoint) whether a None answer is a FAILED
+# fetch or a DEFINITE "no item" — round 2, comment 6967499442. ----------------
+
+
+def test_resolve_item_id_outcome_agrees_with_resolve_item_id_on_a_resolved_item(
+        tmp_path, monkeypatch):
+    rd = _mk_run_dir(tmp_path)
+    (rd / "pr-link.json").write_text(json.dumps(_A_PR_LINK))
+    monkeypatch.setattr(LG.issue_client, "list_all_items",
+                        lambda *a, **kw: [_AN_ITEM_LINKING_IT])
+    assert LG.resolve_item_id_outcome(rd, issue=None, repo="widget") == ("issue_XYZ", False)
+
+
+def test_resolve_item_id_outcome_is_not_a_failure_with_no_pr_link(tmp_path):
+    """No pr-link.json at all is a DEFINITE "no item" answer, not a failed
+    fetch — against code that treats every None alike, `lookup_failed` here
+    would read True."""
+    rd = _mk_run_dir(tmp_path)
+    assert LG.resolve_item_id_outcome(rd, issue=None, repo="widget") == (None, False)
+
+
+def test_resolve_item_id_outcome_is_not_a_failure_on_no_link(tmp_path, monkeypatch):
+    """A PR that links zero items ("no-link") is a DEFINITE answer, not a
+    failed fetch."""
+    rd = _mk_run_dir(tmp_path)
+    (rd / "pr-link.json").write_text(json.dumps(_A_PR_LINK))
+    monkeypatch.setattr(LG.issue_client, "list_all_items", lambda *a, **kw: [])
+    assert LG.resolve_item_id_outcome(rd, issue=None, repo="widget") == (None, False)
+
+
+def test_resolve_item_id_outcome_is_not_a_failure_on_pr_ambiguous(tmp_path, monkeypatch):
+    """A PR that links more than one item ("pr-ambiguous") is the other
+    DEFINITE no-item answer, not a failed fetch."""
+    rd = _mk_run_dir(tmp_path)
+    (rd / "pr-link.json").write_text(json.dumps(_A_PR_LINK))
+    a_second_item = {"id": "issue_OTHER", **{k: v for k, v in _AN_ITEM_LINKING_IT.items()
+                                             if k != "id"}}
+    monkeypatch.setattr(LG.issue_client, "list_all_items",
+                        lambda *a, **kw: [_AN_ITEM_LINKING_IT, a_second_item])
+    assert LG.resolve_item_id_outcome(rd, issue=None, repo="widget") == (None, False)
+
+
+def test_resolve_item_id_outcome_is_a_failure_when_the_fetch_itself_fails(
+        tmp_path, monkeypatch):
+    """A failed item-corpus fetch — the ONLY outcome a retrying caller should
+    treat differently from a definite answer — reports `lookup_failed=True`."""
+    rd = _mk_run_dir(tmp_path)
+    (rd / "pr-link.json").write_text(json.dumps(_A_PR_LINK))
+
+    def _boom(*a, **kw):
+        raise LG.issue_client.IssueQueueUnavailable("library is down")
+    monkeypatch.setattr(LG.issue_client, "list_all_items", _boom)
+    assert LG.resolve_item_id_outcome(rd, issue=None, repo="widget") == (None, True)
+
+
+# --- resolve_item_id_outcome's meta.json fallback: a `--pr` reviewer or
+# security-reviewer run never gets a `pr-link.json` (`agentctl spawn`'s own
+# `_is_review_agent` condition, ARCH-347), so without this fallback the
+# ledger side answered "no item" for exactly the runs the run-cost side
+# (`cost_join.build_item_costs`, reading `meta.pr`/`meta.repo` directly)
+# still attributed — CQ·713. -----------------------------------------------
+
+
+def test_resolve_item_id_outcome_resolves_via_meta_when_no_pr_link(tmp_path, monkeypatch):
+    """A review-agent run dir with no `pr-link.json`, but `meta.pr`/`meta.repo`
+    set, resolves through the SAME `cost_join.item_for_pr` match the run-cost
+    side uses — reading meta's own `repo`, never the `repo` keyword argument
+    the caller passed (here deliberately a different value), since that is
+    the exact pair `cost_join.build_item_costs` reads for this same run."""
+    rd = _mk_run_dir(tmp_path, agent="security-reviewer", pr="91", repo="widget-fallback")
+    an_item = {"id": "issue_FALLBACK1", "pr_url": None,
+              "pr_repo": "convivy/widget-fallback", "pr": 91}
+    monkeypatch.setattr(LG.issue_client, "list_all_items", lambda *a, **kw: [an_item])
+    assert LG.resolve_item_id_outcome(rd, issue=None, repo="some-other-repo") == (
+        "issue_FALLBACK1", False)
+
+
+def test_resolve_item_id_outcome_prefers_pr_link_over_meta(tmp_path, monkeypatch):
+    """`pr-link.json`, when present, still wins over meta.json's own
+    `pr`/`repo` even though both would resolve to a real (different) item."""
+    rd = _mk_run_dir(tmp_path, agent="reviewer", pr="91", repo="widget-fallback")
+    (rd / "pr-link.json").write_text(json.dumps(_A_PR_LINK))
+    an_item_from_meta = {"id": "issue_FALLBACK1", "pr_url": None,
+                        "pr_repo": "convivy/widget-fallback", "pr": 91}
+    monkeypatch.setattr(LG.issue_client, "list_all_items",
+                        lambda *a, **kw: [_AN_ITEM_LINKING_IT, an_item_from_meta])
+    assert LG.resolve_item_id_outcome(rd, issue=None, repo="widget") == ("issue_XYZ", False)
+
+
+def test_resolve_item_id_outcome_none_with_no_pr_link_and_no_meta_pr(tmp_path):
+    """Neither `pr-link.json` nor meta.json names a PR: a DEFINITE no-item
+    answer, not a failed fetch — `list_all_items` is left unstubbed so a
+    regression that fetches anyway fails this test on the unstubbed network
+    call."""
+    rd = _mk_run_dir(tmp_path, agent="security-reviewer")
+    assert LG.resolve_item_id_outcome(rd, issue=None, repo="widget") == (None, False)
+
+
 def test_resolve_item_id_agrees_with_cost_joins_own_pr_match(tmp_path, monkeypatch):
     """The shared-rule guarantee itself: `resolve_item_id` (the ledger side)
     and `cost_join.item_for_pr` (the run-cost side, called directly) must give

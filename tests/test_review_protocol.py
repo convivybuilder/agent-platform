@@ -268,8 +268,9 @@ def test_gate_does_not_count_a_non_review_agent_that_merely_shares_a_prefix():
 
 
 # --- stamp authenticity (ARCH-193) ------------------------------------------
-# Every agentctl run is bypassPermissions, so any agent CAN post a stamp; the
-# gate authenticates a stamp against the run it claims before counting it.
+# A build-class agentctl run's tool policy is unenforced, so any agent CAN still
+# post a stamp (the residual gh api/shell-escape gap, not `gh pr comment` itself);
+# the gate authenticates a stamp against the run it claims before counting it.
 
 REVIEW_AGENTS = ("reviewer", "security-reviewer")
 
