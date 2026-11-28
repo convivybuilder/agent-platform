@@ -33,6 +33,18 @@ def _issue(iid, needs="operator", product="widget"):
             "title": f"thing {iid}", "url": f"/engineering/issues/issue_{iid}"}
 
 
+def _write_registry(tmp_path, monkeypatch, raw):
+    """Point the real `projects` module's loader at a crafted registry, the
+    way `test_projects.py`'s own helper of the same name does, so a test here
+    can exercise the REAL `projects.operator_issues_url` rather than a stub."""
+    import projects
+    path = tmp_path / "projects.json"
+    path.write_text(json.dumps(raw))
+    monkeypatch.setattr(projects, "PROJECTS_JSON", path)
+    projects._load_raw.cache_clear()
+    return path
+
+
 # --- the stale-server guard --------------------------------------------------
 
 
@@ -107,13 +119,85 @@ def test_nothing_waiting_prints_nothing(iw, monkeypatch, capsys):
     assert capsys.readouterr().err == ""
 
 
-def test_a_count_line_names_the_product_and_links(iw, monkeypatch, capsys):
+def test_a_count_line_names_the_product_with_no_link_by_default(iw, monkeypatch, capsys):
+    """This file names no hostname (CQ·742): with `_operator_issues_url`
+    unset, the count line prints and no URL does."""
+    import projects
+    monkeypatch.setattr(projects, "operator_issues_url", lambda: None)
     monkeypatch.setattr(iw, "_fetch", lambda p: [_issue(1), _issue(2)])
     assert iw.main(["widget"]) == 0
     err = capsys.readouterr().err
     assert "2 issues need you on widget" in err
-    # A full URL, per ARCH-043 — the operator cmd-clicks these.
-    assert "https://team.convivy.com/engineering/issues?needs=operator" in err
+    assert "https://" not in err
+
+
+def test_a_count_line_links_to_a_configured_url(iw, monkeypatch, capsys):
+    """With a valid `_operator_issues_url` configured, the count line links
+    to it. A full URL, per ARCH-043 — the operator cmd-clicks these."""
+    import projects
+    monkeypatch.setattr(projects, "operator_issues_url",
+                        lambda: "https://issues.example.invalid/engineering/issues?needs=operator")
+    monkeypatch.setattr(iw, "_fetch", lambda p: [_issue(1), _issue(2)])
+    assert iw.main(["widget"]) == 0
+    err = capsys.readouterr().err
+    assert "2 issues need you on widget" in err
+    assert "https://issues.example.invalid/engineering/issues?needs=operator" in err
+
+
+def test_a_count_line_drops_the_link_and_warns_on_an_invalid_configured_url(
+        iw, monkeypatch, capsys):
+    """An invalid `_operator_issues_url` (http scheme, no host, embedded
+    whitespace) must never break the count line — only drop the link, with
+    `projects.operator_issues_url` itself the one that warns."""
+    import projects
+
+    def warn_and_return_none():
+        print("projects: _operator_issues_url is not usable", file=sys.stderr)
+        return None
+
+    monkeypatch.setattr(projects, "operator_issues_url", warn_and_return_none)
+    monkeypatch.setattr(iw, "_fetch", lambda p: [_issue(1), _issue(2)])
+    assert iw.main(["widget"]) == 0
+    err = capsys.readouterr().err
+    assert "2 issues need you on widget" in err
+    assert "https://" not in err
+    assert "_operator_issues_url" in err
+
+
+def test_a_registry_load_error_in_the_real_link_lookup_still_prints_the_count(
+        tmp_path, iw, monkeypatch, capsys):
+    """Round 1 revise (PR #1279): the registry loader can raise a bare
+    `ValueError` (from `projects._validate_kb_project_targets`), which the
+    `operator_issues_url` call this file's `main()` makes is not allowed to
+    let escape — the count line must still print and `main()` must still
+    return 0, exactly as the module docstring promises for every error path."""
+    raw = {"broken-crew": {"kb_project_by_repo": {"some-repo": "not-an-object"}}}
+    _write_registry(tmp_path, monkeypatch, raw)
+    monkeypatch.setattr(iw, "_fetch", lambda p: [_issue(1), _issue(2)])
+    assert iw.main(["widget"]) == 0
+    err = capsys.readouterr().err
+    assert "2 issues need you on widget" in err
+    assert "https://" not in err
+
+
+def test_a_malformed_configured_link_in_the_real_lookup_still_prints_the_count(
+        tmp_path, iw, monkeypatch, capsys):
+    """Round 1 revise (PR #1279): a configured `_operator_issues_url` of
+    `https://[broken/issues` makes `urllib.parse.urlsplit` raise
+    `ValueError: Invalid IPv6 URL` inside
+    `projects._is_usable_operator_issues_url`. The real `operator_issues_url`
+    must still return `None` (with its own warning), and this file's
+    `main()` must still print the count line and return 0."""
+    raw = {"_operator_issues_url": "https://[broken/issues"}
+    _write_registry(tmp_path, monkeypatch, raw)
+    monkeypatch.setattr(iw, "_fetch", lambda p: [_issue(1), _issue(2)])
+    assert iw.main(["widget"]) == 0
+    err = capsys.readouterr().err
+    count_line = next(ln for ln in err.splitlines() if "issues need you" in ln)
+    # `operator_issues_url`'s own warning legitimately echoes the bad,
+    # https://-prefixed value back to stderr on a separate line — only the
+    # count line itself must carry no link.
+    assert count_line == "co: 🙋 2 issues need you on widget (no agent can finish them)"
 
 
 def test_one_issue_reads_as_singular(iw, monkeypatch, capsys):

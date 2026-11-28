@@ -266,6 +266,65 @@ def test_gh_owner_reads_github_owner_private_and_single_repo_owner(
         projects._load_raw.cache_clear()
 
 
+def _gh_owner_unit(display, repo, **extra):
+    unit = {
+        "class": "project", "display": display, "owner": "convivy",
+        "home_dir": f"<root>/{repo}", "dirs": [], "crew": repo,
+        "lifecycle": "active", "products": [], "repos": [repo],
+        "aliases": [], "kb": "local", "github_owner": "acme-org",
+    }
+    unit.update(extra)
+    return unit
+
+
+def test_gh_owners_excludes_a_unit_marked_private(velocity_report, tmp_path, monkeypatch):
+    """`_gh_owners()` skips a `private: true` unit exactly as `velocity_buckets()`
+    does — nothing fetches its PR metrics through `gh_full` since its repos
+    carry no bucket, but the table must not name it regardless."""
+    m = velocity_report
+    raw = {
+        "acme-reported": _gh_owner_unit("Acme Reported", "acme-reported"),
+        "acme-black-box": _gh_owner_unit("Acme Black Box", "acme-black-box", private=True),
+        "_scopes": {}, "_products": {},
+    }
+    path = tmp_path / "projects.json"
+    path.write_text(json.dumps(raw))
+    monkeypatch.setattr(projects, "PROJECTS_JSON", path)
+    projects._load_raw.cache_clear()
+    try:
+        got = m._gh_owners()
+        assert got.get("acme-reported") == "acme-org"
+        assert "acme-black-box" not in got
+    finally:
+        projects._load_raw.cache_clear()
+
+
+@pytest.mark.parametrize("value", ("black-box", "excluded"))
+def test_gh_owners_excludes_a_unit_with_each_reporting_value(
+        value, velocity_report, tmp_path, monkeypatch):
+    """`_gh_owners()` skips a unit whose `reporting` reads `"black-box"` or
+    `"excluded"`, the same exclusion `velocity_buckets()` and
+    `kb_project_bucket_map()` apply, with a sibling carrying no `reporting`
+    field left unaffected."""
+    m = velocity_report
+    raw = {
+        "acme-reported": _gh_owner_unit("Acme Reported", "acme-reported"),
+        "acme-unreported": _gh_owner_unit(
+            "Acme Unreported", "acme-unreported", reporting=value),
+        "_scopes": {}, "_products": {},
+    }
+    path = tmp_path / "projects.json"
+    path.write_text(json.dumps(raw))
+    monkeypatch.setattr(projects, "PROJECTS_JSON", path)
+    projects._load_raw.cache_clear()
+    try:
+        got = m._gh_owners()
+        assert got.get("acme-reported") == "acme-org"
+        assert "acme-unreported" not in got
+    finally:
+        projects._load_raw.cache_clear()
+
+
 @pytest.mark.rich_registry
 def test_adr_project_routing_matches_explanations_buckets(velocity_report):
     # an ADR's project decides its bucket (a harbor ADR counts for Harbor)

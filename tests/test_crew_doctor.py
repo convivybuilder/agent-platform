@@ -20,6 +20,7 @@ a confident, wrong report about a healthy crew:
 """
 from __future__ import annotations
 
+import json
 import re
 import sys
 from pathlib import Path
@@ -129,6 +130,70 @@ def test_dispatch_fails_when_a_repo_resolves_to_a_different_crew(monkeypatch):
     res = CD.check_dispatch("convivy-deck", unit)
     assert res.state == CD.MISSING
     assert "someone-else" in res.detail and "deck" in res.detail
+
+
+# --- dispatch resolves a worktree path: the same function spawn uses -------
+#
+# `check_dispatch`, above, asks `crew_for_repo` — a REGISTRY question, blind to
+# whether `agentctl spawn --on <repo>` could actually resolve a worktree path at
+# all. A private crew's home with no `.git` (platform/decisions/0043's fourth
+# surface) read PRESENT at every other site while `agentctl spawn` refused the
+# dispatch outright with "unknown repo" — this is the one site that calls the
+# same function spawn calls (`worktrees.desired_path`) and would have caught it.
+
+def test_dispatch_resolves_a_worktree_path_for_a_private_crews_non_git_home(tmp_path, monkeypatch):
+    """A private crew's home needs no `.git` at all (ADR-0043's fourth
+    surface) — `worktrees.desired_path` resolves one anyway, so this site
+    reads PRESENT once `_registry_primary_for` has been taught to accept it."""
+    import worktrees as W
+
+    monkeypatch.setattr(W, "CONVIVY_ROOT", tmp_path)
+    monkeypatch.setattr(CD.projects, "ROOT_OVERRIDE", tmp_path)
+    reg = {
+        "blackbox-fixture-crew": {
+            "class": "project", "display": "Blackbox Fixture Crew", "owner": "convivy",
+            "home_dir": "<root>/blackbox-fixture", "dirs": [], "crew": "blackbox-fixture-crew",
+            "lifecycle": "active", "products": [], "repos": ["blackbox-fixture"],
+            "aliases": [], "kb": "local", "private": True,
+        },
+    }
+    reg_path = tmp_path / "projects.json"
+    reg_path.write_text(json.dumps(reg))
+    monkeypatch.setattr(CD.projects, "PROJECTS_JSON", reg_path)
+    CD.projects._load_raw.cache_clear()
+    home = tmp_path / "blackbox-fixture"
+    home.mkdir()
+    try:
+        unit = {"repos": ["blackbox-fixture"], "crew": "blackbox-fixture-crew", "private": True}
+        res = CD.check_dispatch_resolves_home("blackbox-fixture-crew", unit)
+        assert res.state == CD.PRESENT, res.detail
+        assert not (home / ".git").exists()
+    finally:
+        CD.projects._load_raw.cache_clear()
+
+
+def test_dispatch_resolves_a_worktree_path_fails_for_a_public_repo_with_no_git(
+        tmp_path, monkeypatch):
+    """The narrow scope of the fix this site watches for: a PUBLIC repo's
+    home with no `.git` still reads MISSING, naming the `unknown repo`
+    refusal `agentctl spawn` would itself give."""
+    import worktrees as W
+
+    monkeypatch.setattr(W, "CONVIVY_ROOT", tmp_path)
+    monkeypatch.setattr(CD.projects, "ROOT_OVERRIDE", tmp_path)
+    reg: dict = {}
+    reg_path = tmp_path / "projects.json"
+    reg_path.write_text(json.dumps(reg))
+    monkeypatch.setattr(CD.projects, "PROJECTS_JSON", reg_path)
+    CD.projects._load_raw.cache_clear()
+    (tmp_path / "not-a-git-repo").mkdir()
+    try:
+        unit = {"repos": ["not-a-git-repo"], "crew": "x"}
+        res = CD.check_dispatch_resolves_home("x", unit)
+        assert res.state == CD.MISSING
+        assert "not-a-git-repo" in res.detail and "unknown repo" in res.detail
+    finally:
+        CD.projects._load_raw.cache_clear()
 
 
 # --- the agent prefix ------------------------------------------------------
@@ -597,6 +662,7 @@ def test_diagnose_walks_every_site_for_an_adopters_crew(monkeypatch, tmp_path):
         "registry entry",
         "home directory",
         "dispatch resolves (crew_for_repo)",
+        "spawn resolves a worktree path (worktrees.desired_path)",
         "agent prefix dispatches to a worktree",
         "co -r resolves the crew",
         "KB slug admits a document",
@@ -1333,6 +1399,7 @@ def _wire(monkeypatch, tmp_path, *, unit, home=None, project="p",
     monkeypatch.setattr(CD.projects, "get", lambda s: unit)
     monkeypatch.setattr(CD.projects, "home_path", lambda s: home)
     monkeypatch.setattr(CD.projects, "crew_for_repo", lambda r: (unit or {}).get("crew"))
+    monkeypatch.setattr(CD.W, "desired_path", lambda repo, purpose: home)
     monkeypatch.setattr(CD, "_own_bin", lambda name, base: tmp_path / name)
     monkeypatch.setattr(CD, "resolve_profile_project",
                         lambda h, **kw: (project, "") if kctx_ok else (None, "no mapping"))
@@ -1403,6 +1470,7 @@ def test_an_explicit_variant_still_wins_over_the_crews_own(monkeypatch, tmp_path
     monkeypatch.setattr(CD.projects, "get", lambda s: _ACTIVE)
     monkeypatch.setattr(CD.projects, "home_path", lambda s: home)
     monkeypatch.setattr(CD.projects, "crew_for_repo", lambda r: "x")
+    monkeypatch.setattr(CD.W, "desired_path", lambda repo, purpose: home)
     monkeypatch.setattr(CD, "_own_bin", lambda name, base: tmp_path / name)
     monkeypatch.setattr(CD, "resolve_profile_project", lambda h, **kw: ("p", ""))
     monkeypatch.setattr(CD, "_served_profile", lambda *a, **kw: (None, "404"))

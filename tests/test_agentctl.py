@@ -76,6 +76,19 @@ def _stub_model_resolution_signal(agentctl, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _stub_docs_consulted_signal(agentctl, monkeypatch):
+    """`_finalize_run` posts an Archives run.docs_consulted record on every
+    call (E3·9, issue_01M8DV3MWHXBQFXWG58Q91E8RP), through `SC.post_signal`
+    directly rather than `SC.post_structured` (see `_post_docs_consulted_
+    signal`'s own docstring for why). Default it to a no-op for every test
+    in this file, for the identical live-ops-write-guard reason `_stub_
+    model_resolution_signal` above exists. A test that DOES care re-patches
+    `agentctl.SC.post_signal` itself, later in the same test — set after
+    this default, it wins."""
+    monkeypatch.setattr(agentctl.SC, "post_signal", lambda *a, **kw: "skip")
+
+
+@pytest.fixture(autouse=True)
 def _stub_run_lease_release(agentctl, monkeypatch):
     """`_finalize_run` now releases every live lease carrying this run's id
     (CQ·519, issue_01M5BW8G53V9SPK7A6B3BBKPD8) via `_release_run_leases`, which
@@ -2309,6 +2322,42 @@ def test_repo_needs_github_mint_false_for_a_private_repo_with_no_origin(
     _setup_registered_primary(agentctl, monkeypatch, root, "example-private-repo")
     assert agentctl._is_private_dispatch("example-private-repo", None) is True
     assert agentctl._repo_needs_github_mint("example-private-repo") is False
+
+
+def test_repo_needs_github_mint_false_for_a_private_repo_with_no_git_at_all(
+        agentctl, monkeypatch, tmp_path):
+    """A private crew's home need not be a git checkout at all
+    (platform/decisions/0043's fourth surface — `_primary_for` now resolves
+    one with no `.git`). `_origin_is_known_non_github`'s own `git remote
+    get-url` read cannot tell "not a repository" apart from an unresolvable
+    remote and would otherwise fail closed to "needs the mint" — checked
+    here directly against a plain, git-less directory rather than the
+    `with_origin=False` git checkout the sibling test above uses, so a
+    missing `.git` short-circuits before that read is ever attempted."""
+    root = tmp_path / "root"
+    monkeypatch.setattr(agentctl.W, "CONVIVY_ROOT", root)
+    monkeypatch.setattr(agentctl.projects, "ROOT_OVERRIDE", root)
+    reg = {
+        "example-private-crew": {
+            "class": "project", "display": "Example Private Crew", "owner": "convivy",
+            "home_dir": "<root>/example-private-repo", "dirs": [],
+            "crew": "example-private-crew", "lifecycle": "active", "products": [],
+            "repos": ["example-private-repo"], "aliases": [], "kb": "local",
+            "private": True,
+        },
+    }
+    reg_path = tmp_path / "projects.json"
+    reg_path.write_text(json.dumps(reg))
+    monkeypatch.setattr(agentctl.projects, "PROJECTS_JSON", reg_path)
+    agentctl.projects._load_raw.cache_clear()
+    home = root / "example-private-repo"
+    home.mkdir(parents=True)
+    try:
+        assert agentctl._is_private_dispatch("example-private-repo", None) is True
+        assert not (home / ".git").exists()
+        assert agentctl._repo_needs_github_mint("example-private-repo") is False
+    finally:
+        agentctl.projects._load_raw.cache_clear()
 
 
 def test_branch_may_already_exist_is_false_for_a_fresh_branch(agentctl, monkeypatch, tmp_path):
@@ -7884,6 +7933,10 @@ _INDEX_OR_CHECKOUT_EXEMPT = {
                                            "against the repo's own mapping; no agent "
                                            "file is read",
     "_library_denials": "crew-level denials from the Library; resolves crews, not agents",
+    "_library_extra_read_dirs": "resolves this dispatch's own crew for its Library-granted "
+                                "extra read directories, the same crew_for_repo(repo, "
+                                "KNOWLEDGE_ROOT) call _library_denials already makes; no "
+                                "agent file is read",
     "_file_unattributed_mutations": "looks up a mutation's project; no agent file is read",
     "cmd_crew_doctor": "reads the project catalogue for the crew doctor",
     "cmd_crew_create": "passes the checkout root to crew_create, which checks whether a "
@@ -8254,6 +8307,231 @@ def test_sibling_extra_read_dirs_excludes_a_different_entitys_repo(agentctl, tmp
     _write_sibling_registry(tmp_path, monkeypatch, same_entity=False)
     tools = (f"Bash(python3.11 ../{_SIB_SIBLING_REPO}/check.py)",)
     assert agentctl._sibling_extra_read_dirs(tools, _SIB_DISPATCH_REPO) == ()
+
+
+# --- Library-granted extra read directory (CQ·734, Library-Protocol 1.5) ---
+#
+# Repo/crew/agent names are synthetic, naming no real Convivy crew.
+
+_SYNTH_AGENT = "synth-captioner"
+_SYNTH_MODEL = "synth-model"
+
+
+def _resolve_library_extra_read_dirs(agentctl, monkeypatch, *, extra_read_dirs,
+                                     repo=_SIB_DISPATCH_REPO):
+    """Fills `_LIBRARY_EXTRA_READ_DIRS_MEMO` the same way the real dispatch
+    preflight does — through `_library_denials`'s own fetch — then returns
+    `_library_extra_read_dirs`'s answer for the identical triple, never a
+    second `policy_client.resolve` call."""
+    import policy_client
+    monkeypatch.setattr(policy_client, "resolve",
+                        lambda a, c, m: dict(_PUBLIC_CREW_RECORD,
+                                              extra_read_dirs=extra_read_dirs))
+    agentctl._LIBRARY_DENIALS_MEMO.clear()
+    agentctl._LIBRARY_EXTRA_READ_DIRS_MEMO.clear()
+    agentctl._library_denials(_SYNTH_AGENT, repo, _SYNTH_MODEL)
+    return agentctl._library_extra_read_dirs(_SYNTH_AGENT, repo, _SYNTH_MODEL)
+
+
+def test_library_extra_read_dirs_empty_when_the_grant_list_is_empty(
+        agentctl, tmp_path, monkeypatch):
+    """`[]` changes nothing: exactly today's settings."""
+    _write_sibling_registry(tmp_path, monkeypatch)
+    got = _resolve_library_extra_read_dirs(agentctl, monkeypatch, extra_read_dirs=[])
+    assert got == ()
+
+
+def test_library_extra_read_dirs_carries_a_granted_existing_directory(
+        agentctl, tmp_path, monkeypatch):
+    """A synthetic crew's resolved policy names one existing directory:
+    `_library_extra_read_dirs` carries it, and — merged with any sibling
+    grant — it reaches the run's sandbox read list and
+    `permissions.additionalDirectories` through the same mechanism
+    `_sibling_extra_read_dirs` already feeds."""
+    _write_sibling_registry(tmp_path, monkeypatch)
+    granted = tmp_path / "synth-archive"
+    granted.mkdir()
+    got = _resolve_library_extra_read_dirs(
+        agentctl, monkeypatch, extra_read_dirs=[str(granted)])
+    assert got == (granted,)
+
+    sibling_tools = ()  # no sibling declared; this grant stands beside an empty one
+    extra_read_dirs = tuple(dict.fromkeys(
+        agentctl._sibling_extra_read_dirs(sibling_tools, _SIB_DISPATCH_REPO) + got))
+    assert granted in extra_read_dirs
+
+    monkeypatch.setattr(agentctl.RS.BR, "real_account_home", lambda: tmp_path)
+    monkeypatch.setattr(agentctl.RS.BR, "root", lambda: tmp_path / "convivy")
+    settings = agentctl.RS.settings(home=tmp_path / "home", worktree=tmp_path / "wt",
+                                    extra_read_dirs=extra_read_dirs)
+    allow_read = settings["sandbox"]["filesystem"]["allowRead"]
+    additional_dirs = settings["permissions"]["additionalDirectories"]
+    assert str(granted) in allow_read
+    assert str(granted) in additional_dirs
+
+
+def test_library_extra_read_dirs_refuses_on_a_nonexistent_grant(
+        agentctl, tmp_path, monkeypatch):
+    """A granted directory that does not exist refuses the dispatch, naming
+    the path, the crew and the agent it was granted to, before any agent
+    starts — not a run that starts and then can't read what it needs."""
+    _write_sibling_registry(tmp_path, monkeypatch)
+    missing = tmp_path / "synth-archive-missing"
+    with pytest.raises(ValueError) as exc:
+        _resolve_library_extra_read_dirs(
+            agentctl, monkeypatch, extra_read_dirs=[str(missing)])
+    msg = str(exc.value)
+    assert str(missing) in msg
+    assert _SYNTH_AGENT in msg
+    assert _SIB_DISPATCH_REPO in msg  # `unit()` sets this synthetic crew's slug to its repo
+
+
+# --- A Library grant that reopens a path no run may read must refuse
+# (security review, PR #1278 round 1, comment 7227002872) ---
+#
+# `sandbox.filesystem.allowRead` takes precedence over `denyRead` in this
+# module, and `permissions.additionalDirectories` likewise widens Read/Grep/
+# Glob past `permissions.deny` — so an unchecked grant of `/`, the account
+# home, or any directory wide enough to also hold a denied path would reopen
+# it. Home and path names below are synthetic: no real account, crew or
+# machine name.
+
+def _synth_denial_home(agentctl, tmp_path, monkeypatch):
+    """A synthetic account home under `tmp_path`, with `_library_extra_read_
+    dirs`'s own `RS.passwd_home()` and the `BR.root`/`BR.real_account_home`
+    pair the Orient token file is derived from all pointed at it — so
+    `RS.denied_read_paths([home])` names real, creatable paths under
+    `tmp_path` rather than this machine's own account home."""
+    home = tmp_path / "synth-home"
+    home.mkdir()
+    monkeypatch.setattr(agentctl.RS.BR, "real_account_home", lambda: home)
+    monkeypatch.setattr(agentctl.RS.BR, "root", lambda: home / "convivy")
+    monkeypatch.setattr(agentctl.RS, "passwd_home", lambda: home)
+    return home
+
+
+def _assert_grant_refused(agentctl, tmp_path, monkeypatch, grant):
+    with pytest.raises(ValueError) as exc:
+        _resolve_library_extra_read_dirs(
+            agentctl, monkeypatch, extra_read_dirs=[str(grant)])
+    msg = str(exc.value)
+    assert str(grant) in msg
+    assert _SYNTH_AGENT in msg
+    assert _SIB_DISPATCH_REPO in msg
+    return msg
+
+
+def test_library_extra_read_dirs_refuses_a_grant_equal_to_the_home(
+        agentctl, tmp_path, monkeypatch):
+    """Fails against 73e7f9138: a grant of the whole home reopened every
+    `DENIED_DIRS`/`DENIED_HOME_FILES`/the Orient token file under it through
+    `sandbox.filesystem.allowRead`, with nothing checking the grant first."""
+    _write_sibling_registry(tmp_path, monkeypatch)
+    home = _synth_denial_home(agentctl, tmp_path, monkeypatch)
+    expected_overlap = agentctl.RS.denied_overlap(
+        home.resolve(), agentctl.RS.dispatch_homes(home))
+    assert expected_overlap is not None  # the home holds at least the Orient token file
+    msg = _assert_grant_refused(agentctl, tmp_path, monkeypatch, home)
+    assert str(expected_overlap) in msg
+
+
+def test_library_extra_read_dirs_refuses_a_grant_of_the_filesystem_root(
+        agentctl, tmp_path, monkeypatch):
+    """Fails against 73e7f9138: `/` is a directory, so round 1's only check
+    (`is_dir()`) passed it straight through."""
+    _write_sibling_registry(tmp_path, monkeypatch)
+    home = _synth_denial_home(agentctl, tmp_path, monkeypatch)
+    expected_overlap = agentctl.RS.denied_overlap(
+        Path("/"), agentctl.RS.dispatch_homes(home))
+    assert expected_overlap is not None  # `/` contains every denied path
+    msg = _assert_grant_refused(agentctl, tmp_path, monkeypatch, Path("/"))
+    assert str(expected_overlap) in msg
+
+
+def test_library_extra_read_dirs_refuses_a_grant_equal_to_a_denied_directory(
+        agentctl, tmp_path, monkeypatch):
+    """Fails against 73e7f9138: granting `.orient-control` itself — every
+    crew's ops token and the Library's own client credential — reopened it."""
+    _write_sibling_registry(tmp_path, monkeypatch)
+    home = _synth_denial_home(agentctl, tmp_path, monkeypatch)
+    denied = home / ".orient-control"
+    denied.mkdir()
+    msg = _assert_grant_refused(agentctl, tmp_path, monkeypatch, denied)
+    assert str(denied) in msg
+
+
+def test_library_extra_read_dirs_refuses_a_grant_under_a_denied_directory(
+        agentctl, tmp_path, monkeypatch):
+    """Fails against 73e7f9138: a grant need not equal a denied directory to
+    reopen a credential inside it — sitting underneath one is enough."""
+    _write_sibling_registry(tmp_path, monkeypatch)
+    home = _synth_denial_home(agentctl, tmp_path, monkeypatch)
+    denied = home / ".orient-control"
+    nested = denied / "nested"
+    nested.mkdir(parents=True)
+    msg = _assert_grant_refused(agentctl, tmp_path, monkeypatch, nested)
+    assert str(denied) in msg
+
+
+def test_library_extra_read_dirs_refuses_a_grant_that_is_a_parent_of_a_denied_file(
+        agentctl, tmp_path, monkeypatch):
+    """Fails against 73e7f9138: `.config` is never itself in `DENIED_DIRS`,
+    but it holds `.config/convivy/bosun-app.pem` — one of the two private
+    keys `DENIED_HOME_FILES` names — so granting it reopens that file even
+    though the file need not exist for the overlap to matter."""
+    _write_sibling_registry(tmp_path, monkeypatch)
+    home = _synth_denial_home(agentctl, tmp_path, monkeypatch)
+    grant = home / ".config"
+    grant.mkdir()
+    msg = _assert_grant_refused(agentctl, tmp_path, monkeypatch, grant)
+    assert "bosun-app.pem" in msg or "convivy" in msg
+
+
+def test_library_extra_read_dirs_refuses_a_symlink_onto_a_denied_directory(
+        agentctl, tmp_path, monkeypatch):
+    """Fails against 73e7f9138: a grant that is itself an ordinary-looking
+    symlink inside an allowed directory, but whose target is denied, must be
+    judged by that target (`Path.resolve(strict=True)`), not by its own
+    harmless-looking path."""
+    _write_sibling_registry(tmp_path, monkeypatch)
+    home = _synth_denial_home(agentctl, tmp_path, monkeypatch)
+    denied = home / ".orient-control"
+    denied.mkdir()
+    allowed_parent = tmp_path / "synth-allowed"
+    allowed_parent.mkdir()
+    link = allowed_parent / "link-onto-denied"
+    link.symlink_to(denied)
+    msg = _assert_grant_refused(agentctl, tmp_path, monkeypatch, link)
+    assert str(denied) in msg
+
+
+def test_library_extra_read_dirs_grants_a_sibling_of_the_homes_denied_paths(
+        agentctl, tmp_path, monkeypatch):
+    """Unchanged from round 1: a directory that holds none of the denied
+    paths, sitting beside them under the same home, is still carried
+    through — the refusal above is about overlap, not about being near a
+    denied path at all."""
+    _write_sibling_registry(tmp_path, monkeypatch)
+    home = _synth_denial_home(agentctl, tmp_path, monkeypatch)
+    sibling = home / "synth-sibling-of-denied"
+    sibling.mkdir()
+    got = _resolve_library_extra_read_dirs(
+        agentctl, monkeypatch, extra_read_dirs=[str(sibling)])
+    assert got == (sibling.resolve(),)
+
+
+def test_library_extra_read_dirs_grants_a_directory_outside_the_home(
+        agentctl, tmp_path, monkeypatch):
+    """Unchanged from round 1: a directory outside the home entirely is
+    carried through exactly as before — this change narrows what a grant
+    under a denied home may name, not what it may name outside one."""
+    _write_sibling_registry(tmp_path, monkeypatch)
+    _synth_denial_home(agentctl, tmp_path, monkeypatch)
+    outside = tmp_path / "synth-outside"
+    outside.mkdir()
+    got = _resolve_library_extra_read_dirs(
+        agentctl, monkeypatch, extra_read_dirs=[str(outside)])
+    assert got == (outside.resolve(),)
 
 
 def _real_sibling_primary(agentctl, tmp_path, monkeypatch, repo=_SIB_SIBLING_REPO):
@@ -10225,6 +10503,302 @@ def test_finalize_path_post_uses_a_short_timeout(agentctl, tmp_path, monkeypatch
     attempts = agentctl.SC._DELIVERY_ATTEMPTS
     worst_backoff = sum(min(2 ** i, 4) * 1.5 for i in range(attempts - 1))
     assert attempts * agentctl._MODEL_RESOLUTION_POST_TIMEOUT + worst_backoff <= 15
+
+
+# --- E3·9 (issue_01M8DV3MWHXBQFXWG58Q91E8RP): the run.docs_consulted Archives
+# record — the read half of the Library's bundle-miss/bundle-waste measure. ---
+
+
+def test_finalize_posts_docs_consulted_archives_record_for_a_carded_run(
+        agentctl, tmp_path, monkeypatch):
+    """A carded run posts exactly one `run.docs_consulted` signal, through
+    `SC.post_signal` directly (the one place this departs from model_
+    resolution's own `post_structured` call — see `_post_docs_consulted_
+    signal`'s docstring), carrying `kind`/`source`/`dedup_key`/`produced_at`
+    and every required `meta` key, with `card_id`/`slip_id` both set from
+    meta.json and `body_sha256` null on every doc entry."""
+    monkeypatch.setattr(agentctl, "_changed_files", lambda *a: ([], [], []))
+    rd, wt = _mk_run_dir(tmp_path)
+    agentctl.T.update_meta(rd, card_id="card-synth-1", slip_id="slip-synth-1")
+    agentctl.T.append_tool_call(
+        rd, tool_name="mcp__kb__kb_get", input={"id": "synthetic/doc-a"},
+        result_summary="ok", duration_ms=1, timestamp="2026-02-01T00:00:00Z")
+    agentctl.T.append_tool_call(
+        rd, tool_name="mcp__kb__kb_get", input={"id": "synthetic/doc-b"},
+        result_summary="ok", duration_ms=1, timestamp="2026-02-01T00:01:00Z")
+
+    posted = {}
+
+    def _fake_post_signal(payload, **kw):
+        posted.update(payload)
+        posted["kw"] = kw
+        return "created"
+    monkeypatch.setattr(agentctl.SC, "post_signal", _fake_post_signal)
+
+    _finalize_with_final_event(agentctl, rd, wt)
+
+    assert posted["kind"] == "run.docs_consulted"
+    assert posted["source"] == "agentctl"
+    assert posted["dedup_key"] == "run.docs_consulted:run-test"
+    assert posted["produced_at"] is not None
+    m = posted["meta"]
+    assert m["run"] == "run-test"
+    assert m["card_id"] == "card-synth-1"
+    assert m["slip_id"] == "slip-synth-1"
+    assert m["repo"] == "agent-platform"
+    docs = sorted(m["docs"], key=lambda d: d["id"])
+    assert docs == [
+        {"id": "synthetic/doc-a", "body_sha256": None, "at": "2026-02-01T00:00:00Z"},
+        {"id": "synthetic/doc-b", "body_sha256": None, "at": "2026-02-01T00:01:00Z"},
+    ]
+
+
+def test_finalize_docs_consulted_collapses_repeat_reads_to_first_timestamp(
+        agentctl, tmp_path, monkeypatch):
+    """A document read more than once by the same run contributes ONE `docs`
+    entry, timestamped from the FIRST read, not the last. Both calls are
+    successful `kb_get` fetches of the same id — a `kb_search` call does not
+    reach `fetched_and_searched`'s fetch list at all, so it cannot exercise
+    this collapse."""
+    monkeypatch.setattr(agentctl, "_changed_files", lambda *a: ([], [], []))
+    rd, wt = _mk_run_dir(tmp_path)
+    agentctl.T.append_tool_call(
+        rd, tool_name="mcp__kb__kb_get", input={"id": "synthetic/doc-repeat"},
+        result_summary="ok", duration_ms=1, timestamp="2026-02-01T00:00:00Z")
+    agentctl.T.append_tool_call(
+        rd, tool_name="mcp__kb__kb_get", input={"id": "synthetic/doc-repeat"},
+        result_summary="ok", duration_ms=1, timestamp="2026-02-01T00:05:00Z")
+
+    posted = {}
+    monkeypatch.setattr(
+        agentctl.SC, "post_signal",
+        lambda payload, **kw: (posted.update(payload), "created")[1])
+
+    _finalize_with_final_event(agentctl, rd, wt)
+
+    assert posted["meta"]["docs"] == [
+        {"id": "synthetic/doc-repeat", "body_sha256": None, "at": "2026-02-01T00:00:00Z"}]
+
+
+def test_finalize_docs_consulted_posts_null_card_for_an_uncarded_run(
+        agentctl, tmp_path, monkeypatch):
+    """A run that held no card (no `card_id`/`slip_id` on meta.json) still
+    posts — with both fields null, not omitted or defaulted to a guess."""
+    monkeypatch.setattr(agentctl, "_changed_files", lambda *a: ([], [], []))
+    rd, wt = _mk_run_dir(tmp_path)
+
+    posted = {}
+    monkeypatch.setattr(
+        agentctl.SC, "post_signal",
+        lambda payload, **kw: (posted.update(payload), "created")[1])
+
+    _finalize_with_final_event(agentctl, rd, wt)
+
+    assert posted["meta"]["card_id"] is None
+    assert posted["meta"]["slip_id"] is None
+    assert posted["meta"]["docs"] == []
+
+
+def test_finalize_docs_consulted_signal_suppressed_when_crew_is_none(
+        agentctl, tmp_path, monkeypatch):
+    """`crew is None` (a private/black-box dispatcher, CQ·489 comment 5369)
+    suppresses this post exactly as it suppresses `_post_model_resolution_
+    signal`'s own. Checked against BOTH a None and a real crew, in the same
+    test: a `calls == []` assertion alone can't tell "the gate fired" from
+    "this post never happens at all", so the real-crew branch — which must
+    see a call — is what makes the None branch's silence mean something."""
+    monkeypatch.setattr(agentctl, "_changed_files", lambda *a: ([], [], []))
+    rd, wt = _mk_run_dir(tmp_path)
+
+    calls = []
+    monkeypatch.setattr(
+        agentctl.SC, "post_signal", lambda *a, **kw: calls.append(True) or "created")
+
+    _finalize_with_final_event(agentctl, rd, wt, crew=None)
+    assert calls == []
+
+    _finalize_with_final_event(agentctl, rd, wt, crew="synthetic-crew")
+    assert calls == [True]
+
+
+def test_finalize_survives_a_failed_docs_consulted_post(agentctl, tmp_path, monkeypatch):
+    """A `post_signal` that raises never fails or delays finalize — the same
+    best-effort contract `_post_model_resolution_signal` already has.
+    Asserts the post was actually ATTEMPTED, not only that finalize
+    survived — the latter alone would hold just as well for a post that
+    never happens at all."""
+    monkeypatch.setattr(agentctl, "_changed_files", lambda *a: ([], [], []))
+    rd, wt = _mk_run_dir(tmp_path)
+    attempts = []
+
+    def _boom(*a, **kw):
+        attempts.append(True)
+        raise RuntimeError("store unreachable")
+    monkeypatch.setattr(agentctl.SC, "post_signal", _boom)
+
+    _finalize_with_final_event(agentctl, rd, wt)  # must not raise
+
+    assert attempts == [True]
+    outcome = json.loads((rd / "outcome.json").read_text())
+    assert outcome["exit_status"] == "completed"
+
+
+def test_finalize_docs_consulted_excludes_a_kb_get_miss(agentctl, tmp_path, monkeypatch):
+    """A `kb_get` call for an unindexed id answers with the empty string
+    (`fetched_documents._looks_like_a_miss`'s `kb_get` shape) — a read that
+    was ATTEMPTED, not one that happened. It must not appear in meta.docs
+    alongside a real, successful read."""
+    monkeypatch.setattr(agentctl, "_changed_files", lambda *a: ([], [], []))
+    rd, wt = _mk_run_dir(tmp_path)
+    agentctl.T.append_tool_call(
+        rd, tool_name="mcp__kb__kb_get", input={"id": "synthetic/doc-miss"},
+        result_summary="", duration_ms=1, timestamp="2026-02-01T00:00:00Z")
+    agentctl.T.append_tool_call(
+        rd, tool_name="mcp__kb__kb_get", input={"id": "synthetic/doc-hit"},
+        result_summary="ok", duration_ms=1, timestamp="2026-02-01T00:01:00Z")
+
+    posted = {}
+    monkeypatch.setattr(
+        agentctl.SC, "post_signal",
+        lambda payload, **kw: (posted.update(payload), "created")[1])
+
+    _finalize_with_final_event(agentctl, rd, wt)
+
+    assert posted["meta"]["docs"] == [
+        {"id": "synthetic/doc-hit", "body_sha256": None, "at": "2026-02-01T00:01:00Z"}]
+
+
+def test_finalize_docs_consulted_excludes_an_is_error_call(agentctl, tmp_path, monkeypatch):
+    """A call the harness recorded with `is_error` true raised rather than
+    returning a document — absent from meta.docs, alongside a real read."""
+    monkeypatch.setattr(agentctl, "_changed_files", lambda *a: ([], [], []))
+    rd, wt = _mk_run_dir(tmp_path)
+    agentctl.T.append_tool_call(
+        rd, tool_name="mcp__kb__kb_get", input={"id": "synthetic/doc-raised"},
+        result_summary="boom", duration_ms=1, is_error=True,
+        timestamp="2026-02-01T00:00:00Z")
+    agentctl.T.append_tool_call(
+        rd, tool_name="mcp__kb__kb_get", input={"id": "synthetic/doc-hit"},
+        result_summary="ok", duration_ms=1, timestamp="2026-02-01T00:01:00Z")
+
+    posted = {}
+    monkeypatch.setattr(
+        agentctl.SC, "post_signal",
+        lambda payload, **kw: (posted.update(payload), "created")[1])
+
+    _finalize_with_final_event(agentctl, rd, wt)
+
+    assert posted["meta"]["docs"] == [
+        {"id": "synthetic/doc-hit", "body_sha256": None, "at": "2026-02-01T00:01:00Z"}]
+
+
+def test_finalize_docs_consulted_failed_read_then_hit_keeps_the_hits_timestamp(
+        agentctl, tmp_path, monkeypatch):
+    """A miss followed by a successful read of the SAME id yields one
+    `docs` entry, timestamped from the successful read — the first call
+    never happened as a read, so it must not win the first-read-wins
+    collapse the way two successful reads of the same id would."""
+    monkeypatch.setattr(agentctl, "_changed_files", lambda *a: ([], [], []))
+    rd, wt = _mk_run_dir(tmp_path)
+    agentctl.T.append_tool_call(
+        rd, tool_name="mcp__kb__kb_get", input={"id": "synthetic/doc-retry"},
+        result_summary="", duration_ms=1, timestamp="2026-02-01T00:00:00Z")
+    agentctl.T.append_tool_call(
+        rd, tool_name="mcp__kb__kb_get", input={"id": "synthetic/doc-retry"},
+        result_summary="ok", duration_ms=1, timestamp="2026-02-01T00:05:00Z")
+
+    posted = {}
+    monkeypatch.setattr(
+        agentctl.SC, "post_signal",
+        lambda payload, **kw: (posted.update(payload), "created")[1])
+
+    _finalize_with_final_event(agentctl, rd, wt)
+
+    assert posted["meta"]["docs"] == [
+        {"id": "synthetic/doc-retry", "body_sha256": None, "at": "2026-02-01T00:05:00Z"}]
+
+
+def test_finalize_docs_consulted_excludes_a_signal_get_fetch(agentctl, tmp_path, monkeypatch):
+    """`fetched_documents._FETCH_TOOLS` also covers `signal_get` (kind
+    `"signal"`), for Deck's own fetched-documents panel — not a
+    knowledge-base document, so it must not reach the Library's
+    `run.docs_consulted` meta.docs alongside a real kb read."""
+    monkeypatch.setattr(agentctl, "_changed_files", lambda *a: ([], [], []))
+    rd, wt = _mk_run_dir(tmp_path)
+    agentctl.T.append_tool_call(
+        rd, tool_name="mcp__ops__signal_get", input={"signal_id": "sig-synth-1"},
+        result_summary=json.dumps({"id": "sig-synth-1", "body": "x"}),
+        duration_ms=1, timestamp="2026-02-01T00:00:00Z")
+    agentctl.T.append_tool_call(
+        rd, tool_name="mcp__kb__kb_get", input={"id": "synthetic/doc-hit"},
+        result_summary="ok", duration_ms=1, timestamp="2026-02-01T00:01:00Z")
+
+    posted = {}
+    monkeypatch.setattr(
+        agentctl.SC, "post_signal",
+        lambda payload, **kw: (posted.update(payload), "created")[1])
+
+    _finalize_with_final_event(agentctl, rd, wt)
+
+    assert posted["meta"]["docs"] == [
+        {"id": "synthetic/doc-hit", "body_sha256": None, "at": "2026-02-01T00:01:00Z"}]
+
+
+def test_finalize_docs_consulted_sanitises_an_id_carrying_an_escape_sequence(
+        agentctl, tmp_path, monkeypatch):
+    """The id is the model's own tool-call argument (signal_client.py's
+    sanitise-before-meta rule, ~line 518) — a right-to-left override
+    character (a rendering-spoof escape FD's own id bound does not reject,
+    unlike a C0 control byte) must reach meta through `SC.sanitise_path`,
+    not verbatim."""
+    monkeypatch.setattr(agentctl, "_changed_files", lambda *a: ([], [], []))
+    rd, wt = _mk_run_dir(tmp_path)
+    raw_id = "synthetic/doc‮cod"
+    agentctl.T.append_tool_call(
+        rd, tool_name="mcp__kb__kb_get", input={"id": raw_id},
+        result_summary="ok", duration_ms=1, timestamp="2026-02-01T00:00:00Z")
+
+    posted = {}
+    monkeypatch.setattr(
+        agentctl.SC, "post_signal",
+        lambda payload, **kw: (posted.update(payload), "created")[1])
+
+    _finalize_with_final_event(agentctl, rd, wt)
+
+    docs = posted["meta"]["docs"]
+    assert len(docs) == 1
+    assert docs[0]["id"] == agentctl.SC.sanitise_path(raw_id)
+    assert docs[0]["id"] != raw_id
+    assert "‮" not in docs[0]["id"]
+
+
+def test_finalize_docs_consulted_sanitises_an_at_carrying_an_escape_sequence(
+        agentctl, tmp_path, monkeypatch):
+    """`at` comes from `tool_calls.jsonl`'s own `timestamp`, the same
+    run-writable source the id comes from — `fetched_documents._bound_
+    timestamp` only bounds its length and strips a C0 control character, not
+    a rendering-spoof escape such as a right-to-left override, so it must
+    reach meta through `SC.sanitise_path`, not verbatim, exactly like the id
+    above."""
+    monkeypatch.setattr(agentctl, "_changed_files", lambda *a: ([], [], []))
+    rd, wt = _mk_run_dir(tmp_path)
+    raw_at = "2026-02-01T00:00:00‮Z"
+    agentctl.T.append_tool_call(
+        rd, tool_name="mcp__kb__kb_get", input={"id": "synthetic/doc-at"},
+        result_summary="ok", duration_ms=1, timestamp=raw_at)
+
+    posted = {}
+    monkeypatch.setattr(
+        agentctl.SC, "post_signal",
+        lambda payload, **kw: (posted.update(payload), "created")[1])
+
+    _finalize_with_final_event(agentctl, rd, wt)
+
+    docs = posted["meta"]["docs"]
+    assert len(docs) == 1
+    assert docs[0]["at"] == agentctl.SC.sanitise_path(raw_at)
+    assert docs[0]["at"] != raw_at
+    assert "‮" not in docs[0]["at"]
 
 
 # --- CQ·489 / CQ·510: crew, purpose, duration, trial on the model-resolution
@@ -20049,6 +20623,47 @@ def test_a_private_review_sends_a_verdict_only_record_and_posts_the_full_text_to
     assert posted_bodies and "Full private review text, in full." in posted_bodies[0]
 
 
+@pytest.mark.parametrize("mode", ["verdict", "full"])
+def test_a_private_reviews_posted_comment_carries_no_record_id_or_link(
+        agentctl, monkeypatch, tmp_path, mode):
+    """PR #1275 round 1 (security-reviewer): a private crew's Library record
+    is written through the private, prose-less path. A link on a PUBLIC pull
+    request would give a reader nothing and put a private record's id on
+    GitHub, so the posted comment must carry neither the id nor a link —
+    under either comment-mode setting — while verdict, commit and round
+    still render."""
+    body = _review_post_body(tmp_path, text="Full private review text.\n")
+    _patch_view(agentctl, monkeypatch, _GREEN)
+    _private_review_setup(agentctl, monkeypatch, tmp_path)
+    monkeypatch.setattr(agentctl.projects, "review_comment_mode", lambda repo: mode)
+
+    import issue_client
+    monkeypatch.setattr(
+        issue_client, "post_review_record",
+        lambda *a, **kw: {"status": "ok", "record": {"id": "rec_synth_private"}})
+
+    posted_bodies = []
+
+    def fake_run(cmd, **kw):
+        if cmd[:3] == ["gh", "pr", "comment"]:
+            posted_bodies.append(Path(cmd[cmd.index("--body-file") + 1]).read_text())
+        return type("R", (), {"returncode": 0, "stdout": "https://x/1", "stderr": ""})()
+    monkeypatch.setattr(agentctl.subprocess, "run", fake_run)
+
+    rc = agentctl.main(["review-post", "--pr", "1", "--verdict", "APPROVE",
+                        "--agent", "reviewer", "--body-file", str(body),
+                        "--repo", "test-owner/crew-test", "--reviewed-commit", _SHA,
+                        "--run-id", "run-x", "--no-auto-ready"])
+
+    assert rc == 0
+    assert posted_bodies
+    posted = posted_bodies[0]
+    assert "rec_synth_private" not in posted
+    assert "](" not in posted, "a private review's comment must carry no link"
+    assert "**verdict:** APPROVE" in posted
+    assert "**round:**" in posted
+
+
 def _assert_sent_verdict_only_record(calls, tok):
     """Pins what a private refusal test must still see go out BEFORE the Library
     answers: exactly the six accepted fields (CQ·557) — no prose, findings, paths,
@@ -20385,6 +21000,210 @@ def test_review_post_reposting_the_same_review_is_one_record_and_still_posts(
     assert rc1 == 0 and rc2 == 0
     assert len(record_calls) == 2, "review-post posts on each call; idempotency is the Library's job"
     assert len(posted) == 2, "each successful (2xx) Library write still posts its own PR comment"
+
+
+# --- E31 S1: the verdict/full PR-comment setting (projects.review_comment_mode) ---
+# Synthetic names throughout (review-mode-repo, review-mode-crew) — never a real crew's.
+
+
+def _set_review_comment_mode_registry(tmp_path, monkeypatch, *, install_wide=None,
+                                      per_repo=None, repo="review-mode-repo"):
+    """Point `projects.PROJECTS_JSON` at a tiny registry carrying only the E31 S1
+    comment-mode fields a test needs — the same `monkeypatch.setattr(projects,
+    "PROJECTS_JSON", ...)` override `_default_projects_registry`'s own docstring
+    describes, set after that autouse default so this one wins."""
+    unit = {
+        "class": "project", "display": "Review Mode Crew", "owner": "test-owner",
+        "home_dir": "<root>/review-mode-crew", "dirs": [], "crew": "review-mode-crew",
+        "lifecycle": "active", "products": [], "repos": [repo], "aliases": [], "kb": "local",
+    }
+    if per_repo is not None:
+        unit["review_comment_mode"] = {repo: per_repo}
+    raw = {"review-mode-crew": unit}
+    if install_wide is not None:
+        raw["_review_comment_mode"] = install_wide
+    path = tmp_path / "review-mode-projects.json"
+    path.write_text(json.dumps(raw))
+    monkeypatch.setattr(_projects, "PROJECTS_JSON", path)
+    _projects._load_raw.cache_clear()
+    return path
+
+
+def test_review_post_verdict_mode_posts_the_stamp_and_summary_line_with_no_prose(
+        agentctl, monkeypatch, tmp_path):
+    body = _review_post_body(tmp_path, text="Full prose that must never reach the PR.\n")
+    _patch_view(agentctl, monkeypatch, _GREEN)
+    _set_review_comment_mode_registry(tmp_path, monkeypatch, per_repo="verdict")
+    import issue_client
+    monkeypatch.setattr(issue_client, "post_review_record",
+                        lambda *a, **kw: {"status": "ok", "record": {"id": "rec_verdict_1"}})
+    posted_bodies = []
+
+    def fake_run(cmd, **kw):
+        if cmd[:3] == ["gh", "pr", "comment"]:
+            posted_bodies.append(Path(cmd[cmd.index("--body-file") + 1]).read_text())
+        return type("R", (), {"returncode": 0, "stdout": "https://x/1", "stderr": ""})()
+    monkeypatch.setattr(agentctl.subprocess, "run", fake_run)
+
+    rc = agentctl.main(["review-post", "--pr", "1", "--verdict", "APPROVE",
+                        "--agent", "reviewer", "--body-file", str(body),
+                        "--repo", "convivy/review-mode-repo", "--reviewed-commit", _SHA,
+                        "--run-id", "run-x", "--no-auto-ready"])
+    assert rc == 0
+    assert posted_bodies
+    comment = posted_bodies[0]
+    assert "Full prose that must never reach the PR." not in comment, (
+        "verdict mode must post no review prose")
+    assert "rec_verdict_1" in comment, "the Library record id must be carried"
+    stamp = agentctl.RP.parse(comment)
+    assert stamp is not None
+    assert stamp.verdict == "APPROVE" and stamp.reviewed_commit == _SHA
+
+
+def test_review_post_full_mode_posts_the_prose_too(agentctl, monkeypatch, tmp_path):
+    body = _review_post_body(tmp_path, text="Full prose that must reach the PR.\n")
+    _patch_view(agentctl, monkeypatch, _GREEN)
+    _set_review_comment_mode_registry(tmp_path, monkeypatch, per_repo="full")
+    import issue_client
+    monkeypatch.setattr(issue_client, "post_review_record",
+                        lambda *a, **kw: {"status": "ok", "record": {"id": "rec_full_1"}})
+    posted_bodies = []
+
+    def fake_run(cmd, **kw):
+        if cmd[:3] == ["gh", "pr", "comment"]:
+            posted_bodies.append(Path(cmd[cmd.index("--body-file") + 1]).read_text())
+        return type("R", (), {"returncode": 0, "stdout": "https://x/1", "stderr": ""})()
+    monkeypatch.setattr(agentctl.subprocess, "run", fake_run)
+
+    rc = agentctl.main(["review-post", "--pr", "1", "--verdict", "APPROVE",
+                        "--agent", "reviewer", "--body-file", str(body),
+                        "--repo", "convivy/review-mode-repo", "--reviewed-commit", _SHA,
+                        "--run-id", "run-x", "--no-auto-ready"])
+    assert rc == 0
+    assert posted_bodies
+    comment = posted_bodies[0]
+    assert "Full prose that must reach the PR." in comment, "full mode must post the prose"
+    assert "rec_full_1" in comment, "the Library record id must be carried"
+    stamp = agentctl.RP.parse(comment)
+    assert stamp is not None
+    assert stamp.verdict == "APPROVE" and stamp.reviewed_commit == _SHA
+
+
+def test_review_post_a_repo_set_to_full_differs_from_its_install_wide_sibling(
+        agentctl, monkeypatch, tmp_path):
+    """A repository explicitly set to `full` posts the prose while a sibling
+    with no setting of its own falls through to the install-wide `verdict`."""
+    unit_full = {
+        "class": "project", "display": "Full Mode Crew", "owner": "test-owner",
+        "home_dir": "<root>/full-mode-crew", "dirs": [], "crew": "full-mode-crew",
+        "lifecycle": "active", "products": [], "repos": ["full-mode-repo"], "aliases": [],
+        "kb": "local", "review_comment_mode": {"full-mode-repo": "full"},
+    }
+    unit_sibling = {
+        "class": "project", "display": "Sibling Crew", "owner": "test-owner",
+        "home_dir": "<root>/sibling-crew", "dirs": [], "crew": "sibling-crew",
+        "lifecycle": "active", "products": [], "repos": ["sibling-repo"], "aliases": [],
+        "kb": "local",
+    }
+    raw = {"_review_comment_mode": "verdict", "full-mode-crew": unit_full,
+           "sibling-crew": unit_sibling}
+    path = tmp_path / "sibling-projects.json"
+    path.write_text(json.dumps(raw))
+    monkeypatch.setattr(_projects, "PROJECTS_JSON", path)
+    _projects._load_raw.cache_clear()
+
+    _patch_view(agentctl, monkeypatch, _GREEN)
+    import issue_client
+    monkeypatch.setattr(issue_client, "post_review_record",
+                        lambda *a, **kw: {"status": "ok", "record": {"id": "rec_sibling"}})
+    posted_bodies = []
+
+    def fake_run(cmd, **kw):
+        if cmd[:3] == ["gh", "pr", "comment"]:
+            posted_bodies.append(Path(cmd[cmd.index("--body-file") + 1]).read_text())
+        return type("R", (), {"returncode": 0, "stdout": "https://x/1", "stderr": ""})()
+    monkeypatch.setattr(agentctl.subprocess, "run", fake_run)
+
+    body = _review_post_body(tmp_path, text="Sibling-check prose.\n")
+    rc_full = agentctl.main(["review-post", "--pr", "1", "--verdict", "APPROVE",
+                             "--agent", "reviewer", "--body-file", str(body),
+                             "--repo", "convivy/full-mode-repo", "--reviewed-commit", _SHA,
+                             "--run-id", "run-full", "--no-auto-ready"])
+    rc_sibling = agentctl.main(["review-post", "--pr", "1", "--verdict", "APPROVE",
+                                "--agent", "reviewer", "--body-file", str(body),
+                                "--repo", "convivy/sibling-repo", "--reviewed-commit", _SHA,
+                                "--run-id", "run-sibling", "--no-auto-ready"])
+    assert rc_full == 0 and rc_sibling == 0
+    assert len(posted_bodies) == 2
+    assert "Sibling-check prose." in posted_bodies[0], "full-mode-repo posts the prose"
+    assert "Sibling-check prose." not in posted_bodies[1], (
+        "sibling-repo, with no setting of its own, must fall through to the "
+        "install-wide verdict mode and post no prose")
+
+
+def test_review_post_renders_the_same_gate_answer_under_either_setting(
+        agentctl, monkeypatch, tmp_path):
+    """review-status reads only the stamp header (`review_protocol.parse`), so
+    the same review posted under `verdict` and under `full` must parse to the
+    same verdict, reviewed commit and agent, and feed the gate's own decision
+    (`review_protocol.evaluate_gate`) to the same PASS/FAIL answer."""
+    unit_verdict = {
+        "class": "project", "display": "Verdict Gate Crew", "owner": "test-owner",
+        "home_dir": "<root>/verdict-gate-crew", "dirs": [], "crew": "verdict-gate-crew",
+        "lifecycle": "active", "products": [], "repos": ["verdict-gate-repo"], "aliases": [],
+        "kb": "local", "review_comment_mode": {"verdict-gate-repo": "verdict"},
+    }
+    unit_full = {
+        "class": "project", "display": "Full Gate Crew", "owner": "test-owner",
+        "home_dir": "<root>/full-gate-crew", "dirs": [], "crew": "full-gate-crew",
+        "lifecycle": "active", "products": [], "repos": ["full-gate-repo"], "aliases": [],
+        "kb": "local", "review_comment_mode": {"full-gate-repo": "full"},
+    }
+    raw = {"verdict-gate-crew": unit_verdict, "full-gate-crew": unit_full}
+    path = tmp_path / "gate-projects.json"
+    path.write_text(json.dumps(raw))
+    monkeypatch.setattr(_projects, "PROJECTS_JSON", path)
+    _projects._load_raw.cache_clear()
+
+    _patch_view(agentctl, monkeypatch, _GREEN)
+    import issue_client
+    monkeypatch.setattr(issue_client, "post_review_record",
+                        lambda *a, **kw: {"status": "ok", "record": {"id": "rec_gate"}})
+    posted_bodies = []
+
+    def fake_run(cmd, **kw):
+        if cmd[:3] == ["gh", "pr", "comment"]:
+            posted_bodies.append(Path(cmd[cmd.index("--body-file") + 1]).read_text())
+        return type("R", (), {"returncode": 0, "stdout": "https://x/1", "stderr": ""})()
+    monkeypatch.setattr(agentctl.subprocess, "run", fake_run)
+
+    body = _review_post_body(tmp_path, text="Gate-parity prose.\n")
+    rc_verdict = agentctl.main(["review-post", "--pr", "1", "--verdict", "APPROVE",
+                               "--agent", "reviewer", "--body-file", str(body),
+                               "--repo", "convivy/verdict-gate-repo",
+                               "--reviewed-commit", _SHA, "--run-id", "run-v",
+                               "--no-auto-ready"])
+    rc_full = agentctl.main(["review-post", "--pr", "1", "--verdict", "APPROVE",
+                             "--agent", "reviewer", "--body-file", str(body),
+                             "--repo", "convivy/full-gate-repo",
+                             "--reviewed-commit", _SHA, "--run-id", "run-f",
+                             "--no-auto-ready"])
+    assert rc_verdict == 0 and rc_full == 0
+    assert len(posted_bodies) == 2
+    assert "Gate-parity prose." not in posted_bodies[0], "verdict mode must post no prose"
+    assert "Gate-parity prose." in posted_bodies[1], "full mode must post the prose"
+    stamp_verdict = agentctl.RP.parse(posted_bodies[0])
+    stamp_full = agentctl.RP.parse(posted_bodies[1])
+    assert stamp_verdict is not None and stamp_full is not None
+    assert (stamp_verdict.verdict, stamp_verdict.reviewed_commit, stamp_verdict.agent) == (
+        stamp_full.verdict, stamp_full.reviewed_commit, stamp_full.agent)
+
+    gate_verdict = agentctl.RP.evaluate_gate(
+        head=_SHA, stamps=[stamp_verdict], required_agents=["reviewer"], ci_green=True)
+    gate_full = agentctl.RP.evaluate_gate(
+        head=_SHA, stamps=[stamp_full], required_agents=["reviewer"], ci_green=True)
+    assert gate_verdict.ok and gate_full.ok
+    assert gate_verdict.ok == gate_full.ok
 
 
 @pytest.mark.rich_registry
@@ -34312,7 +35131,8 @@ def _git_ok(cwd, *args):
 
 
 def _detached_main_setup(agentctl, tmp_path, monkeypatch, runs_root, *, agent,
-                         with_origin=True, resolved=None, repo="demo", is_private=False):
+                         with_origin=True, resolved=None, repo="demo", is_private=False,
+                         git_init=True):
     """A tmp root holding a primary `demo` with a bare remote whose main is one
     commit AHEAD of the primary's local main, and a stub knowledge-ctx that runs
     the real `_is_spawn_owned_worktree`. `with_origin=False` builds the primary
@@ -34325,8 +35145,14 @@ def _detached_main_setup(agentctl, tmp_path, monkeypatch, runs_root, *, agent,
     `_is_private_dispatch` is monkeypatched to return; pass `None` to leave the
     real one in place instead, reading `repo` against the shared default
     registry (`tests/conftest.py`'s `example-private-crew` row, for a test that
-    needs the genuine privacy check rather than a fixed stand-in). Returns a
-    namespace of the moving parts."""
+    needs the genuine privacy check rather than a fixed stand-in), or against
+    whatever registry the caller has already pointed `projects.PROJECTS_JSON`
+    at. `git_init=False` leaves `primary` a plain, empty directory with no
+    `.git` at all — a private crew's home that is not a git checkout
+    (platform/decisions/0043's fourth surface) — and `local_main`/`remote_main`
+    are then both `None`; every git/remote setup below is skipped, and
+    `with_origin` is meaningless in that case (callers pass `with_origin=False`
+    alongside it). Returns a namespace of the moving parts."""
     import types
     for k, v in {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
                  "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com",
@@ -34335,28 +35161,32 @@ def _detached_main_setup(agentctl, tmp_path, monkeypatch, runs_root, *, agent,
     root = tmp_path / "root"
     primary = root / repo
     primary.mkdir(parents=True)
-    remote = tmp_path / "remote.git"
-    _git_ok(tmp_path, "init", "-q", "--bare", "-b", "main", str(remote))
-    _git_ok(primary, "init", "-q", "-b", "main")
-    (primary / "README.md").write_text("one\n")
-    _git_ok(primary, "add", "-A")
-    _git_ok(primary, "commit", "-q", "-m", "one")
-    if with_origin:
-        _git_ok(primary, "remote", "add", "origin", str(remote))
-        _git_ok(primary, "push", "-q", "-u", "origin", "main")
-        other = tmp_path / "other"
-        _git_ok(tmp_path, "clone", "-q", str(remote), str(other))
-        (other / "README.md").write_text("two\n")
-        _git_ok(other, "commit", "-qam", "two")
-        _git_ok(other, "push", "-q", "origin", "main")
-        _git_ok(primary, "fetch", "-q", "origin")
-    local_main = _git_ok(primary, "rev-parse", "refs/heads/main")
-    if with_origin:
-        remote_main = _git_ok(primary, "rev-parse", "refs/remotes/origin/main")
-        assert local_main != remote_main
+    if git_init:
+        remote = tmp_path / "remote.git"
+        _git_ok(tmp_path, "init", "-q", "--bare", "-b", "main", str(remote))
+        _git_ok(primary, "init", "-q", "-b", "main")
+        (primary / "README.md").write_text("one\n")
+        _git_ok(primary, "add", "-A")
+        _git_ok(primary, "commit", "-q", "-m", "one")
+        if with_origin:
+            _git_ok(primary, "remote", "add", "origin", str(remote))
+            _git_ok(primary, "push", "-q", "-u", "origin", "main")
+            other = tmp_path / "other"
+            _git_ok(tmp_path, "clone", "-q", str(remote), str(other))
+            (other / "README.md").write_text("two\n")
+            _git_ok(other, "commit", "-qam", "two")
+            _git_ok(other, "push", "-q", "origin", "main")
+            _git_ok(primary, "fetch", "-q", "origin")
+        local_main = _git_ok(primary, "rev-parse", "refs/heads/main")
+        if with_origin:
+            remote_main = _git_ok(primary, "rev-parse", "refs/remotes/origin/main")
+            assert local_main != remote_main
+        else:
+            remote_main = None
+            assert _git_ok(primary, "remote") == ""
     else:
+        local_main = None
         remote_main = None
-        assert _git_ok(primary, "remote") == ""
 
     # The co's own interactive render, which no dispatch may touch.
     (primary / ".claude" / "agents").mkdir(parents=True)
@@ -35527,6 +36357,147 @@ def test_a_private_dispatch_never_captures_the_primarys_document_set(
     assert meta.get("docs_unavailable_reason") == "render skipped for local/private dispatch"
     assert meta.get("profile_render_skipped") == "primary-checkout"
     assert calls == [], "a private dispatch must never open .profile-documents.json"
+
+
+# --- a private crew whose home is not a git checkout at all (platform/
+# decisions/0043's fourth surface, extended: `_registry_primary_for` no
+# longer requires `.git` for a private unit) ---------------------------------
+
+
+def test_a_dry_run_spawn_resolves_a_private_crews_non_git_home(
+        agentctl, tmp_path, monkeypatch, runs_root):
+    """`--dry-run` must resolve `--on example-private-repo` through the same
+    `worktrees._primary_for` a real dispatch's own worktree allocation calls
+    (`W.allocate_worktree(repo, purpose=None)`), land this run's directory
+    under the crew's own `agent-runs`, and never touch the plain directory
+    with git — `git_init=False` leaves `s.primary` with no `.git` at all."""
+    original_create_run_dir = agentctl.T.create_run_dir
+    s = _detached_main_setup(agentctl, tmp_path, monkeypatch, runs_root, agent="scout",
+                             repo="example-private-repo", with_origin=False, is_private=None,
+                             git_init=False)
+    s.args.profile = None
+    assert not (s.primary / ".git").exists()
+
+    rc, run_id = _dispatch_to_completion(agentctl, s, monkeypatch, original_create_run_dir)
+    assert rc == 0
+
+    rd = agentctl.T.run_dir(run_id, root=s.primary / agentctl.PRIVATE_RUN_SUBDIR)
+    assert rd.is_dir()
+    meta = json.loads((rd / "meta.json").read_text())
+    assert meta.get("worktree") == str(s.primary)
+    assert not (s.primary / ".git").exists(), (
+        "a private dispatch must never initialise a git repo in its own home")
+
+
+def test_a_real_spawn_with_claude_stubbed_resolves_a_private_crews_non_git_home(
+        agentctl, tmp_path, monkeypatch, runs_root):
+    """The same resolution, driven through a REAL (non-`--dry-run`) dispatch
+    with `claude` stubbed — walking the whole `keeps_primary` path end to
+    end: `allocate_worktree`'s reuse branch, `_link_primary_venv`, the
+    worktree directive, the finalize-time git-status reads and
+    `_commits_since`, and the run's own meta.json — all against a primary
+    that is not a git checkout at all."""
+    original_create_run_dir = agentctl.T.create_run_dir
+    s = _detached_main_setup(agentctl, tmp_path, monkeypatch, runs_root, agent="scout",
+                             repo="example-private-repo", with_origin=False, is_private=None,
+                             git_init=False)
+    s.args.profile = None
+    s.args.dry_run = False
+    monkeypatch.setattr(agentctl.T, "create_run_dir", original_create_run_dir)
+
+    stub = tmp_path / "claude-stub-nongit"
+    stub.write_text(
+        "#!/bin/sh\n"
+        "printf '%s\\n' "
+        "'{\"type\":\"result\",\"subtype\":\"success\",\"model\":\"sonnet\","
+        "\"usage\":{\"input_tokens\":1,\"output_tokens\":1,"
+        "\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0},"
+        "\"total_cost_usd\":0.0}'\n"
+        "exit 0\n"
+    )
+    stub.chmod(0o755)
+    monkeypatch.setattr(agentctl, "CLAUDE_BIN", str(stub))
+
+    rc, run_id = agentctl._spawn_dispatch(s.args)
+    assert rc == 0
+
+    rd = agentctl.T.run_dir(run_id, root=s.primary / agentctl.PRIVATE_RUN_SUBDIR)
+    assert rd.is_dir()
+    meta = json.loads((rd / "meta.json").read_text())
+    assert meta.get("worktree") == str(s.primary)
+    assert not (s.primary / ".git").exists(), (
+        "a private dispatch must never initialise a git repo in its own home")
+
+
+def test_a_dry_run_spawn_resolves_a_private_crews_non_git_home_with_a_real_venv(
+        agentctl, tmp_path, monkeypatch, runs_root):
+    """The non-git private home from the sibling test above, but carrying a
+    real `.venv` directory of its own (round-1 review finding, PR #1272):
+    `allocate_worktree`'s `purpose is None` branch passes the primary as
+    both of `_link_primary_venv`'s arguments, so a real `.venv` there is the
+    venv already in place, not a conflict with itself."""
+    original_create_run_dir = agentctl.T.create_run_dir
+    s = _detached_main_setup(agentctl, tmp_path, monkeypatch, runs_root, agent="scout",
+                             repo="example-private-repo", with_origin=False, is_private=None,
+                             git_init=False)
+    s.args.profile = None
+    (s.primary / ".venv" / "bin").mkdir(parents=True)
+
+    rc, run_id = _dispatch_to_completion(agentctl, s, monkeypatch, original_create_run_dir)
+    assert rc == 0
+
+    rd = agentctl.T.run_dir(run_id, root=s.primary / agentctl.PRIVATE_RUN_SUBDIR)
+    assert rd.is_dir()
+    meta = json.loads((rd / "meta.json").read_text())
+    assert meta.get("worktree") == str(s.primary)
+    assert (s.primary / ".venv").is_dir()
+    assert not (s.primary / ".venv").is_symlink()
+
+
+def test_a_real_spawn_with_claude_stubbed_resolves_a_private_crews_non_git_home_with_a_real_venv(
+        agentctl, tmp_path, monkeypatch, runs_root):
+    """The same real-`.venv` home as above, driven through a REAL (non-
+    `--dry-run`) dispatch with `claude` stubbed — adding, on top of what the
+    dry-run sibling test above already walks through `allocate_worktree` and
+    `_link_primary_venv`, the steps `_run_session` only reaches past its own
+    `if args.dry_run:` branch: `_preflight_python_worktree` against the
+    worktree's own venv, and the stubbed `claude` launch itself."""
+    original_create_run_dir = agentctl.T.create_run_dir
+    s = _detached_main_setup(agentctl, tmp_path, monkeypatch, runs_root, agent="scout",
+                             repo="example-private-repo", with_origin=False, is_private=None,
+                             git_init=False)
+    s.args.profile = None
+    s.args.dry_run = False
+    monkeypatch.setattr(agentctl.T, "create_run_dir", original_create_run_dir)
+    venv_bin = s.primary / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    # A real, runnable python so `_preflight_python_worktree` passes too —
+    # this dispatch must walk the whole `keeps_primary` path, preflight
+    # included, not just `_link_primary_venv` in isolation.
+    (venv_bin / "python").symlink_to(sys.executable)
+
+    stub = tmp_path / "claude-stub-nongit-venv"
+    stub.write_text(
+        "#!/bin/sh\n"
+        "printf '%s\\n' "
+        "'{\"type\":\"result\",\"subtype\":\"success\",\"model\":\"sonnet\","
+        "\"usage\":{\"input_tokens\":1,\"output_tokens\":1,"
+        "\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0},"
+        "\"total_cost_usd\":0.0}'\n"
+        "exit 0\n"
+    )
+    stub.chmod(0o755)
+    monkeypatch.setattr(agentctl, "CLAUDE_BIN", str(stub))
+
+    rc, run_id = agentctl._spawn_dispatch(s.args)
+    assert rc == 0
+
+    rd = agentctl.T.run_dir(run_id, root=s.primary / agentctl.PRIVATE_RUN_SUBDIR)
+    assert rd.is_dir()
+    meta = json.loads((rd / "meta.json").read_text())
+    assert meta.get("worktree") == str(s.primary)
+    assert (s.primary / ".venv").is_dir()
+    assert not (s.primary / ".venv").is_symlink()
 
 
 # --- ARCH-322 round 3: a symlinked private run root refuses the dispatch ----
@@ -39517,7 +40488,9 @@ def test_review_post_comment_mints_a_verdict_token_scoped_to_the_repo(
 
     The comment post mints its own `verdict` token, scoped to the one
     repository being posted to, logs the dispatch run-id as the mint's
-    caller, and the token's bytes reach neither stdout nor stderr."""
+    caller, and the token's bytes reach neither stdout nor stderr. The round
+    count's own `gh pr view` read (`_review_post_round`, E31 S2) mints a
+    second, `read`-verb token, scoped to the same repository."""
     repo = "convivy/agent-platform"
     _rd, _wt = _mk_findable_review_run_dir(agentctl, monkeypatch, tmp_path, run_id="run-test",
                                            pr="5", repo="agent-platform", review_sha=_SHA)
@@ -39527,6 +40500,8 @@ def test_review_post_comment_mints_a_verdict_token_scoped_to_the_repo(
     body = _review_post_body(tmp_path, "Reviewed. Needs a fix.\n")
     _s3_stub_gh_app_mint(monkeypatch, agentctl, tmp_path, token="ghs_s4_verdict_token")
     log = _s3_write_stub_gh(tmp_path, monkeypatch, responses=[
+        {"match": ["pr", "view"],
+         "stdout": json.dumps({"headRefOid": _SHA, "comments": []}) + "\n"},
         {"match": ["pr", "comment"],
          "stdout": "https://github.com/convivy/agent-platform/pull/5\n"},
     ])
@@ -39539,13 +40514,15 @@ def test_review_post_comment_mints_a_verdict_token_scoped_to_the_repo(
 
     assert rc == 0, out.err
     calls = _s3_read_gh_calls(log)
-    assert len(calls) == 1, calls
-    assert calls[0]["argv"][:2] == ["pr", "comment"]
-    assert calls[0]["GH_TOKEN"] == "ghs_s4_verdict_token"
-    assert calls[0]["GH_PROMPT_DISABLED"] == "1"
-    assert calls[0]["GH_CONFIG_DIR_STATE"] == "empty", calls[0]
-    assert not Path(calls[0]["GH_CONFIG_DIR"]).exists()
-    assert _s3_mint_log_entries(tmp_path) == [("verdict", repo)]
+    assert len(calls) == 2, calls
+    assert calls[0]["argv"][:2] == ["pr", "view"]
+    assert calls[1]["argv"][:2] == ["pr", "comment"]
+    for c in calls:
+        assert c["GH_TOKEN"] == "ghs_s4_verdict_token"
+        assert c["GH_PROMPT_DISABLED"] == "1"
+        assert c["GH_CONFIG_DIR_STATE"] == "empty", c
+        assert not Path(c["GH_CONFIG_DIR"]).exists()
+    assert _s3_mint_log_entries(tmp_path) == [("verdict", repo), ("read", repo)]
     raw = [json.loads(ln) for ln in (tmp_path / "s3-mint-log.jsonl").read_text().splitlines()]
     mint_entries = [e for e in raw if "permissions" in e]
     assert mint_entries and mint_entries[0]["caller"] == "run-test", (
@@ -39560,7 +40537,9 @@ def test_review_post_approve_auto_ready_still_mints_through_mark_pr_ready(
     """Auto-ready (`_mark_pr_ready`) already mints through S3's own
     `_gh_run_env` helper; this pins that it still does when reached from
     `review-post`'s own path, on top of the ONE `verdict` token review-post
-    itself now mints for the comment post (E10 S4)."""
+    itself now mints for the comment post (E10 S4), and on top of the round
+    count's own `read`-verb mint (`_review_post_round`, E31 S2), which runs
+    first since the round is computed before the comment is built."""
     repo = "convivy/agent-platform"
     _rd, _wt = _mk_findable_review_run_dir(agentctl, monkeypatch, tmp_path, run_id="run-test",
                                            pr="5", repo="agent-platform", review_sha=_SHA)
@@ -39593,9 +40572,9 @@ def test_review_post_approve_auto_ready_still_mints_through_mark_pr_ready(
     assert rc == 0, out.err
     calls = _s3_read_gh_calls(log)
     assert [c["argv"][:2] for c in calls] == [
-        ["pr", "comment"], ["pr", "view"], ["pr", "ready"], ["pr", "view"]]
+        ["pr", "view"], ["pr", "comment"], ["pr", "view"], ["pr", "ready"], ["pr", "view"]]
     assert _s3_mint_log_entries(tmp_path) == [
-        ("verdict", repo), ("read", repo), ("pr-ready", repo), ("read", repo)]
+        ("verdict", repo), ("read", repo), ("read", repo), ("pr-ready", repo), ("read", repo)]
 
 
 def test_review_post_failed_mint_posts_nothing_and_leaves_the_run_errored(
@@ -39873,8 +40852,147 @@ def test_review_post_auto_ready_mints_the_pr_ready_verb(
     ready_calls = [c for c in calls if c["argv"][:2] == ["pr", "ready"]]
     assert len(ready_calls) == 1, calls
     assert ready_calls[0]["GH_TOKEN"] == "ghs_s3_test_token"
+    # The round count's own `read` mint (`_review_post_round`, E31 S2) runs
+    # before the comment is built, ahead of auto-ready's own `read` mint.
     assert _s3_mint_log_entries(tmp_path) == [
-        ("verdict", repo), ("read", repo), ("pr-ready", repo), ("read", repo)]
+        ("verdict", repo), ("read", repo), ("read", repo), ("pr-ready", repo), ("read", repo)]
+
+
+# --- E31 S2: the round count and the Library-record link `_review_post_round`
+# / `render_summary_line` add to the posted comment --------------------------
+# Synthetic names throughout (round-synth-*) — never a real run's.
+
+
+def test_review_post_round_counts_the_roles_prior_authenticated_stamps_plus_one(
+        agentctl, monkeypatch):
+    """`_review_post_round` (E31 S2): the round is `role`'s own prior
+    authenticated round count (`kb_merge.rounds_by_role`, the same counter
+    `agentctl jcard-merge` already applies to `_review_status_decision`'s
+    stamps) plus one, for the round this post is about — two prior
+    `reviewer` runs (distinct run-ids) make this the third, and a third
+    stamp under a different role must not count toward it."""
+    import contextlib
+    _trust_all_stamps(agentctl, monkeypatch)
+    monkeypatch.setattr(agentctl, "_gh_run_env",
+                        lambda repo, verb: contextlib.nullcontext({}))
+    comments = [
+        _stamp_comment(agentctl, "reviewer", "a" * 40, run_id="round-synth-1"),
+        _stamp_comment(agentctl, "reviewer", "a" * 40, run_id="round-synth-2"),
+        _stamp_comment(agentctl, "security-reviewer", "a" * 40, run_id="round-synth-3"),
+    ]
+    monkeypatch.setattr(
+        agentctl, "_gh_pr_json",
+        lambda pr, fields, repo=None, env=None: {"headRefOid": "a" * 40, "comments": comments})
+
+    result = agentctl._review_post_round("7", "convivy/round-synth-repo",
+                                         "round-synth-repo", "reviewer")
+
+    assert result == 3
+
+
+def test_review_post_round_excludes_this_runs_own_earlier_stamp(agentctl, monkeypatch):
+    """A repost of the same review — which the codebase supports and tests —
+    must show the same round as the first post (PR #1275 round 1, reviewer):
+    the stamp THIS run already posted is not a prior round and must be
+    dropped before counting, not counted as one more round on top of
+    itself."""
+    import contextlib
+    _trust_all_stamps(agentctl, monkeypatch)
+    monkeypatch.setattr(agentctl, "_gh_run_env",
+                        lambda repo, verb: contextlib.nullcontext({}))
+    comments = [
+        _stamp_comment(agentctl, "reviewer", "a" * 40, run_id="round-synth-1"),
+        _stamp_comment(agentctl, "reviewer", "a" * 40, run_id="round-synth-2"),
+    ]
+    monkeypatch.setattr(
+        agentctl, "_gh_pr_json",
+        lambda pr, fields, repo=None, env=None: {"headRefOid": "a" * 40, "comments": comments})
+
+    result = agentctl._review_post_round("7", "convivy/round-synth-repo",
+                                         "round-synth-repo", "reviewer",
+                                         "round-synth-2")
+
+    assert result == 2
+
+
+def test_review_post_round_read_failure_renders_unknown_and_still_posts(
+        agentctl, monkeypatch, tmp_path):
+    """The round is display only and gates nothing (E31 S2): a failed stamp
+    read — here, a mint failure on the round's own `read`-verb token — must
+    never block the post. The comment still goes up, with `?` where the
+    round would have been."""
+    import contextlib
+    body = _review_post_body(tmp_path)
+    _patch_view(agentctl, monkeypatch, _GREEN)
+    import issue_client
+    monkeypatch.setattr(issue_client, "post_review_record",
+                        lambda *a, **kw: {"status": "ok", "record": {"id": "rec_round_fail"}})
+    posted_bodies = []
+
+    def fake_run(cmd, **kw):
+        if cmd[:3] == ["gh", "pr", "comment"]:
+            posted_bodies.append(Path(cmd[cmd.index("--body-file") + 1]).read_text())
+        return type("R", (), {"returncode": 0, "stdout": "https://x/1", "stderr": ""})()
+    monkeypatch.setattr(agentctl.subprocess, "run", fake_run)
+
+    real_gh_run_env = agentctl._gh_run_env  # the autouse ambient-env stub
+    read_attempts = []
+
+    @contextlib.contextmanager
+    def flaky_gh_run_env(repo, verb):
+        if verb == "read":
+            read_attempts.append((repo, verb))
+            raise agentctl.GA.Unreadable("no network in this sandbox")
+        with real_gh_run_env(repo, verb) as env:
+            yield env
+    monkeypatch.setattr(agentctl, "_gh_run_env", flaky_gh_run_env)
+
+    rc = agentctl.main(["review-post", "--pr", "1", "--verdict", "APPROVE",
+                        "--agent", "reviewer", "--body-file", str(body),
+                        "--repo", "convivy/outfitter", "--reviewed-commit", _SHA,
+                        "--run-id", "round-synth-fail", "--no-auto-ready"])
+
+    assert read_attempts, "the round must actually attempt its own read-verb mint"
+    assert rc == 0
+    assert posted_bodies
+    stamp = agentctl.RP.parse(posted_bodies[0])
+    assert stamp is not None and stamp.verdict == "APPROVE"
+    assert "**round:** ?" in posted_bodies[0]
+
+
+def test_review_post_completes_despite_a_malformed_record_url_template(
+        agentctl, monkeypatch, tmp_path):
+    """PR #1275 round 1 (all three reviewers): a malformed
+    `_review_record_url_template` setting must never crash a post, after
+    the Library record is already written. `projects.review_record_url_
+    template` is stubbed directly, bypassing its own registry-reader
+    validation, to prove the SEPARATE catch at `render_summary_line`'s
+    format call keeps a post with a bad template alive end to end."""
+    body = _review_post_body(tmp_path)
+    _patch_view(agentctl, monkeypatch, _GREEN)
+    import issue_client
+    monkeypatch.setattr(
+        issue_client, "post_review_record",
+        lambda *a, **kw: {"status": "ok", "record": {"id": "rec_template_synth"}})
+    monkeypatch.setattr(agentctl.projects, "review_record_url_template",
+                        lambda: "https://reviews.example.test/r/{id}")
+    posted_bodies = []
+
+    def fake_run(cmd, **kw):
+        if cmd[:3] == ["gh", "pr", "comment"]:
+            posted_bodies.append(Path(cmd[cmd.index("--body-file") + 1]).read_text())
+        return type("R", (), {"returncode": 0, "stdout": "https://x/1", "stderr": ""})()
+    monkeypatch.setattr(agentctl.subprocess, "run", fake_run)
+
+    rc = agentctl.main(["review-post", "--pr", "1", "--verdict", "APPROVE",
+                        "--agent", "reviewer", "--body-file", str(body),
+                        "--repo", "convivy/outfitter", "--reviewed-commit", _SHA,
+                        "--run-id", "template-synth-run", "--no-auto-ready"])
+
+    assert rc == 0
+    assert posted_bodies
+    assert "rec_template_synth" in posted_bodies[0]
+    assert "](" not in posted_bodies[0], "a malformed template must not produce a link"
 
 
 # --- E10 S3-successor: pr-edit/pr-comment/pr-close/pr-reopen/release create

@@ -69,7 +69,7 @@ SESSION_TREE_KIND = "activity-session-tree"
 _TREE_POST_DEADLINE_SECONDS = 600
 
 # Both _NODE_KEEP and _SESSION_KEEP are allowlists, on purpose: the snapshot feeds the
-# team.convivy.com surface, so it's fail-closed — a field is carried only if named here.
+# shared team surface, so it's fail-closed — a field is carried only if named here.
 # A future cost_join field that happens to embed content is therefore dropped until it's
 # explicitly reviewed and added, rather than silently passing through (PR #56 security
 # review). `task`, `label`, `nodes` are NOT in these tuples; they're handled explicitly
@@ -88,7 +88,7 @@ _SESSION_KEEP = (
 # Task/label redaction is FAIL-CLOSED. The /activity scan is opt-out — every
 # project-root session now surfaces (was a single-product allowlist) — so only
 # a project the registry marks `task_text_public: true` shows its free-text
-# task/label on the shared team.convivy.com surface. Every other project — a
+# task/label on the shared team surface. Every other project — a
 # data-local product whose prompts embed personal content (ARCH-243 / ADR-0027),
 # or any new/unrecognized product — has task+label redacted by default, so
 # broadening the scan can never leak personal content before a project is

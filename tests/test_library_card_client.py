@@ -227,10 +227,11 @@ def test_a_successful_redemption_writes_the_handle_file_0600_in_a_0700_dir(
         lambda slip_id, run_id: IC.RedeemCardResult(
             ok=True, handle="handle-abc", card_id="card_1", protocol_version=1, grant={}))
 
-    handle_file, card_id = agentctl._checkout_and_redeem_card(
+    handle_file, card_id, slip_id = agentctl._checkout_and_redeem_card(
         "issue_test", "run-x", repo="agent-platform", agent_name="coder", profile="p")
 
     assert card_id == "card_1"
+    assert slip_id == "slip_x"
     assert handle_file == tmp_path / ".orient-control" / "run-cards" / "run-x"
     assert handle_file.read_text() == "handle-abc"
     assert oct(handle_file.stat().st_mode)[-3:] == "600"
@@ -611,21 +612,28 @@ def test_a_successful_card_step_reaches_spawn_claude_with_the_handle_file_and_no
     meta = json.loads((run_dir / "meta.json").read_text())
     assert meta["library_card"] == "held"
     assert meta["card_id"] == "card_ok"
+    assert meta["slip_id"] == "slip_ok"
 
-    # The handle and slip_id appear in no file under the run's own directory
-    # or worktree, nor in argv or the captured environment — never under
+    # The handle appears in no file under the run's own directory or
+    # worktree, nor in argv or the captured environment — never under
     # `.orient-control`, which legitimately holds the handle file outside
-    # the run's own sandbox. A planted control string proves this scoped
-    # scan itself can find something.
+    # the run's own sandbox. slip_id is excluded from this scan at
+    # meta.json alone (E3·9, issue_01M8DV3MWHXBQFXWG58Q91E8RP): recorded
+    # there deliberately, at card redeem, so `_finalize_run` can read it
+    # back for the Library's docs-consulted post — everywhere else it must
+    # still never appear. A planted control string proves this scoped scan
+    # itself can find something.
     control = "CONTROL-STRING-proves-the-scan-works-7f3a"
     (run_dir / "control-marker.txt").write_text(control)
     found_control = False
+    meta_path = run_dir / "meta.json"
     for base in (run_dir, worktree):
         for path in Path(base).rglob("*"):
             if path.is_file():
                 text = path.read_bytes().decode("utf-8", errors="replace")
                 assert "HANDLE-SECRET-xyz" not in text, f"handle leaked into {path}"
-                assert "slip_ok" not in text, f"slip_id leaked into {path}"
+                if path != meta_path:
+                    assert "slip_ok" not in text, f"slip_id leaked into {path}"
                 if control in text:
                     found_control = True
     assert found_control, "the scoped scan itself must be able to find a planted string"

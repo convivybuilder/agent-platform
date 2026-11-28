@@ -13,10 +13,15 @@ never writes anything; it only derives from what `telemetry.append_tool_call`
 has already appended, which is why it works for a run that is still running
 and has not finalized `docs_consulted.json` yet.
 
-NOT THE LIBRARY'S READ RECORD. Phase 5's bundle-miss and bundle-waste
-measures need the Library to capture reads per library card; what this
-module derives is this ONE run's own tool-call log, read for display in
-Deck, and must not become the input to those measures.
+THIS IS ALSO THE LIBRARY'S READ RECORD, as of E3·9 (agreed 2026-11-26).
+The Library's bundle-miss and bundle-waste measures need a read signal per
+library card, and the Library chose this module's own derivation as that
+read half: `bin/agentctl`'s `_post_docs_consulted_signal` takes
+`fetched_and_searched`'s `"knowledge"` rows and posts them as the
+`run.docs_consulted` signal those measures read. Every entry is still
+self-reported by the run it describes, as the paragraph below states, and
+the measures inherit that the same way every other caller of this module
+does.
 
 Entries share the `id` / `kind` field names with the given-set half so Deck
 can line the two lists up, even though the two halves choose their own

@@ -328,6 +328,20 @@ def test_validate_registry_refuses_a_co_cockpit_gate_without_crew_cockpit():
         projects.validate_registry(doc)
 
 
+@pytest.mark.parametrize("value", ("black-box", "excluded"))
+def test_validate_registry_accepts_a_valid_reporting_value(value):
+    doc = _valid_doc()
+    doc["widget"]["reporting"] = value
+    projects.validate_registry(doc)  # must not raise
+
+
+def test_validate_registry_refuses_an_unknown_reporting_value():
+    doc = _valid_doc()
+    doc["widget"]["reporting"] = "hidden"
+    with pytest.raises(ValueError, match="reporting 'hidden' must be one of"):
+        projects.validate_registry(doc)
+
+
 def test_validate_registry_refuses_a_bad_co_cockpit_gate():
     doc = _valid_doc()
     doc["widget"]["crew_cockpit"] = True
@@ -474,6 +488,34 @@ def test_walled_off_slugs_reads_the_field_not_private(tmp_path, monkeypatch):
     projects._load_raw.cache_clear()
 
 
+def test_reporting_value_returns_each_valid_value(tmp_path, monkeypatch):
+    raw = {
+        "parlor": _crafted_unit(["parlor"], reporting="black-box"),
+        "ridge": _crafted_unit(["ridge"], reporting="excluded"),
+    }
+    _write_registry(tmp_path, monkeypatch, raw)
+    assert projects.reporting_value("parlor") == "black-box"
+    assert projects.reporting_value("ridge") == "excluded"
+    projects._load_raw.cache_clear()
+
+
+def test_reporting_value_is_none_when_absent(tmp_path, monkeypatch):
+    raw = {"finch": _crafted_unit(["finch"])}
+    _write_registry(tmp_path, monkeypatch, raw)
+    assert projects.reporting_value("finch") is None
+    assert projects.reporting_value("no-such-unit") is None
+    projects._load_raw.cache_clear()
+
+
+def test_reporting_value_is_none_and_warns_for_an_unknown_value(tmp_path, monkeypatch, capsys):
+    raw = {"parlor": _crafted_unit(["parlor"], reporting="hidden")}
+    _write_registry(tmp_path, monkeypatch, raw)
+    assert projects.reporting_value("parlor") is None
+    err = capsys.readouterr().err
+    assert "parlor" in err and "hidden" in err
+    projects._load_raw.cache_clear()
+
+
 def test_a_crew_row_carrying_entity_loads_through_projects_py(tmp_path, monkeypatch):
     """`entity` (platform/decisions/0099 item 7, E44) is a string or `null` on
     a crew's row — this registry reader must accept either without refusing
@@ -551,6 +593,307 @@ def test_default_profile_overrides_is_only_the_repos_with_an_override(
     _write_registry(tmp_path, monkeypatch, raw)
     assert projects.default_profile_overrides() == {"example-repo": "example-profile"}
     projects._load_raw.cache_clear()
+
+
+# --- review_comment_mode (E31 S1: agentctl review-post / review_launch's ----
+# --- verdict-only vs. full PR comment setting) -------------------------------
+
+
+def test_review_comment_mode_per_repo_wins_over_install_wide_and_default(
+        tmp_path, monkeypatch):
+    raw = {
+        "_review_comment_mode": "full",
+        "example-crew": _crafted_unit(
+            ["example-repo"], review_comment_mode={"example-repo": "verdict"}),
+    }
+    _write_registry(tmp_path, monkeypatch, raw)
+    assert projects.review_comment_mode("example-repo") == "verdict"
+    projects._load_raw.cache_clear()
+
+
+def test_review_comment_mode_falls_back_to_the_install_wide_key(tmp_path, monkeypatch):
+    raw = {
+        "_review_comment_mode": "verdict",
+        "example-crew": _crafted_unit(["example-repo"]),
+    }
+    _write_registry(tmp_path, monkeypatch, raw)
+    assert projects.review_comment_mode("example-repo") == "verdict"
+    projects._load_raw.cache_clear()
+
+
+def test_review_comment_mode_defaults_to_full_with_neither_setting(tmp_path, monkeypatch):
+    raw = {"example-crew": _crafted_unit(["example-repo"])}
+    _write_registry(tmp_path, monkeypatch, raw)
+    assert projects.review_comment_mode("example-repo") == "full"
+    assert projects.DEFAULT_REVIEW_COMMENT_MODE == "full"
+    projects._load_raw.cache_clear()
+
+
+def test_review_comment_mode_an_unknown_per_repo_value_falls_back_with_a_warning(
+        tmp_path, monkeypatch, capsys):
+    raw = {
+        "_review_comment_mode": "verdict",
+        "example-crew": _crafted_unit(
+            ["example-repo"], review_comment_mode={"example-repo": "bogus"}),
+    }
+    _write_registry(tmp_path, monkeypatch, raw)
+    assert projects.review_comment_mode("example-repo") == "full"
+    err = capsys.readouterr().err
+    assert "bogus" in err and "example-repo" in err
+    projects._load_raw.cache_clear()
+
+
+def test_review_comment_mode_an_unknown_install_wide_value_falls_back_with_a_warning(
+        tmp_path, monkeypatch, capsys):
+    raw = {
+        "_review_comment_mode": "bogus",
+        "example-crew": _crafted_unit(["example-repo"]),
+    }
+    _write_registry(tmp_path, monkeypatch, raw)
+    assert projects.review_comment_mode("example-repo") == "full"
+    err = capsys.readouterr().err
+    assert "bogus" in err
+    projects._load_raw.cache_clear()
+
+
+def test_review_comment_mode_degrades_on_an_unreadable_registry(monkeypatch, capsys):
+    def boom():
+        raise projects.RegistryUnavailable("GET /registry returned 500")
+    monkeypatch.setattr(projects, "raw_document", boom)
+    assert projects.review_comment_mode("example-repo") == "full"
+    err = capsys.readouterr().err
+    assert "could not be read" in err
+
+
+def test_review_comment_mode_a_repo_set_to_full_differs_from_its_install_wide_sibling(
+        tmp_path, monkeypatch):
+    """A repository explicitly set to `full` gets the body while a sibling
+    with no setting of its own falls through to the install-wide value."""
+    raw = {
+        "_review_comment_mode": "verdict",
+        "alpha-crew": _crafted_unit(
+            ["alpha-repo"], review_comment_mode={"alpha-repo": "full"}),
+        "beta-crew": _crafted_unit(["beta-repo"]),
+    }
+    _write_registry(tmp_path, monkeypatch, raw)
+    assert projects.review_comment_mode("alpha-repo") == "full"
+    assert projects.review_comment_mode("beta-repo") == "verdict"
+    projects._load_raw.cache_clear()
+
+
+# --- review_record_url_template (E31 S2: the link `render_summary_line` ----
+# --- builds a stored review's record id into) --------------------------------
+
+
+def test_review_record_url_template_is_absent_by_default(
+        tmp_path, monkeypatch):
+    """No built-in template is shipped (CQ·742): an install that configures
+    nothing gets no link, not a Convivy-hosted URL it cannot open."""
+    raw = {"example-crew": _crafted_unit(["example-repo"])}
+    _write_registry(tmp_path, monkeypatch, raw)
+    assert projects.review_record_url_template() is None
+    projects._load_raw.cache_clear()
+
+
+def test_review_record_url_template_can_be_overridden_in_configuration(
+        tmp_path, monkeypatch):
+    raw = {
+        "_review_record_url_template": "https://reviews.example.invalid/r/{record_id}",
+        "example-crew": _crafted_unit(["example-repo"]),
+    }
+    _write_registry(tmp_path, monkeypatch, raw)
+    assert (projects.review_record_url_template()
+            == "https://reviews.example.invalid/r/{record_id}")
+    projects._load_raw.cache_clear()
+
+
+def test_review_record_url_template_reads_an_install_documented_in_meta(
+        tmp_path, monkeypatch, capsys):
+    """CQ·742: the Library documents an install's own template under
+    `_meta.review_record_url_template_doc`, the same way it documents the
+    other top-level keys, rather than under `_meta.fields`. The reader must
+    still return the template from a registry shaped exactly that way, with
+    no warning."""
+    raw = {
+        "_review_record_url_template": "https://reviews.example.invalid/r/{record_id}",
+        "_meta": {
+            "doc": "synthetic registry for CQ·742",
+            "review_record_url_template_doc": "the install's review-record link",
+        },
+        "example-crew": _crafted_unit(["example-repo"]),
+    }
+    _write_registry(tmp_path, monkeypatch, raw)
+    assert (projects.review_record_url_template()
+            == "https://reviews.example.invalid/r/{record_id}")
+    assert capsys.readouterr().err == ""
+    projects._load_raw.cache_clear()
+
+
+def test_review_record_url_template_an_unknown_value_falls_back_with_a_warning(
+        tmp_path, monkeypatch, capsys):
+    raw = {
+        "_review_record_url_template": "",
+        "example-crew": _crafted_unit(["example-repo"]),
+    }
+    _write_registry(tmp_path, monkeypatch, raw)
+    assert projects.review_record_url_template() is None
+    err = capsys.readouterr().err
+    assert "_review_record_url_template" in err
+    projects._load_raw.cache_clear()
+
+
+def test_review_record_url_template_degrades_on_an_unreadable_registry(monkeypatch, capsys):
+    def boom():
+        raise projects.RegistryUnavailable("GET /registry returned 500")
+    monkeypatch.setattr(projects, "raw_document", boom)
+    assert projects.review_record_url_template() is None
+    err = capsys.readouterr().err
+    assert "could not be read" in err
+
+
+@pytest.mark.parametrize("bad_template", [
+    "https://reviews.example.invalid/r/{id}",  # unknown placeholder -> KeyError
+    "https://reviews.example.invalid/r/{",  # unmatched brace -> ValueError
+    "https://reviews.example.invalid/r/{}",  # positional placeholder -> IndexError
+    "ftp://reviews.example.invalid/r/{record_id}",  # not an https:// URL
+], ids=["unknown-placeholder", "unmatched-brace", "positional-placeholder", "non-https"])
+def test_review_record_url_template_a_malformed_value_falls_back_with_a_warning(
+        tmp_path, monkeypatch, capsys, bad_template):
+    """PR #1275 round 1 (all three reviewers): a template that crashes
+    `str.format(record_id=...)`, or one that formats but does not resolve to
+    an `https://` URL, must degrade here, before `render_summary_line` ever
+    sees it — never raise after the Library record is already written."""
+    raw = {
+        "_review_record_url_template": bad_template,
+        "example-crew": _crafted_unit(["example-repo"]),
+    }
+    _write_registry(tmp_path, monkeypatch, raw)
+    assert projects.review_record_url_template() is None
+    err = capsys.readouterr().err
+    assert "_review_record_url_template" in err
+    projects._load_raw.cache_clear()
+
+
+@pytest.mark.parametrize("bad_template", [
+    # PR #1275 round 2, security-reviewer: the exact template the finding
+    # names — passes round 1's prefix-only check, then closes the rendered
+    # markdown link early with `)` and injects a second link after it.
+    "https://good.example/{record_id}) [x](https://other.example",
+    "https://reviews.example.test/r/{record_id}(extra",
+    "https://reviews.example.test/r/{record_id})extra",
+    "https://reviews.example.test/r/{record_id}[extra",
+    "https://reviews.example.test/r/{record_id}]extra",
+    "https://reviews.example.test/r/{record_id}<extra",
+    "https://reviews.example.test/r/{record_id}>extra",
+    "https://reviews.example.test/r/{record_id}\"extra",
+    "https://reviews.example.test/r/{record_id}'extra",
+    "https://reviews.example.test/r/{record_id}`extra",
+    "https://reviews.example.test/r/{record_id}\\extra",
+    "https://reviews.example.test/r/{record_id} extra",
+    "https:///{record_id}",  # empty host
+], ids=["finding-example", "paren-open", "paren-close", "bracket-open",
+        "bracket-close", "angle-open", "angle-close", "double-quote",
+        "single-quote", "backtick", "backslash", "whitespace", "empty-host"])
+def test_review_record_url_template_round_2_rejects_markdown_breaking_renders(
+        tmp_path, monkeypatch, capsys, bad_template):
+    """PR #1275 round 2, security-reviewer: the prefix-only check round 1
+    left in place constrained nothing after `https://`, so a template could
+    close its own rendered markdown link early and inject free markup after
+    it. Each of these renders a sample id into a string starting
+    `https://` — round 1's check alone would have accepted every one — but
+    must still be rejected now: it carries a character that can end or
+    escape a markdown link, whitespace, or an empty host."""
+    raw = {
+        "_review_record_url_template": bad_template,
+        "example-crew": _crafted_unit(["example-repo"]),
+    }
+    _write_registry(tmp_path, monkeypatch, raw)
+    assert projects.review_record_url_template() is None
+    err = capsys.readouterr().err
+    assert "_review_record_url_template" in err
+    projects._load_raw.cache_clear()
+
+
+def test_is_safe_rendered_review_record_url_accepts_a_plain_https_url():
+    """The shared check `_is_usable_review_record_url_template` and
+    `review_protocol.render_summary_line` both call, exercised directly on
+    an already-rendered URL rather than a template."""
+    assert projects.is_safe_rendered_review_record_url(
+        "https://reviews.example.test/r/sample-record-id")
+
+
+# --- operator_issues_url (CQ·742: the link bin/issues-waiting prints -------
+# --- beside its "N issues need you" line) ------------------------------------
+
+
+def test_operator_issues_url_is_absent_by_default(tmp_path, monkeypatch):
+    """No built-in URL is shipped: an install that configures nothing gets no
+    link, not a Convivy-hosted URL it cannot open."""
+    raw = {"example-crew": _crafted_unit(["example-repo"])}
+    _write_registry(tmp_path, monkeypatch, raw)
+    assert projects.operator_issues_url() is None
+    projects._load_raw.cache_clear()
+
+
+def test_operator_issues_url_can_be_configured(tmp_path, monkeypatch):
+    raw = {
+        "_operator_issues_url": "https://issues.example.invalid/engineering/issues?needs=operator",
+        "example-crew": _crafted_unit(["example-repo"]),
+    }
+    _write_registry(tmp_path, monkeypatch, raw)
+    assert (projects.operator_issues_url()
+            == "https://issues.example.invalid/engineering/issues?needs=operator")
+    projects._load_raw.cache_clear()
+
+
+def test_operator_issues_url_reads_an_install_documented_in_meta(
+        tmp_path, monkeypatch, capsys):
+    """The Library documents an install's own URL under
+    `_meta.operator_issues_url_doc`, the same way it documents the other
+    top-level keys. The reader must still return the URL from a registry
+    shaped exactly that way, with no warning."""
+    raw = {
+        "_operator_issues_url": "https://issues.example.invalid/engineering/issues?needs=operator",
+        "_meta": {
+            "doc": "synthetic registry for CQ·742",
+            "operator_issues_url_doc": "the install's issues-waiting link",
+        },
+        "example-crew": _crafted_unit(["example-repo"]),
+    }
+    _write_registry(tmp_path, monkeypatch, raw)
+    assert (projects.operator_issues_url()
+            == "https://issues.example.invalid/engineering/issues?needs=operator")
+    assert capsys.readouterr().err == ""
+    projects._load_raw.cache_clear()
+
+
+@pytest.mark.parametrize("bad_url", [
+    "http://issues.example.invalid/issues",       # not https
+    "https:///issues",                            # empty host
+    "https://issues.example.invalid/issue s",     # embedded whitespace
+    "https://issues.example.invalid/\x1b[2Jissues",  # embedded control char
+    "https://[broken/issues",                     # urlsplit raises ValueError
+], ids=["non-https", "empty-host", "whitespace", "control-char", "ipv6-like"])
+def test_operator_issues_url_an_invalid_value_falls_back_with_a_warning(
+        tmp_path, monkeypatch, capsys, bad_url):
+    raw = {
+        "_operator_issues_url": bad_url,
+        "example-crew": _crafted_unit(["example-repo"]),
+    }
+    _write_registry(tmp_path, monkeypatch, raw)
+    assert projects.operator_issues_url() is None
+    err = capsys.readouterr().err
+    assert "_operator_issues_url" in err
+    projects._load_raw.cache_clear()
+
+
+def test_operator_issues_url_degrades_on_an_unreadable_registry(monkeypatch, capsys):
+    def boom():
+        raise projects.RegistryUnavailable("GET /registry returned 500")
+    monkeypatch.setattr(projects, "raw_document", boom)
+    assert projects.operator_issues_url() is None
+    err = capsys.readouterr().err
+    assert "could not be read" in err
 
 
 def test_created_by_backfill_did_not_touch_meta_products_or_scopes():
@@ -2029,6 +2372,53 @@ def test_kb_project_bucket_map_reads_adr_kb_projects_and_excludes_black_boxes(
         assert "acme-quiet" not in m.values()
         # a black box's ADR slugs never reach a dashboard bucket
         assert "acme-black-box" not in m
+    finally:
+        projects._load_raw.cache_clear()
+
+
+@pytest.mark.parametrize("value", ("black-box", "excluded"))
+def test_velocity_buckets_excludes_a_unit_with_each_reporting_value(value, tmp_path, monkeypatch):
+    """Ask's unit (`reporting: black-box`) and convivy-commercial's
+    (`reporting: excluded`) leave velocity reporting the same way a
+    `private: true` unit does, even though neither carries `private: true`
+    itself — a sibling with no `reporting` field is unaffected."""
+    raw = {
+        "acme-reported": _velocity_order_unit("Acme Reported", ["acme-reported"]),
+        "acme-unreported": _velocity_order_unit(
+            "Acme Unreported", ["acme-unreported"], reporting=value),
+        "_scopes": {}, "_products": {},
+    }
+    path = tmp_path / "projects.json"
+    path.write_text(json.dumps(raw))
+    monkeypatch.setattr(projects, "PROJECTS_JSON", path)
+    projects._load_raw.cache_clear()
+    try:
+        buckets = projects.velocity_buckets()
+        assert "Acme Reported" in buckets
+        assert "Acme Unreported" not in buckets
+    finally:
+        projects._load_raw.cache_clear()
+
+
+@pytest.mark.parametrize("value", ("black-box", "excluded"))
+def test_kb_project_bucket_map_excludes_a_unit_with_each_reporting_value(
+        value, tmp_path, monkeypatch):
+    raw = {
+        "acme-reported": _velocity_order_unit(
+            "Acme Reported", ["acme-reported"], adr_kb_projects=["acme-reported"]),
+        "acme-unreported": _velocity_order_unit(
+            "Acme Unreported", ["acme-unreported"], reporting=value,
+            adr_kb_projects=["acme-unreported"]),
+        "_scopes": {}, "_products": {},
+    }
+    path = tmp_path / "projects.json"
+    path.write_text(json.dumps(raw))
+    monkeypatch.setattr(projects, "PROJECTS_JSON", path)
+    projects._load_raw.cache_clear()
+    try:
+        m = projects.kb_project_bucket_map()
+        assert m.get("acme-reported") == "Acme Reported"
+        assert "acme-unreported" not in m
     finally:
         projects._load_raw.cache_clear()
 

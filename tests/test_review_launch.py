@@ -1341,6 +1341,44 @@ def test_render_comment_posts_no_authenticatable_stamp_for_a_missing_verdict():
     assert "NO VERDICT" in comment
 
 
+# --- E31 S1: render_comment's own summary line, under both comment-mode -----
+# --- settings (projects.review_comment_mode) --------------------------------
+
+
+def test_render_comment_carries_the_summary_line_under_the_default_full_setting():
+    """The suite-wide default synthetic registry sets no comment-mode field
+    for `agent-platform`, so this is the built-in default (`full`) — the
+    summary line must still be present: the launcher carries no review
+    prose, so `full` renders identically to `verdict` here."""
+    comment = RL.render_comment(repo=REPO, pr=5, role="reviewer", run_id="run-1",
+                                head_sha=HEAD, base_at_fetch="main", base_at_post="main",
+                                verdict="APPROVE")
+    assert "**verdict:** APPROVE" in comment
+    assert f"`{HEAD[:9]}`" in comment
+    assert "**round:** ?" in comment, "this launcher counts no round"
+    assert "**record:** `?`" in comment, "this launcher writes no Library review record"
+
+
+def test_render_comment_carries_the_same_summary_line_under_an_explicit_verdict_setting(
+        monkeypatch):
+    """A registry explicitly set to `verdict` for this repo must render the
+    identical summary line `full` does — the launcher holds no review body
+    to gate on either setting, so the two settings are indistinguishable
+    here, by design (see `render_comment`'s own docstring)."""
+    monkeypatch.setattr(RL.projects, "raw_document",
+                        lambda: {"_review_comment_mode": "verdict"})
+    verdict_comment = RL.render_comment(repo=REPO, pr=5, role="reviewer", run_id="run-1",
+                                        head_sha=HEAD, base_at_fetch="main",
+                                        base_at_post="main", verdict="APPROVE")
+    monkeypatch.setattr(RL.projects, "raw_document",
+                        lambda: {"_review_comment_mode": "full"})
+    full_comment = RL.render_comment(repo=REPO, pr=5, role="reviewer", run_id="run-1",
+                                     head_sha=HEAD, base_at_fetch="main", base_at_post="main",
+                                     verdict="APPROVE")
+    assert "**verdict:** APPROVE" in verdict_comment
+    assert full_comment == verdict_comment
+
+
 # --- CQ·665: each entity gets its own `agents`/`reviewers` account pair ----
 #
 # Synthetic entity/account names throughout (`example-a`, `example-b`,
@@ -1562,34 +1600,58 @@ def test_read_approver_app_id_never_echoes_non_ascii_content(tmp_path):
     assert "SENTINEL" not in str(exc_info.value)
 
 
-def test_read_owner_refuses_an_install_json_with_no_org_key(tmp_path):
+def test_read_owner_returns_the_approver_owner(tmp_path):
     path = tmp_path / "install.json"
-    path.write_text(json.dumps({"entities": ["default"]}))
+    path.write_text(json.dumps({"entities": ["default"], "approver_owner": "example-adopter"}))
+    assert RL.read_owner(path) == "example-adopter"
+
+
+def test_read_owner_refuses_an_install_json_with_org_but_no_approver_owner_key(tmp_path):
+    # `org` is present and valid, so a reader that fell back to it (the
+    # defect this fix closes) would not refuse here at all — no fallback
+    # exists.
+    path = tmp_path / "install.json"
+    path.write_text(json.dumps({"entities": ["default"], "org": "convivybuilder"}))
     with pytest.raises(RL.LaunchRefused, match=re.escape(str(path))):
         RL.read_owner(path)
 
 
-def test_read_owner_refuses_an_empty_org(tmp_path):
+def test_read_owner_refuses_an_empty_approver_owner(tmp_path):
     path = tmp_path / "install.json"
-    path.write_text(json.dumps({"entities": ["default"], "org": ""}))
+    path.write_text(json.dumps({
+        "entities": ["default"], "org": "convivybuilder", "approver_owner": ""}))
     with pytest.raises(RL.LaunchRefused, match=re.escape(str(path))):
         RL.read_owner(path)
 
 
-def test_read_owner_refuses_a_non_string_org(tmp_path):
+def test_read_owner_refuses_a_non_string_approver_owner(tmp_path):
     path = tmp_path / "install.json"
-    path.write_text(json.dumps({"entities": ["default"], "org": 12345}))
+    path.write_text(json.dumps({
+        "entities": ["default"], "org": "convivybuilder", "approver_owner": 12345}))
     with pytest.raises(RL.LaunchRefused, match=re.escape(str(path))):
         RL.read_owner(path)
 
 
-def test_read_owner_refuses_an_org_that_fails_the_pattern(tmp_path):
+def test_read_owner_refuses_an_approver_owner_that_fails_the_pattern(tmp_path):
     path = tmp_path / "install.json"
     # An underscore is outside `_ORG_RE`'s character set (letters, digits
     # and internal hyphens only).
-    path.write_text(json.dumps({"entities": ["default"], "org": "bad_org"}))
+    path.write_text(json.dumps({
+        "entities": ["default"], "org": "convivybuilder", "approver_owner": "bad_org"}))
     with pytest.raises(RL.LaunchRefused, match=re.escape(str(path))):
         RL.read_owner(path)
+
+
+def test_read_owner_prefers_approver_owner_over_a_differing_org(tmp_path):
+    # `org` names Shipwright's builder-install's own source organisation for
+    # Builder's repositories; `approver_owner` names the account the
+    # approver App's installation actually belongs to. On an adopter's
+    # install the two differ, and it is `approver_owner` that must be used.
+    path = tmp_path / "install.json"
+    path.write_text(json.dumps({
+        "entities": ["default"], "org": "convivybuilder",
+        "approver_owner": "example-adopter"}))
+    assert RL.read_owner(path) == "example-adopter"
 
 
 class _GateMustNotBeUsed:

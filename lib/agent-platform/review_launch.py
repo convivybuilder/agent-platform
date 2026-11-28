@@ -133,12 +133,23 @@ GitHub organisation was not convivy, addressed the wrong owner regardless.
 `read_approver_app_id` and `read_owner`, above, read both from the install
 instead — the App id from `bin/review-launch`'s `APPROVER_APP_ID_PATH`
 (Shipwright's `github-gate --place-key` writes it there once GitHub has
-vouched for the key) and the owner from `install.json`'s own `org` key
-(Shipwright's install-privileged writes and validates it there) — and
+vouched for the key) and the owner from `install.json`'s own `approver_owner`
+key (Shipwright's install-privileged writes and validates it there) — and
 `bin/review-launch`'s `main` calls both before constructing `ProductionGate`
 at all, so a bad or missing install value is refused before any JWT is
 signed or GitHub call made, the same way a malformed `--repo`/`--pr` already
 is.
+
+A DEFECT STILL LIVING IN THAT FIX, `read_owner` READ `install.json`'s `org`
+KEY RATHER THAN `approver_owner`. `org` carries a different meaning:
+Shipwright's builder-install sets it to the organisation Builder's own
+repositories are fetched from (`convivybuilder`), not the account the
+approver App is installed on. On an adopter's install, the approver App is
+installed on the adopter's own organisation, so `read_owner`'s `org` read
+handed `ProductionGate._mint` the wrong owner and `github_app.
+single_installation` refused every review outright. `read_owner` now reads
+`approver_owner` — the approver App's own installation's account login —
+and never falls back to `org`.
 """
 from __future__ import annotations
 
@@ -320,8 +331,8 @@ def _crew_and_entity_for_repo(repo: str, registry_document: dict) -> "tuple[str,
 def _read_install_json_doc(install_json_path: Path) -> object:
     """Parses `install_json_path` once, refusing the same way on an
     unreadable or malformed file — shared by `resolve_accounts` (the
-    `accounts`/`entities` keys) and `read_owner` (the `org` key) so this
-    file is never parsed two separate, possibly-disagreeing ways."""
+    `accounts`/`entities` keys) and `read_owner` (the `approver_owner` key)
+    so this file is never parsed two separate, possibly-disagreeing ways."""
     try:
         raw = install_json_path.read_text()
     except OSError as e:
@@ -448,36 +459,43 @@ def read_approver_app_id(path: Path) -> str:
     return app_id
 
 
-# Shipwright's install-privileged validates `org` against this same pattern
-# (fullmatch) before persisting it to `install.json` — a GitHub login's own
-# character set (letters, digits and internal hyphens, never leading or
-# trailing one).
+# Shipwright's install-privileged validates `approver_owner` against this
+# same pattern (fullmatch) before persisting it to `install.json` — a GitHub
+# login's own character set (letters, digits and internal hyphens, never
+# leading or trailing one).
 _ORG_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$")
 
 
 def read_owner(install_json_path: Path) -> str:
     """The GitHub owner (organisation or user) the approver App calls
-    GitHub as, read from `install_json_path`'s own `org` key — Shipwright's
-    install-privileged persists it there, validated against `_ORG_RE`
-    (fullmatch) before writing, so an install that passed that check always
-    passes this one too. Reuses `_read_install_json_doc` (shared with
-    `resolve_accounts`) rather than parsing `install_json_path` a second,
-    possibly-disagreeing way. Called from `bin/review-launch`'s `main`,
-    before `ProductionGate` is constructed, so a bad or missing owner is
-    refused before any JWT is signed or GitHub call made.
+    GitHub as, read from `install_json_path`'s own `approver_owner` key —
+    the account login the approver App's single installation belongs to,
+    which Shipwright's builder-install reads from that installation and
+    install-privileged persists, validated against `_ORG_RE` (fullmatch)
+    before writing, so an install that passed that check always passes this
+    one too. `install.json`'s separate `org` key carries a different
+    meaning (Shipwright's builder-install's own source organisation for
+    Builder's repositories, `convivybuilder` by default) and is never read
+    here, with no fallback to it: `org` is the value that was wrong on an
+    adopter's install before `approver_owner` existed, so falling back to
+    it would reproduce that defect silently. Reuses `_read_install_json_doc`
+    (shared with `resolve_accounts`) rather than parsing `install_json_path`
+    a second, possibly-disagreeing way. Called from `bin/review-launch`'s
+    `main`, before `ProductionGate` is constructed, so a bad or missing
+    owner is refused before any JWT is signed or GitHub call made.
 
     Raises `LaunchRefused`, naming `install_json_path`, when the file
-    cannot be read or parsed, carries no `org` key, or `org` is not a
-    non-empty string matching `_ORG_RE`."""
+    cannot be read or parsed, carries no `approver_owner` key, or
+    `approver_owner` is not a non-empty string matching `_ORG_RE`."""
     doc = _read_install_json_doc(install_json_path)
-    if not isinstance(doc, dict) or "org" not in doc:
-        raise LaunchRefused(f"{install_json_path} has no 'org' key")
-    org = doc["org"]
-    if not isinstance(org, str) or not org or not _ORG_RE.fullmatch(org):
+    if not isinstance(doc, dict) or "approver_owner" not in doc:
+        raise LaunchRefused(f"{install_json_path} has no 'approver_owner' key")
+    owner = doc["approver_owner"]
+    if not isinstance(owner, str) or not owner or not _ORG_RE.fullmatch(owner):
         raise LaunchRefused(
-            f"{install_json_path}'s 'org' must be a non-empty string matching "
-            f"{_ORG_RE.pattern}, got {org!r}")
-    return org
+            f"{install_json_path}'s 'approver_owner' must be a non-empty string "
+            f"matching {_ORG_RE.pattern}, got {owner!r}")
+    return owner
 
 
 @dataclass
@@ -1115,8 +1133,29 @@ def render_comment(*, repo: str, pr: int, role: str, run_id: str, head_sha: str,
     header = RP.render_header(
         pr=str(pr), repo=repo, reviewed_commit=head_sha, verdict=verdict or "NONE",
         agent=role, run_id=run_id, reviewed_base=base_at_post)
-    return (f"{header}\n**{role}** (`{run_id}`): {verdict_line} at `{head_sha[:9]}` "
-            f"(base `{base_at_post}`, base at fetch `{base_at_fetch}`)")
+    # E31 S1: the same summary line `agentctl review-post` adds, under both
+    # comment-mode settings. `review_round`/`record_id` are always `None`
+    # here (rendered `?`): this launcher counts no round, and writes no
+    # Library review record at all, so it has neither to show.
+    summary_line = RP.render_summary_line(verdict=verdict or "NONE", reviewed_commit=head_sha)
+    comment = (f"{header}\n\n{summary_line}\n**{role}** (`{run_id}`): {verdict_line} at "
+              f"`{head_sha[:9]}` (base `{base_at_post}`, base at fetch `{base_at_fetch}`)")
+    # `full` mode additionally includes the review body — but this launcher
+    # builds its whole comment from facts THIS run fetched itself (round 2 of
+    # #732, finding 1: "THE LAUNCHER BUILDS THE REVIEWER'S PROMPT ITSELF"),
+    # never from the session's own free-form prose, so `review_body` is
+    # always `None` and `full` renders identically to `verdict` here. The
+    # mode is still read, so the one call a future slice giving this
+    # launcher a body extends is already wired in, rather than added then.
+    #
+    # `repo` is `--repo`'s own `owner/name` form; `review_comment_mode` reads
+    # the registry's bare `repos`/`aliases` names, the same owner-stripped
+    # match `_crew_and_entity_for_repo` already applies to this same `repo`.
+    mode = projects.review_comment_mode(repo.rsplit("/", 1)[-1])
+    review_body = None
+    if mode == "full" and review_body:
+        comment += f"\n\n{review_body}"
+    return comment
 
 
 class ProductionGate:

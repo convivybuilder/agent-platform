@@ -244,6 +244,41 @@ def check_dispatch(crew: str, unit: dict) -> Result:
                   f"{len(repos)} repo(s)")
 
 
+def check_dispatch_resolves_home(crew: str, unit: dict) -> Result:
+    """Each declared repo resolves to a worktree path `agentctl spawn` could
+    actually allocate — `worktrees.desired_path(repo, None)`, the exact first
+    call `W.allocate_worktree` makes for a `purpose=None` (primary-kept)
+    dispatch, the same one `check_home`'s own adopter-crew branch already
+    calls above.
+
+    THIS IS A DIFFERENT QUESTION FROM `check_home`'s, for a REGISTERED unit.
+    `check_home` there reads `projects.home_path(crew)` directly and asks only
+    "does this directory exist" — it never asks whether `_primary_for` (the
+    function dispatch itself resolves `--on <repo>` through) can resolve each
+    of this unit's `repos` to that same directory at all. A home that exists
+    on disk but that `_primary_for` refuses (not a git checkout, before
+    platform/decisions/0043's fourth surface taught it to accept a private
+    one without `.git`) read PRESENT at the site above while `agentctl spawn
+    --on <repo>` refused every dispatch with "unknown repo" — the gap this
+    site closes.
+    """
+    repos = unit.get("repos") or []
+    if not repos:
+        return Result("spawn resolves a worktree path (worktrees.desired_path)",
+                      "Bosun", NOT_APPLICABLE, "the entry declares no repos")
+    bad = []
+    for repo in repos:
+        try:
+            W.desired_path(repo, None)
+        except ValueError as exc:
+            bad.append(f"{repo}: {exc}")
+    if bad:
+        return Result("spawn resolves a worktree path (worktrees.desired_path)",
+                      "Bosun", MISSING, "; ".join(bad))
+    return Result("spawn resolves a worktree path (worktrees.desired_path)",
+                  "Bosun", PRESENT, f"{len(repos)} repo(s)")
+
+
 def check_agent_prefix(crew: str, unit: dict, *, derive_purpose) -> Result:
     """A write-class agent for this crew gets a WORKTREE, not the primary —
     UNLESS `unit` is a PRIVATE crew (platform/decisions/0043), for which the
@@ -597,6 +632,7 @@ def diagnose(crew: str, *, derive_purpose, allowed: set[str], id_pattern,
         unit = {"repos": [crew], "crew": crew, "kb_project": crew}
 
     out.append(check_dispatch(crew, unit))
+    out.append(check_dispatch_resolves_home(crew, unit))
     out.append(check_agent_prefix(crew, unit, derive_purpose=derive_purpose))
     out.append(check_co_resolves(crew, home, co_bin=_own_bin("co", base)))
     out.append(check_kb_admits(crew, unit, allowed=allowed, id_pattern=id_pattern))

@@ -40,6 +40,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import app_prefixes as AP
+import projects
 import telemetry as T
 
 PROTOCOL_VERSION = "1"
@@ -130,6 +131,85 @@ def render_header(*, pr: str, repo: str, reviewed_commit: str, verdict: str,
         + (f"reviewed-base: {reviewed_base}\n" if reviewed_base else "")
         + "-->"
     )
+
+
+_RECORD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+
+def is_safe_record_id(record_id) -> bool:
+    """True iff `record_id` is a `str` matching `^[A-Za-z0-9_-]{1,128}$` — safe
+    to splice unescaped into a backtick code span in a posted PR comment (PR
+    #1275 round 3, security-reviewer). A Library record id (`rec_...`, a
+    ULID, a UUID) always fits this.
+
+    `render_summary_line` applies this once, at the one place a record id
+    enters this module, so both of its sinks — the bare backticked id and
+    the markdown link built from it — are covered by a single check. Round
+    2 checked only the rendered link; the bare form stayed unchecked, so a
+    backtick in the id closed the code span and let free markdown, including
+    an `@mention`, into the posted comment."""
+    return isinstance(record_id, str) and bool(_RECORD_ID_RE.fullmatch(record_id))
+
+
+def render_summary_line(*, verdict: str, reviewed_commit: str,
+                        review_round: "int | None" = None,
+                        record_id: "str | None" = None,
+                        record_url_template: "str | None" = None) -> str:
+    """The one-line summary E31 S1 adds after the stamp, on every posted review
+    regardless of its comment-mode setting (`agentctl review-post`'s
+    `cmd_review_post`, `review_launch.render_comment`): the verdict, the
+    reviewed commit (short sha), the review round, and the Library review
+    record's id — never review prose, so `verdict` mode can post this line
+    alone.
+
+    `review_round`/`record_id` render as `?` when the caller has no reliable
+    source for them — a round is counted from authenticated run-ids on the
+    PR's existing stamps, which an unverified (run-id-less) review has none
+    of to count, and a caller that writes no Library record (`review_launch`,
+    today) has no id to show — rather than a blank, so an absent value reads
+    as unknown, never as zero or empty.
+
+    `record_url_template` (E31 S2), when given alongside a `record_id`, links
+    the record id to the stored review (`template.format(record_id=record_id)`
+    — the caller's own `projects.review_record_url_template()`, read once
+    there rather than hardcoded here or at either call site). With no
+    `record_id` there is nothing to link to, and this renders the bare `?`
+    the same as before, regardless of whether a template was passed.
+
+    `record_id` is REAL text the Library returned in its `POST /review-records`
+    response, not something this module controls the shape of, so it is
+    checked with `is_safe_record_id` before it touches either of this
+    function's two sinks — the bare backticked id and the markdown link built
+    from it. A `record_id` that fails renders exactly as no id does today
+    (the bare `?`, no link), so verdict, commit and round still render
+    (PR #1275 round 3, security-reviewer: round 2 checked only the rendered
+    link, leaving the bare backticked form unchecked, and a backtick in the
+    id closed that code span and let free markdown, including an
+    `@mention`, into the posted comment).
+
+    `projects.review_record_url_template()` already rejects a template that
+    cannot format a SAMPLE record id into a safe URL, but `record_id` here is
+    the REAL id the Library returned, which that sample check never saw,
+    so the render built from it is checked again with the same
+    `projects.is_safe_rendered_review_record_url` before it is linked
+    (PR #1275 round 2, security-reviewer). This call site also still catches
+    the same three format exceptions as round 1: a template reaching here by
+    any other route renders the bare record id, unlinked, rather than
+    raising after the Library record is already written."""
+    round_text = str(review_round) if review_round is not None else "?"
+    if is_safe_record_id(record_id):
+        record_text = f"`{record_id}`"
+        if record_url_template:
+            try:
+                rendered = record_url_template.format(record_id=record_id)
+            except (KeyError, IndexError, ValueError):
+                rendered = None
+            if rendered is not None and projects.is_safe_rendered_review_record_url(rendered):
+                record_text = f"[{record_text}]({rendered})"
+    else:
+        record_text = "`?`"
+    return (f"**verdict:** {verdict}  ·  **commit:** `{reviewed_commit[:9]}`  ·  "
+            f"**round:** {round_text}  ·  **record:** {record_text}")
 
 
 def parse(body: str) -> ReviewStamp | None:

@@ -89,11 +89,17 @@ def _gh_owners() -> dict[str, str]:
     `shipwright`) is deliberately left unresolved here, matching every call
     site's behaviour before this table existed — nothing fetches its PR
     metrics through `gh_full` today, so widening this to `repo_owners` is a
-    separate change with its own output to verify."""
+    separate change with its own output to verify.
+
+    Skips a unit whose `reporting` reads `"black-box"` or `"excluded"`, exactly
+    as it skips a `private: true` unit — no entry here means `gh_full` falls
+    back to its own default owner for that unit's repos, which `BUCKETS`
+    (built from `velocity_buckets()`) never calls it with anyway, since those
+    repos carry no bucket to fetch PR metrics for."""
     out: dict[str, str] = {}
     private = projects.private_slugs()
     for slug, unit in projects.load().items():
-        if slug in private:
+        if slug in private or projects.reporting_value(slug) is not None:
             continue
         if unit.get("github_owner_private"):
             try:

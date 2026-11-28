@@ -41,6 +41,7 @@ _LIVE_SHAPE = {
     "connector_servers": ["claude_ai_Gmail", "claude_ai_Slack"],
     "exfiltration_builtins": ["DesignSync", "RemoteTrigger", "WebFetch"],
     "default": "allow", "version": 0,
+    "extra_read_dirs": [],
 }
 
 
@@ -204,6 +205,36 @@ def test_a_200_with_explicit_entries_still_applies_them(monkeypatch):
     assert P.explicit_denials(resolved) == ["Grep"]
 
 
+def test_a_granted_extra_read_dir_is_carried_to_the_caller(monkeypatch):
+    """A synthetic private crew's resolved policy names one directory; `resolve`
+    hands it back on the record, sorted-list shape unchanged."""
+    rec = dict(_LIVE_SHAPE, extra_read_dirs=["/srv/synth-archive"])
+    _library_answers(monkeypatch, json.dumps(rec).encode())
+    resolved = _real_resolve("captioner", "synth-crew", "claude-opus-5")
+    assert resolved["extra_read_dirs"] == ["/srv/synth-archive"]
+
+
+def test_an_empty_extra_read_dirs_list_changes_nothing(monkeypatch):
+    _library_answers(monkeypatch, json.dumps(_LIVE_SHAPE).encode())
+    resolved = _real_resolve("captioner", "synth-crew", "claude-opus-5")
+    assert resolved["extra_read_dirs"] == []
+
+
+@pytest.mark.parametrize("bad", [
+    "/srv/synth-archive",                  # a bare string, not a list
+    ["relative/path"],                     # a relative path in the list
+    [42],                                  # a non-string element
+])
+def test_a_malformed_extra_read_dirs_refuses_the_dispatch(monkeypatch, bad):
+    """Silently dropping a malformed grant would reproduce the occurrence this
+    exists to fix: a run that starts and then cannot read what it needs."""
+    rec = dict(_LIVE_SHAPE, extra_read_dirs=bad)
+    _library_answers(monkeypatch, json.dumps(rec).encode())
+    with pytest.raises(P.PolicyUnavailable) as got:
+        _real_resolve("captioner", "synth-crew", "claude-opus-5")
+    assert "extra_read_dirs" in str(got.value)
+
+
 @pytest.mark.parametrize("name,safe", [
     ("WebSearch", True), ("Bash", True), ("mcp__ops__issue_get", True),
     ("Bash(git log:*)", True), ("Bash(*)", True),
@@ -288,7 +319,8 @@ def test_the_policy_fetch_goes_to_the_fixed_address_with_the_library_headers(mon
     headers = {k.lower(): v for k, v in req.header_items()}
     assert req.full_url.startswith(vault_plane.DEFAULT_LIBRARY_URL + "/policy/resolve?")
     assert headers["authorization"] == "Bearer t"
-    assert headers[vault_plane.PROTOCOL_HEADER.lower()] == vault_plane.PROTOCOL_VERSION
+    assert headers[vault_plane.PROTOCOL_HEADER.lower()] == P.PROTOCOL_VERSION
+    assert P.PROTOCOL_VERSION == "1.5"
 
 
 class _Listener:
@@ -377,7 +409,7 @@ def test_the_policy_fetch_ignores_every_proxy_variable(var, listeners, tmp_path)
     assert got == _LIVE_SHAPE
     assert [r["path"] for r in target.requests] == [_QUERY]
     assert target.requests[0]["headers"].get("Authorization") == "Bearer tok-from-file"
-    assert target.requests[0]["headers"].get("Library-Protocol") == "1"
+    assert target.requests[0]["headers"].get("Library-Protocol") == "1.5"
 
 
 def test_the_policy_fetch_ignores_the_callers_base_urls_and_plane(listeners, tmp_path):

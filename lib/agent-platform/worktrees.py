@@ -190,9 +190,18 @@ def _registry_primary_for(repo: str) -> Path | None:
     below CONVIVY_ROOT rather than a direct child (`_primary_for`'s plain
     `CONVIVY_ROOT / repo` join cannot see it). Matches a unit that lists `repo`
     in its own `repos`, whose `home_path` resolves to a directory basenamed
-    `repo` and which is itself a real git checkout — `None` otherwise,
-    including for an unreadable registry or a malformed entry (same
-    best-effort contract as `_registry_homes`)."""
+    `repo` — `None` otherwise, including for an unreadable registry or a
+    malformed entry (same best-effort contract as `_registry_homes`).
+
+    A PUBLIC unit's home must also be a real git checkout (`.git/` a
+    directory), same as before this second branch existed. A PRIVATE unit's
+    home (`unit["private"] is True`, platform/decisions/0043) resolves even
+    with no `.git` at all: a black-box crew's dispatch always keeps its
+    entire working tree untracked in its own home (ADR-0043's fourth
+    surface — `agentctl`'s `_private_run_root` docstring), so nothing
+    requires that home to be a git repository, and `agentctl spawn` could
+    not dispatch into one that wasn't (`W.allocate_worktree`'s `purpose is
+    None` reuse branch only needs the directory to exist)."""
     try:
         units = PJ.load()
     except (OSError, ValueError):
@@ -208,6 +217,8 @@ def _registry_primary_for(repo: str) -> Path | None:
         if home is None or home.name != repo or not home.is_relative_to(root):
             continue
         if (home / ".git").is_dir():
+            return home
+        if unit.get("private") is True and home.is_dir():
             return home
     return None
 
@@ -1155,6 +1166,15 @@ def _link_primary_venv(primary: Path, target: Path) -> None:
     """Symlink the primary's .venv into a worktree so workers resolve the repo's
     Python and pytest instead of Homebrew's bare /opt/homebrew/bin/pytest.
 
+    Returns without change when `primary` and `target` resolve to the same
+    directory — a `keeps_primary` dispatch (`_spawn_dispatch`'s private-crew
+    or repo-local path, or any `purpose=None` call) passes the primary as
+    both arguments, since `allocate_worktree`'s `purpose is None` branch
+    resolves to the primary itself. There the primary's own `.venv`, real
+    directory included, IS the venv already in place; raising
+    WorktreeVenvConflict there would refuse a primary for carrying its own
+    `.venv`.
+
     Only creates the symlink when the primary has a .venv directory. Skips if the
     worktree already holds a correct symlink. Raises WorktreeVenvConflict if the
     worktree holds a real .venv directory or file instead — the worktree's .venv
@@ -1174,6 +1194,8 @@ def _link_primary_venv(primary: Path, target: Path) -> None:
     environment and the operator's interactive Python for that repo. This is an
     accepted trade-off for closing the interpreter-skew bug (ARCH-027); a
     pip guard was considered but deliberately left out of scope."""
+    if primary.resolve() == target.resolve():
+        return  # target IS the primary; its .venv needs no link to itself
     primary_venv = primary / ".venv"
     target_venv = target / ".venv"
     if not primary_venv.is_dir():

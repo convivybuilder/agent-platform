@@ -1411,6 +1411,75 @@ def test_main_reports_a_repo_it_could_not_read_but_continues(pr_state_capture, m
     assert len(store.rows) == 4  # the readable repo still got captured
 
 
+def _wire_two_repo_main(pr_state_capture, monkeypatch, store, *, flaky_repo, ok_repo,
+                        flaky_error):
+    """One repo whose `list_pulls` raises *flaky_error*, one that reads
+    cleanly — CQ·733's second symptom (a transient network failure reading
+    one repo's pull requests must cost only that repo), mirroring
+    `test_main_reports_a_repo_it_could_not_read_but_continues`'s shape for a
+    `GA.Unreadable` with an `OSError` subclass instead."""
+    monkeypatch.setattr(pr_state_capture, "SC", store)
+    monkeypatch.setattr(pr_state_capture.GA, "key_problem", lambda *a, **k: None)
+    monkeypatch.setattr(pr_state_capture.GA, "app_jwt", lambda *a, **k: "jwt.x.y")
+    monkeypatch.setattr(pr_state_capture.GA, "installation_for_owner",
+                        lambda jwt, owner, **k: {"id": 155330565})
+    monkeypatch.setattr(pr_state_capture.GA, "installation_token", lambda *a, **k: "ghs_x")
+    monkeypatch.setattr(pr_state_capture, "repos_to_capture", lambda: [flaky_repo, ok_repo])
+
+    def fake_list_pulls(repo, token, **k):
+        if repo == flaky_repo:
+            raise flaky_error
+        return _pulls()
+
+    monkeypatch.setattr(pr_state_capture, "list_pulls", fake_list_pulls)
+    monkeypatch.setattr(pr_state_capture.sys, "argv", ["pr-state-capture"])
+
+
+def test_main_a_connection_error_reading_one_repos_pulls_costs_only_that_repo(
+        pr_state_capture, monkeypatch, capsys):
+    """CQ·733's second symptom, occurrence: 549 of this job's log tracebacks
+    were exactly this `ConnectionError` (github_app.request's own
+    truncated-body wrap of `http.client.IncompleteRead`), each one aborting
+    `main()` before it posted anything or saved any repo's delivered-state
+    record for that whole pass. Here `convivy/flaky-repo` hits it while
+    `convivy/agent-platform` reads cleanly in the same pass: the second
+    repo's changed rows still post, its delivered-state record still saves,
+    and the pass still reports the failure via a non-zero exit."""
+    store = _FakeStore()
+    _wire_two_repo_main(pr_state_capture, monkeypatch, store,
+                        flaky_repo="convivy/flaky-repo", ok_repo="convivy/agent-platform",
+                        flaky_error=ConnectionError(
+                            "https://api.github.com/repos/convivy/flaky-repo/pulls: the "
+                            "response body was truncated before it could be read"))
+
+    rc = pr_state_capture.main()
+    assert rc == 1
+    assert "convivy/flaky-repo" in capsys.readouterr().err
+    assert len(store.rows) == 4  # the readable repo's changed rows still posted
+    assert pr_state_capture.load_delivered("convivy/agent-platform") != {}
+    assert pr_state_capture.load_delivered("convivy/flaky-repo") == {}
+
+
+def test_main_a_timeout_reading_one_repos_pulls_costs_only_that_repo(
+        pr_state_capture, monkeypatch, capsys):
+    """Same occurrence, the log's second-largest bucket: 118 `TimeoutError`
+    tracebacks, the same shape as the `ConnectionError` case above. A bare
+    socket timeout carries no URL (unlike `github_app.request`'s own
+    `ConnectionError`, which names it), so this checks the delivery outcome
+    rather than the logged repo name."""
+    store = _FakeStore()
+    _wire_two_repo_main(pr_state_capture, monkeypatch, store,
+                        flaky_repo="convivy/flaky-repo", ok_repo="convivy/agent-platform",
+                        flaky_error=TimeoutError("The read operation timed out"))
+
+    rc = pr_state_capture.main()
+    assert rc == 1
+    assert "The read operation timed out" in capsys.readouterr().err
+    assert len(store.rows) == 4
+    assert pr_state_capture.load_delivered("convivy/agent-platform") != {}
+    assert pr_state_capture.load_delivered("convivy/flaky-repo") == {}
+
+
 # --- installed_repos() and absent repos: a repo with no GitHub copy is skipped ---
 
 
@@ -1533,6 +1602,25 @@ def test_main_reads_every_repo_and_fails_when_the_repository_list_is_unreadable(
     assert len(store.rows) == 4
 
 
+def test_main_reads_every_repo_when_the_repository_list_read_times_out(
+        pr_state_capture, monkeypatch, capsys):
+    """Same fallback as the `GA.Unreadable` case above, for a transient
+    network failure (`installed_repos` is one of `main()`'s first-phase
+    reads CQ·733 round 2 widens to catch `OSError` too)."""
+    store, listed, read = _wire_main(
+        pr_state_capture, monkeypatch, selection="all",
+        repos=["convivy/agent-platform", "convivy/widget-commercial"],
+        present=TimeoutError("The read operation timed out"),
+        pulls_by_repo={"convivy/agent-platform": _pulls()})
+
+    rc = pr_state_capture.main()
+    assert rc == 1
+    assert read == ["convivy/agent-platform", "convivy/widget-commercial"]
+    err = capsys.readouterr().err
+    assert "reading every registered repo instead" in err
+    assert len(store.rows) == 4
+
+
 def test_installed_repos_refuses_a_listing_past_the_page_cap(pr_state_capture):
     """A truncated listing must never be returned: a repo on an unread page would
     read as absent and be skipped, which is the silent loss this list exists to
@@ -1559,20 +1647,28 @@ def test_a_row_is_stamped_produced_at_with_the_prs_updated_at(pr_state_capture, 
     assert stamped == {p["number"]: p["updated_at"] for p in pulls}
 
 
-def test_updated_at_moving_alone_is_not_a_new_row(pr_state_capture, monkeypatch):
-    """A comment moves updated_at without changing anything the panel draws, so it
-    must not reach the dedup key; the first row keeps its original stamp."""
+def test_a_comment_only_updated_at_move_is_not_reposted_by_a_full_pass(
+        pr_state_capture, monkeypatch):
+    """A comment moves `updated_at` without changing anything the panel
+    draws, and a full pass must still not re-post it. Pre-CQ·733, that
+    guarantee lived in `dedup_key_for` itself (calling `emit()` directly
+    with only `updated_at` moved came back 'duplicate'); CQ·733 puts
+    `updated_at` INTO the key (see the A-to-B-to-A tests above), so a direct
+    `emit()` call now mints a new key on a comment alone. The guarantee this
+    test is actually about — a comment never costs a second post — now
+    lives entirely in `_changed_rows`'s identity diff, which does not
+    include `updated_at` and gates every row `main()` ever reaches, so this
+    test exercises a full pass rather than `emit()` directly."""
     store = _FakeStore()
-    monkeypatch.setattr(pr_state_capture, "SC", store)
     pulls = _pulls()
-    for row in pr_state_capture.rows_from_pulls("convivy/agent-platform", pulls):
-        pr_state_capture.emit(row)
-    first = {k: v["produced_at"] for k, v in store.rows.items()}
+    _wire_single_repo_main(pr_state_capture, monkeypatch, store, pulls)
+    assert pr_state_capture.main() == 0
+    after_first_pass = dict(store.rows)
+
     for p in pulls:
-        p["updated_at"] = "2026-09-16T23:59:59Z"
-    for row in pr_state_capture.rows_from_pulls("convivy/agent-platform", pulls):
-        assert pr_state_capture.emit(row) == "duplicate"
-    assert {k: v["produced_at"] for k, v in store.rows.items()} == first
+        p["updated_at"] = "2026-09-16T23:59:59Z"  # a comment, nothing else
+    assert pr_state_capture.main() == 0
+    assert store.rows == after_first_pass  # _changed_rows filtered every row out
 
 
 @pytest.mark.rich_registry
@@ -1687,6 +1783,39 @@ def test_a_label_change_is_emitted_again_on_the_next_pass(pr_state_capture, monk
     assert len(store.calls) == baseline + 1
 
 
+def test_a_label_added_then_removed_again_is_not_dropped_as_a_duplicate_of_the_first_pass(
+        pr_state_capture, monkeypatch):
+    """CQ·733's own occurrence: PR 601 starts with no labels, gets `hold`
+    added, then has `hold` removed again — the third pass's field set
+    matches the first pass's exactly. Pre-fix, `dedup_key_for` built its key
+    from the row's fields alone, so the third pass's key collided with the
+    first pass's and the Library's first-post-wins dedup dropped it, leaving
+    Deck showing the PR as still held. `updated_at` moves with each real
+    GitHub edit, so the fixed key differs on all three passes and the third
+    pass's row lands as a new one."""
+    store = _FakeStore()
+    pulls = _pulls()
+    _wire_single_repo_main(pr_state_capture, monkeypatch, store, pulls)
+
+    assert pr_state_capture.main() == 0  # pass 1: no labels
+    after_first = len(store.rows)
+
+    for p in pulls:
+        if p["number"] == 601:
+            p["labels"] = [{"name": "hold"}]
+            p["updated_at"] = "2026-11-26T07:10:12Z"
+    assert pr_state_capture.main() == 0  # pass 2: hold added
+    after_second = len(store.rows)
+    assert after_second == after_first + 1
+
+    for p in pulls:
+        if p["number"] == 601:
+            p["labels"] = []
+            p["updated_at"] = "2026-11-26T07:17:56Z"
+    assert pr_state_capture.main() == 0  # pass 3: hold removed again
+    assert len(store.rows) == after_second + 1  # not dropped as a duplicate of pass 1
+
+
 def test_a_row_whose_emit_fails_is_retried_next_pass_and_its_record_not_updated(
         pr_state_capture, monkeypatch):
     """PR 601 always fails to deliver; its neighbours succeed. The second
@@ -1728,6 +1857,19 @@ def test_the_record_s_directory_and_file_modes_are_0700_and_0600(pr_state_captur
     file_mode = pr_state_capture._state_path("convivy/agent-platform").stat().st_mode & 0o777
     assert dir_mode == 0o700
     assert file_mode == 0o600
+
+
+def test_a_record_saved_for_a_non_convivy_owner_s_repo_is_loaded_on_the_next_pass(
+        pr_state_capture):
+    """CQ·733's second symptom, audited: `_state_path` keys on the FULL
+    `owner/repo` slug, not just the bare repo name, so a repo registered
+    under a non-`convivy` owner round-trips through `save_delivered`/
+    `load_delivered` exactly like a `convivy` one — ruling out the slug
+    derivation itself as the second symptom's cause."""
+    pr_state_capture.save_delivered("example-owner/example-repo",
+                                    {"42": {"state": "OPEN"}})
+    assert (pr_state_capture.load_delivered("example-owner/example-repo")
+            == {"42": {"state": "OPEN"}})
 
 
 def test_save_delivered_is_called_once_per_repo_not_once_per_pr(pr_state_capture, monkeypatch):
@@ -1952,6 +2094,35 @@ def test_main_still_fails_when_a_skipped_owner_is_accompanied_by_a_covered_owner
     assert len(store.rows) == 0
 
 
+def test_main_still_fails_when_an_owners_installation_lookup_hits_a_connection_reset(
+        pr_state_capture, monkeypatch, capsys):
+    """Another of the per-owner mint's first-phase reads (CQ·733 round 2):
+    `convivybuilder`'s installation lookup hits a transient
+    `ConnectionResetError` (11 of the log's tracebacks were exactly this,
+    errno 54) rather than a confirmed non-installation — a failed read,
+    not an absence, so it still fails the pass, while `convivy`'s own
+    owner is read and its PRs still emitted in the same pass."""
+    store, read_with_token = _wire_multi_owner_main(
+        pr_state_capture, monkeypatch,
+        repos=["convivy/agent-platform", "convivybuilder/homebrew-tap"],
+        installations={
+            "convivy": {"id": 111},
+            "convivybuilder": ConnectionResetError("[Errno 54] Connection reset by peer"),
+        },
+        pulls_by_repo={"convivy/agent-platform": _pulls(),
+                       "convivybuilder/homebrew-tap": _pulls()[:1]})
+
+    rc = pr_state_capture.main()
+
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "convivybuilder" in err
+    assert "convivy/agent-platform" in read_with_token
+    assert "convivybuilder/homebrew-tap" not in read_with_token
+    emitted_repos = {r["meta"]["repo"] for r in store.rows.values()}
+    assert emitted_repos == {"convivy/agent-platform"}
+
+
 # --- open-PR mergeable/review_decision (CQ·636) --------------------------------
 
 
@@ -2054,7 +2225,15 @@ def test_main_skips_the_decisions_fetch_when_no_pr_is_open(pr_state_capture, mon
     assert calls["n"] == 0
 
 
-def test_main_reports_a_decisions_read_failure_but_keeps_the_pr_row(pr_state_capture, monkeypatch):
+def test_main_reports_a_decisions_read_failure_and_posts_nothing_for_that_repo(
+        pr_state_capture, monkeypatch):
+    """A failed decisions read must not post a row built with null
+    mergeable/review_decision (CQ·733 round 3): that row's identity would
+    differ from nothing-delivered-yet, so it would post and its null
+    identity would be saved as delivered, poisoning the next successful
+    read's recovery (see `fetch_open_pr_decisions`'s call site in `main()`).
+    This repo contributes no rows and no delivered-state change this pass,
+    the same as a failed `list_pulls`."""
     store = _FakeStore()
     pulls = _pulls()
     _wire_single_repo_main(pr_state_capture, monkeypatch, store, pulls)
@@ -2065,8 +2244,73 @@ def test_main_reports_a_decisions_read_failure_but_keeps_the_pr_row(pr_state_cap
 
     rc = pr_state_capture.main()
     assert rc == 1  # the decisions read failure sets exit_code
-    # the PR rows themselves still landed, with mergeable/review_decision None
-    assert len(store.rows) == 4
+    assert len(store.rows) == 0  # no row posted for this repo this pass
+    assert pr_state_capture.load_delivered("convivy/agent-platform") == {}
+
+
+def test_main_reports_a_decisions_read_connection_error_and_posts_nothing_for_that_repo(
+        pr_state_capture, monkeypatch):
+    """Another of the per-repo first-phase reads (CQ·733 round 2): a
+    transient `ConnectionError` reading open-PR decisions costs only that
+    read, the same way the `GA.Unreadable` case above does."""
+    store = _FakeStore()
+    pulls = _pulls()
+    _wire_single_repo_main(pr_state_capture, monkeypatch, store, pulls)
+
+    def boom(repo, token, **k):
+        raise ConnectionError(
+            f"{repo}: the response body was truncated before it could be read")
+    monkeypatch.setattr(pr_state_capture, "fetch_open_pr_decisions", boom)
+
+    rc = pr_state_capture.main()
+    assert rc == 1
+    assert len(store.rows) == 0
+    assert pr_state_capture.load_delivered("convivy/agent-platform") == {}
+
+
+def test_main_never_posts_a_null_decisions_row_across_a_transient_failure(
+        pr_state_capture, monkeypatch):
+    """The item's own occurrence (CQ·733 round 3): pass 1 captures PR 601's
+    real mergeable/review_decision with updated_at unchanged throughout;
+    pass 2 hits a decisions-read timeout; pass 3 reads the same real values
+    again. Before this fix, pass 2 would post a row with mergeable/
+    review_decision forced to None (a distinct dedup key, since the row's
+    identity differs from pass 1's delivered record) and advance the local
+    delivered-state record to that null identity; pass 3's real values
+    would then reproduce pass 1's own dedup key and be dropped by the
+    Library as a duplicate of it, leaving the null row as the Library's
+    latest for this PR. This asserts that never happens: pass 2 posts
+    nothing and leaves delivered state untouched, so the Library's one and
+    only stored row for this PR holds the real values after all three
+    passes."""
+    store = _FakeStore()
+    pulls = [p for p in _pulls() if p["number"] == 601]
+    _wire_single_repo_main(pr_state_capture, monkeypatch, store, pulls)
+    real_decisions = {601: {"mergeable": "MERGEABLE", "review_decision": "APPROVED"}}
+    monkeypatch.setattr(pr_state_capture, "fetch_open_pr_decisions",
+                        lambda repo, token, **k: real_decisions)
+
+    assert pr_state_capture.main() == 0  # pass 1: real values captured
+    assert len(store.rows) == 1
+    delivered_after_pass_1 = pr_state_capture.load_delivered("convivy/agent-platform")
+
+    def boom(repo, token, **k):
+        raise TimeoutError("The read operation timed out")
+    monkeypatch.setattr(pr_state_capture, "fetch_open_pr_decisions", boom)
+
+    assert pr_state_capture.main() == 1  # pass 2: the decisions read times out
+    assert len(store.rows) == 1  # nothing new posted for this repo
+    assert pr_state_capture.load_delivered("convivy/agent-platform") == delivered_after_pass_1
+
+    monkeypatch.setattr(pr_state_capture, "fetch_open_pr_decisions",
+                        lambda repo, token, **k: real_decisions)
+
+    assert pr_state_capture.main() == 0  # pass 3: the real values return
+    assert len(store.rows) == 1  # dropped as a duplicate of pass 1's own key
+    assert all(row["meta"]["mergeable"] == "MERGEABLE"
+              for row in store.rows.values())
+    assert all(row["meta"]["review_decision"] == "APPROVED"
+              for row in store.rows.values())
 
 
 def test_dedup_key_changes_when_mergeable_moves(pr_state_capture):
@@ -2111,6 +2355,72 @@ def test_dedup_key_is_stable_when_labels_are_unchanged(pr_state_capture):
     row = next(r for r in rows if r["number"] == 601)
     assert (pr_state_capture.dedup_key_for(row)
             == pr_state_capture.dedup_key_for(dict(row)))
+
+
+# --- dedup_key_for() carries updated_at (CQ·733): a return to an earlier
+# field set must not reproduce an earlier key ------------------------------
+
+
+def test_dedup_key_a_to_b_to_a_mints_three_distinct_keys(pr_state_capture):
+    """The item's own occurrence: PR 601 with no labels, then `hold` added,
+    then `hold` removed again — the third capture's field set (no labels)
+    is identical to the first's, so without `updated_at` in the key the
+    third capture would mint the SAME key as the first and the Library
+    would drop it as a duplicate. GitHub moves `updated_at` on every label
+    edit, so all three captures mint distinct keys, and the third differs
+    from the first."""
+    no_labels = _pulls_with_labels(601, [])
+    for p in no_labels:
+        if p["number"] == 601:
+            p["updated_at"] = "2026-11-26T07:00:00Z"
+    row_a = next(r for r in pr_state_capture.rows_from_pulls(
+        "convivy/agent-platform", no_labels) if r["number"] == 601)
+
+    held = _pulls_with_labels(601, ["hold"])
+    for p in held:
+        if p["number"] == 601:
+            p["updated_at"] = "2026-11-26T07:10:12Z"
+    row_b = next(r for r in pr_state_capture.rows_from_pulls(
+        "convivy/agent-platform", held) if r["number"] == 601)
+
+    released = _pulls_with_labels(601, [])
+    for p in released:
+        if p["number"] == 601:
+            p["updated_at"] = "2026-11-26T07:17:56Z"
+    row_a_again = next(r for r in pr_state_capture.rows_from_pulls(
+        "convivy/agent-platform", released) if r["number"] == 601)
+
+    key_a = pr_state_capture.dedup_key_for(row_a)
+    key_b = pr_state_capture.dedup_key_for(row_b)
+    key_a_again = pr_state_capture.dedup_key_for(row_a_again)
+    assert key_a != key_b
+    assert key_b != key_a_again
+    assert key_a != key_a_again
+
+
+def test_dedup_key_is_the_same_across_two_captures_of_an_unchanged_pr(pr_state_capture):
+    """Two independent captures (two separate `rows_from_pulls` calls against
+    the same fixture, not a dict copy of one row) of an unchanged PR mint
+    the same key, so a re-post of the same transition still dedupes against
+    the Library's first post of it."""
+    first = next(r for r in pr_state_capture.rows_from_pulls(
+        "convivy/agent-platform", _pulls()) if r["number"] == 601)
+    second = next(r for r in pr_state_capture.rows_from_pulls(
+        "convivy/agent-platform", _pulls()) if r["number"] == 601)
+    assert pr_state_capture.dedup_key_for(first) == pr_state_capture.dedup_key_for(second)
+
+
+def test_changed_rows_ignores_a_comment_only_updated_at_move(pr_state_capture):
+    """A comment moves `updated_at` with no change `_delivered_identity`
+    tracks. `_changed_rows` must still treat the row as unchanged, even
+    though `dedup_key_for`'s own key (CQ·733) now carries `updated_at` —
+    the two serve different purposes, and only the key is allowed to move
+    on a comment alone."""
+    rows = pr_state_capture.rows_from_pulls("convivy/agent-platform", _pulls())
+    row = next(r for r in rows if r["number"] == 601)
+    delivered = {str(row["number"]): pr_state_capture._delivered_identity(row)}
+    commented = dict(row, updated_at="2026-11-26T08:00:00Z")
+    assert pr_state_capture._changed_rows([commented], delivered) == []
 
 
 def test_label_only_change_is_detected_by_changed_rows(pr_state_capture):
@@ -2407,6 +2717,26 @@ def test_main_reposts_a_ci_run_whose_conclusion_moves(pr_state_capture, monkeypa
     assert len(store.rows) == 2
 
 
+def test_main_fails_but_keeps_the_pr_row_when_a_ci_run_read_times_out(
+        pr_state_capture, monkeypatch):
+    """Another of the per-repo first-phase reads (CQ·733 round 2): a
+    transient `TimeoutError` listing a code-health repo's `ci.yml` runs
+    costs only that read, never the PR-state row the same repo already
+    captured under its own, separately-minted token."""
+    store = _FakeStore()
+    _wire_single_repo_main(pr_state_capture, monkeypatch, store, _pulls())
+    monkeypatch.setattr(pr_state_capture.projects, "code_health_repos",
+                        lambda: ["convivy/agent-platform"])
+
+    def boom(r, token, *, branch=None, **k):
+        raise TimeoutError("The read operation timed out")
+    monkeypatch.setattr(pr_state_capture, "list_ci_runs", boom)
+
+    rc = pr_state_capture.main()
+    assert rc == 1
+    assert len(store.rows) == 4  # PR-state rows unaffected by the CI-run read failure
+
+
 def test_main_mints_a_separate_actions_read_token_only_for_code_health_owners(
         pr_state_capture, monkeypatch):
     store = _FakeStore()
@@ -2463,6 +2793,37 @@ def test_main_skips_code_health_capture_cleanly_when_the_permission_is_refused(
 
     rc = pr_state_capture.main()
     assert rc == 0  # not fatal
+    assert "code-health capture skipped" in capsys.readouterr().err
+    assert len(store.rows) == 4  # PR-state capture still ran
+
+
+def test_main_fails_but_keeps_pr_state_capture_running_on_a_code_health_token_timeout(
+        pr_state_capture, monkeypatch, capsys):
+    """Unlike the 422-permission case above (a confirmed, tolerated-by-design
+    refusal), a transient network failure minting the code-health token is a
+    failed read, not a confirmed permission gap, and must report the pass as
+    failed (CQ·733 round 3) — while still letting PR-state capture for the
+    same owner succeed on its own, unaffected token."""
+    store = _FakeStore()
+    monkeypatch.setattr(pr_state_capture, "SC", store)
+    monkeypatch.setattr(pr_state_capture.GA, "key_problem", lambda *a, **k: None)
+    monkeypatch.setattr(pr_state_capture.GA, "app_jwt", lambda *a, **k: "jwt.x.y")
+    monkeypatch.setattr(pr_state_capture.GA, "installation_for_owner",
+                        lambda jwt, owner, **k: {"id": 1})
+    monkeypatch.setattr(pr_state_capture, "repos_to_capture", lambda: ["convivy/agent-platform"])
+    monkeypatch.setattr(pr_state_capture.projects, "code_health_repos",
+                        lambda: ["convivy/agent-platform"])
+    monkeypatch.setattr(pr_state_capture, "list_pulls", lambda r, token, **k: _pulls())
+
+    def fake_installation_token(jwt, inst_id, *, permissions=None, **k):
+        if permissions == pr_state_capture._CODE_HEALTH_PERMISSIONS:
+            raise TimeoutError("The read operation timed out")
+        return "tok"
+    monkeypatch.setattr(pr_state_capture.GA, "installation_token", fake_installation_token)
+    monkeypatch.setattr(pr_state_capture.sys, "argv", ["pr-state-capture"])
+
+    rc = pr_state_capture.main()
+    assert rc == 1  # a failed read, unlike the tolerated 422-permission case
     assert "code-health capture skipped" in capsys.readouterr().err
     assert len(store.rows) == 4  # PR-state capture still ran
 
@@ -3376,6 +3737,23 @@ def test_main_fails_the_pass_on_a_genuine_coverage_read_failure(pr_state_capture
 
     def unreadable(repo, token, **k):
         raise pr_state_capture.GA.Unreadable(f"{repo}: artifacts could not be read (500)")
+    monkeypatch.setattr(pr_state_capture, "capture_coverage", unreadable)
+
+    rc = pr_state_capture.main()
+    assert rc == 1
+
+
+def test_main_fails_the_pass_when_a_coverage_read_hits_a_connection_error(
+        pr_state_capture, monkeypatch):
+    """Same failure shape as the `GA.Unreadable` case above, for a transient
+    `ConnectionError` (CQ·733 round 2)."""
+    store = _FakeStore()
+    _wire_coverage_main(pr_state_capture, monkeypatch, store,
+                        repo="convivy/agent-platform", coverage_rows=[None])
+
+    def unreadable(repo, token, **k):
+        raise ConnectionError(
+            f"{repo}: the response body was truncated before it could be read")
     monkeypatch.setattr(pr_state_capture, "capture_coverage", unreadable)
 
     rc = pr_state_capture.main()

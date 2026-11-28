@@ -5,7 +5,8 @@ Deck's PR-ladder panel needs a per-product pull-request inventory (number,
 title, author, draft flag, head sha, state), including recently-closed PRs, and
 its done-when requires the derivation spawn no `gh` process in Deck
 (issue_01M0NWVW4YS8E04A657JD04QQD). This reads that inventory and emits one
-signal per (repo, pr, head sha, state, draft flag, title) transition.
+signal per (repo, pr, head sha, state, draft flag, title, mergeable,
+review decision, labels) transition.
 
 AUTHENTICATES AS THE INSTALL'S OWN GITHUB APP (`github_app.installed_app()`), never
 `gh`. `gh` on this machine rides the operator's personal token, which carries
@@ -73,8 +74,9 @@ a failed read, not a confirmed absence, and must stay loud.
 THE SIGNAL'S OWN IDENTITY IS STILL THE CORRECTNESS BACKSTOP; A LOCAL
 SEND-STATE RECORD IS WHAT KEEPS A PASS FROM RE-POSTING EVERYTHING
 (issue_01M3WQQ1STSGNZ6SKSMFGSBS4X). Each signal's `dedup_key` is still built
-from (repo, pr number, head sha, state, draft flag, title hash) —
-`dedup_key_for` — and `signal_client.post_structured` still passes it
+from (repo, pr number, head sha, state, draft flag, title hash, mergeable,
+review decision, labels hash, updated_at) — `dedup_key_for` — and
+`signal_client.post_structured` still passes it
 straight through to the store, which still treats a repeated `dedup_key` as
 a no-op duplicate (the same mechanism `agentctl`'s per-run model-resolution
 record and `post-changelog`'s idempotent re-post both use); that is why a
@@ -89,7 +91,8 @@ that meant posting thousands of mostly-unchanged rows every 900 seconds
 against the Library's 120-signals-a-minute-per-submitter ceiling
 (library#176) — see `_RUN_DEADLINE_SECONDS` for what that did to a real run.
 `load_delivered`/`save_delivered` now keep, per repo under `STATE_DIR`, the
-last identity (`head_sha`, `state`, `draft`, `title_hash`) actually
+last identity (`head_sha`, `state`, `draft`, `title_hash`, `mergeable`,
+`review_decision`, `labels` — see `_delivered_identity`) actually
 delivered for each PR number, and a pass emits a row only when the
 freshly-read identity differs from that record (`_changed_rows`). Losing
 that record (missing, corrupt, a wiped `STATE_DIR`) means "nothing
@@ -726,11 +729,20 @@ def rows_from_pulls(repo: str, pulls: list[dict]) -> list[dict]:
 
 
 def _delivered_identity(row: dict) -> dict:
-    """The subset of *row* that `dedup_key_for` keys on, as a plain dict a
-    JSON record can compare against byte for byte. Everything else in *row*
-    (`title`, `author`, `updated_at`, `created_at`, `merged_at`) can change
-    with no transition `dedup_key_for` would recognise, so it must not make
-    `_changed_rows` treat the row as changed when it isn't.
+    """The subset of *row* `dedup_key_for`'s key is built from, apart from
+    `updated_at` (CQ·733) — as a plain dict a JSON record can compare against
+    byte for byte. Everything else in *row* (`title`, `author`, `updated_at`,
+    `created_at`, `merged_at`) can change with no transition `dedup_key_for`
+    would recognise, so it must not make `_changed_rows` treat the row as
+    changed when it isn't: a comment alone moves `updated_at` with no state
+    change this identity-diff should catch, so `updated_at` stays out of this
+    record even though `dedup_key_for`'s key now carries it.
+
+    The key is never built FROM this local record for the same reason in
+    reverse: see `dedup_key_for`'s own docstring for why a key derived from
+    the previously-delivered identity would collapse straight back to one
+    key per field set the moment this record is missing, which is exactly
+    the bug CQ·733 fixes.
 
     `mergeable` and `review_decision` (CQ·636) ARE in this identity: a
     change in either must count as a change and re-post, per this item's own
@@ -1327,14 +1339,16 @@ def save_delivered_coverage(repo: str, delivered: dict) -> None:
 
 def dedup_key_for(row: dict) -> str:
     """The transition identity: a repeated capture of the SAME (repo, pr, head
-    sha, state, draft flag, title) reuses this key, so the store's own dedup
+    sha, state, draft flag, title hash, mergeable, review decision, labels
+    hash, updated_at) reuses this key, so the store's own dedup
     on `dedup_key` is what keeps it to one row — see the module docstring's
     section on the signal's own identity for why draft and title are in the
     key alongside head sha and state, and why the title component is
     `title_hash` (the title's identity form, hashed — see `_identity_title`)
     rather than the 200-char `title` field. `_delivered_identity` mirrors
-    this same field set for the local send-state record, deliberately —
-    anything that moves this key must move that record's identity too.
+    this same field set for the local send-state record, apart from
+    `updated_at` below — anything that moves one of THOSE fields must move
+    that record's identity too.
 
     `mergeable`/`review_decision` (CQ·636) are appended rather than
     `None`-omitted, so a PR whose only change is one of these two fields
@@ -1350,15 +1364,44 @@ def dedup_key_for(row: dict) -> str:
     say), so two distinct label sets could otherwise join to the same
     substring and collide. The join separator is a NUL byte, which cannot
     appear in a label name here — `SC.sanitise` (`rows_from_pulls`) already
-    strips every control character from each name before this runs."""
+    strips every control character from each name before this runs.
+
+    `updated_at` (CQ·733) is appended last, and is the one field this key
+    carries that `_delivered_identity` does NOT mirror. Without it, a PR
+    that returns to an EARLIER field set — `hold` added then removed, a
+    draft flip and back, a title reverted — reproduces a key this same PR
+    already minted, and the Library keeps only the first post of a
+    `dedup_key`, so the second occurrence of that field set is dropped as a
+    duplicate of the first and the Library's row never catches up to the
+    PR's true current state. GitHub moves `updated_at` on every label,
+    draft, title or state change, so a return to an earlier field set always
+    carries a NEW `updated_at` and mints a new key. Between two captures of
+    an otherwise-unchanged PR `updated_at` holds still, so a re-post of the
+    same transition keeps the same key and stays idempotent against the
+    Library's own dedup, exactly as before this field was added. This is
+    also why the key is built from the ROW's own `updated_at`, never from
+    `_delivered_identity`'s local record: that record is this script's own
+    not-yet-reliable memory of what it last sent (see the module docstring
+    on `load_delivered`'s self-heal), and a key built from it would read the
+    SAME `updated_at` the row already carries back out of that record on
+    every call, collapsing straight back to one key per field set the
+    moment the record is missing or stale — the exact bug this field fixes.
+    Read straight off `row["updated_at"]`, with no `"unknown"` fallback for
+    a missing or `None` value (CQ·733 round 2): `rows_from_pulls` is this
+    key's only caller's only source of a row and always supplies a string
+    (`pr.get("updated_at") or ""`), so a fallback here would only ever mask
+    a row built some other way — and would recreate this exact bug for one,
+    since a `"unknown"`-keyed PR would collapse right back to one dedup key
+    per field set the moment two of its rows both land on that fallback."""
     draft_flag = "draft" if row["draft"] else "ready"
     mergeable = row["mergeable"] or "none"
     review_decision = row["review_decision"] or "none"
     labels_hash = hashlib.sha256(
         "\x00".join(row["labels"]).encode("utf-8")).hexdigest()[:16]
+    updated_at = row["updated_at"]
     return (f"pr-state:{row['repo']}#{row['number']}:{row['head_sha']}:"
             f"{row['state']}:{draft_flag}:{row['title_hash']}:"
-            f"{mergeable}:{review_decision}:{labels_hash}")
+            f"{mergeable}:{review_decision}:{labels_hash}:{updated_at}")
 
 
 def emit(row: dict, *, tok: str | None = None, deadline: float | None = None,
@@ -1376,9 +1419,11 @@ def emit(row: dict, *, tok: str | None = None, deadline: float | None = None,
     # first sees a transition. GitHub's updated_at there falls between the
     # transition and the observation, so it is never later than this pass's clock
     # and equals the transition unless something else touched the PR in the
-    # interval. updated_at is
-    # deliberately NOT in dedup_key_for: a comment moves it without changing
-    # anything the panel draws.
+    # interval. updated_at IS in dedup_key_for (CQ·733, see that function's own
+    # docstring) so a return to an earlier field set still mints a new key; a
+    # comment alone never reaches this function, because _changed_rows's
+    # identity diff — which does not carry updated_at — is what decides
+    # whether main() calls emit() at all.
     #
     # `deadline`/`sleep` reach signal_client.post_signal's 429 handling: a 429
     # from the Library waits out its Retry-After and resends until this run's
@@ -1465,6 +1510,25 @@ def main() -> int:
     # exclude private-project repos the same way), so every code-health
     # repo is also visited by the ordinary PR-state loop below under the
     # same owner.
+    #
+    # A TRANSIENT NETWORK FAILURE ON ONE GITHUB READ COSTS ONLY THAT READ,
+    # the same way GA.Unreadable already does at each site below: every
+    # `except GA.Unreadable` in this loop also catches `OSError`.
+    # `ConnectionError`, `TimeoutError`, `ConnectionResetError` and
+    # `urllib.error.URLError` are all `OSError` subclasses (github_app.
+    # request's own docstring already says a caller treats a transport
+    # failure as `OSError`), and together they were every one of the 655
+    # tracebacks in the last 27,000 lines of this job's log on 2026-11-26:
+    # 549 `ConnectionError` (github_app.request's own truncated-body wrap of
+    # `http.client.IncompleteRead`), 118 `TimeoutError`, 11
+    # `ConnectionResetError`, 7 handshake timeouts and 2 "no route to host",
+    # plus their matching `urllib.error.URLError` wrappers, spread across
+    # many repositories (agent-platform, constance, vivy, selector,
+    # knowledge and others) — transient network failures, not one broken
+    # repo. Left uncaught, any one of them propagated out of main() before
+    # phase 2 or 3 ran, so a pass that hit one on its first repo posted
+    # nothing and saved no repo's delivered-state record for that whole
+    # pass.
     code_health_set = set(projects.code_health_repos())
 
     pending: list[dict] = []
@@ -1485,7 +1549,7 @@ def main() -> int:
                   f"installed on this owner; its {len(repos)} registered repos "
                   f"are skipped", file=sys.stderr)
             continue
-        except GA.Unreadable as e:
+        except (GA.Unreadable, OSError) as e:
             print(f"pr-state-capture: {owner}: {e}", file=sys.stderr)
             exit_code = 1
             continue
@@ -1499,7 +1563,7 @@ def main() -> int:
         if inst.get("repository_selection") == "all":
             try:
                 present = installed_repos(token)
-            except GA.Unreadable as e:
+            except (GA.Unreadable, OSError) as e:
                 print(f"pr-state-capture: {e}; reading every registered repo instead",
                       file=sys.stderr)
                 exit_code = 1
@@ -1507,10 +1571,15 @@ def main() -> int:
         # A SEPARATE token for the code-health phase (CQ·636), minted only
         # when this owner actually has a code-health repo — see
         # `_CODE_HEALTH_PERMISSIONS`'s comment for why this is not folded
-        # into the token above. A refusal here (the installation does not
+        # into the token above. A REFUSAL here (the installation does not
         # grant `actions: read`) costs only this owner's code-health
         # capture, logged, not fatal to this owner's PR-state capture
-        # (which already has its own token) and not fatal to the pass.
+        # (which already has its own token) and not fatal to the pass — by
+        # design, so `GA.Unreadable` alone does not set `exit_code`. A
+        # transient transport failure minting this token is a different
+        # thing: it is a failed read, not a confirmed permission gap, so it
+        # is caught separately below and does set `exit_code` (CQ·733
+        # round 3), the same as every other failed read in this loop.
         ch_token = None
         owner_code_health_repos = [r for r in repos if r in code_health_set]
         if owner_code_health_repos:
@@ -1520,6 +1589,10 @@ def main() -> int:
             except GA.Unreadable as e:
                 print(f"pr-state-capture: {owner}: code-health capture skipped "
                       f"for {len(owner_code_health_repos)} repo(s): {e}", file=sys.stderr)
+            except OSError as e:
+                print(f"pr-state-capture: {owner}: code-health capture skipped "
+                      f"for {len(owner_code_health_repos)} repo(s): {e}", file=sys.stderr)
+                exit_code = 1
 
         for repo in repos:
             if present is not None and repo.lower() not in present:
@@ -1528,7 +1601,7 @@ def main() -> int:
                 continue
             try:
                 pulls = list_pulls(repo, token)
-            except GA.Unreadable as e:
+            except (GA.Unreadable, OSError) as e:
                 print(f"pr-state-capture: {e}", file=sys.stderr)
                 exit_code = 1
                 continue
@@ -1540,10 +1613,23 @@ def main() -> int:
             if any(row["state"] == "OPEN" for row in rows):
                 try:
                     decisions = fetch_open_pr_decisions(repo, token)
-                except GA.Unreadable as e:
+                except (GA.Unreadable, OSError) as e:
+                    # A row built from a failed decisions read would carry
+                    # mergeable/review_decision as None rather than the real
+                    # value this repo last had — posting that would diff
+                    # against delivered state as "changed" and advance the
+                    # local record to a null identity GitHub itself never
+                    # confirmed, while the row's own updated_at is unchanged
+                    # from whenever this PR last moved, so the eventual
+                    # successful-read row reproduces that earlier dedup key
+                    # and the Library drops its recovery as a duplicate
+                    # (CQ·733 round 3). Skip this repo this pass instead,
+                    # the same as a failed list_pulls above: no row posted,
+                    # no delivered-state change, so the next successful read
+                    # is free to post the real values.
                     print(f"pr-state-capture: {e}", file=sys.stderr)
                     exit_code = 1
-                    decisions = {}
+                    continue
                 for row in rows:
                     d = decisions.get(row["number"])
                     if d:
@@ -1557,7 +1643,7 @@ def main() -> int:
                 try:
                     runs = (list_ci_runs(repo, ch_token)
                            + list_ci_runs(repo, ch_token, branch="main"))
-                except GA.Unreadable as e:
+                except (GA.Unreadable, OSError) as e:
                     print(f"pr-state-capture: {e}", file=sys.stderr)
                     exit_code = 1
                 else:
@@ -1580,7 +1666,7 @@ def main() -> int:
                 except ArtifactsPermissionDenied as e:
                     print(f"pr-state-capture: {e}; no coverage capture for "
                           f"this repo this pass", file=sys.stderr)
-                except GA.Unreadable as e:
+                except (GA.Unreadable, OSError) as e:
                     print(f"pr-state-capture: {e}", file=sys.stderr)
                     exit_code = 1
                 else:

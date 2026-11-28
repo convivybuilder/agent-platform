@@ -89,6 +89,183 @@ def test_render_header_omits_the_reviewed_base_line_when_unset():
     assert s is not None and s.reviewed_base == ""
 
 
+# --- render_summary_line (E31 S1: the one line review-post and the review --
+# --- launcher add after the stamp under either comment-mode setting) --------
+
+
+def test_render_summary_line_carries_the_verdict_commit_round_and_record_id():
+    line = RP.render_summary_line(verdict="APPROVE", reviewed_commit="a" * 40,
+                                  review_round=3, record_id="rec_1")
+    assert "APPROVE" in line
+    assert "aaaaaaaaa" in line and "a" * 40 not in line, "the commit must be shortened"
+    assert "3" in line
+    assert "rec_1" in line
+
+
+def test_render_summary_line_renders_an_absent_round_and_record_as_unknown():
+    line = RP.render_summary_line(verdict="REQUEST_CHANGES", reviewed_commit="b" * 40)
+    assert "REQUEST_CHANGES" in line
+    assert "?" in line
+
+
+def test_render_summary_line_with_no_template_renders_the_bare_id_unlinked():
+    """CQ·742: `projects.review_record_url_template()` returns `None` on an
+    install that has configured no link target, which is the ordinary
+    unconfigured case now that no built-in default ships. The summary line
+    still carries verdict, short commit and round, and the record id renders
+    bare, with no link."""
+    line = RP.render_summary_line(verdict="APPROVE", reviewed_commit="a" * 40,
+                                  review_round=3, record_id="rec_1",
+                                  record_url_template=None)
+    assert "APPROVE" in line
+    assert "aaaaaaaaa" in line and "a" * 40 not in line
+    assert "3" in line
+    assert "`rec_1`" in line
+    assert "](" not in line
+
+
+def test_render_summary_line_links_the_record_id_to_the_stored_review():
+    """E31 S2: with both a `record_id` and a `record_url_template`, the
+    record id is a markdown link built from the template."""
+    line = RP.render_summary_line(
+        verdict="APPROVE", reviewed_commit="a" * 40, record_id="rec_synth_1",
+        record_url_template="https://reviews.example.test/r/{record_id}")
+    assert "[`rec_synth_1`](https://reviews.example.test/r/rec_synth_1)" in line
+
+
+def test_render_summary_line_renders_no_link_without_a_record_id():
+    """No `record_id` (the launcher path today) means nothing to link to —
+    `?` renders exactly as before, even when a template is passed."""
+    line = RP.render_summary_line(
+        verdict="REQUEST_CHANGES", reviewed_commit="b" * 40,
+        record_url_template="https://reviews.example.test/r/{record_id}")
+    assert "reviews.example.test" not in line
+    assert "`?`" in line
+
+
+@pytest.mark.parametrize("bad_template", [
+    "https://reviews.example.test/r/{id}",  # unknown placeholder -> KeyError
+    "https://reviews.example.test/r/{",  # unmatched brace -> ValueError
+    "https://reviews.example.test/r/{}",  # positional placeholder -> IndexError
+], ids=["unknown-placeholder", "unmatched-brace", "positional-placeholder"])
+def test_render_summary_line_a_malformed_template_renders_the_bare_id_unlinked(bad_template):
+    """PR #1275 round 1 (all three reviewers): `projects.review_record_url_
+    template()` already rejects a template that cannot format a sample
+    record id, but this call site must survive one reaching it by any other
+    route too — raising here would happen AFTER the Library record is
+    already written and BEFORE the comment posts."""
+    line = RP.render_summary_line(
+        verdict="APPROVE", reviewed_commit="a" * 40, record_id="rec_synth_2",
+        record_url_template=bad_template)
+    assert "`rec_synth_2`" in line
+    assert "](" not in line, "a malformed template must not produce a link"
+
+
+@pytest.mark.parametrize("unsafe_record_id", [
+    "rec_synth_3) [x](https://evil.example.invalid",
+    "rec synth 4",
+], ids=["closing-paren", "space"])
+def test_render_summary_line_a_real_record_id_that_breaks_the_link_renders_no_link(
+        unsafe_record_id):
+    """PR #1275 round 2, security-reviewer: `review_record_url_template`'s
+    own check only ever saw a SAMPLE id, never the REAL one the Library
+    returns. A template that is safe with the sample id can still render an
+    unsafe URL once the real id — carrying a `)` that closes the markdown
+    link early, or a space — is substituted in. `render_summary_line` must
+    re-check that render and fall back to no link, while verdict, commit
+    and round still render."""
+    line = RP.render_summary_line(
+        verdict="APPROVE", reviewed_commit="c" * 40, review_round=2,
+        record_id=unsafe_record_id,
+        record_url_template="https://reviews.example.test/r/{record_id}")
+    # the backticked record id is still rendered bare; only the markdown-link
+    # wrapping around it — a closing backtick immediately followed by `](` —
+    # would mean the unsafe render was linked.
+    assert "`](" not in line, "a record id that breaks the link must not produce a link"
+    assert "APPROVE" in line
+    assert "ccccccccc" in line and "c" * 40 not in line
+    assert "2" in line
+
+
+@pytest.mark.parametrize("hostile_record_id", [
+    "rec_synth`5",
+    "rec_synth)5",
+    "rec_synth]5",
+    "rec_synth<5",
+    "rec_synth@5",
+    "rec synth 5",
+    "rec_synth\n5",
+    "",
+    "a" * 129,
+], ids=["backtick", "paren", "bracket", "angle", "at", "space", "newline",
+        "empty", "too-long"])
+def test_render_summary_line_a_record_id_with_a_disallowed_character_renders_no_id(
+        hostile_record_id):
+    """PR #1275 round 3, security-reviewer: round 2 checked only the
+    rendered link, so a bare backtick in the id — never run through that
+    check at all — could close the code span `render_summary_line` wraps
+    the id in and let free markdown, including an `@mention`, into the
+    posted comment. The id's shape is now checked at the one place it
+    enters this module, covering both the bare backticked form and the
+    linked form it feeds. A hostile id renders exactly as no id does:
+    verdict, commit and round still render, and there is no link."""
+    line = RP.render_summary_line(
+        verdict="APPROVE", reviewed_commit="d" * 40, review_round=4,
+        record_id=hostile_record_id,
+        record_url_template="https://reviews.example.test/r/{record_id}")
+    assert "`?`" in line
+    assert "](" not in line
+    assert "APPROVE" in line
+    assert "ddddddddd" in line and "d" * 40 not in line
+    assert "4" in line
+
+
+@pytest.mark.parametrize("non_string_record_id", [12345, {"id": "rec_1"}],
+                         ids=["int", "dict"])
+def test_render_summary_line_a_non_string_record_id_renders_no_id(non_string_record_id):
+    """A record id that isn't even a string — a corrupt or hand-edited
+    caller — must degrade to the no-id form rather than raise or format
+    oddly into the comment."""
+    line = RP.render_summary_line(
+        verdict="REQUEST_CHANGES", reviewed_commit="e" * 40,
+        record_id=non_string_record_id)
+    assert "`?`" in line
+    assert "](" not in line
+    assert "REQUEST_CHANGES" in line
+
+
+@pytest.mark.parametrize("valid_record_id", [
+    "rec_synth_6",
+    "01ARZ3NDEKTSV4RRFFQ69G5FAV",  # ULID shape
+    "0d8f6a3e-2b1c-4e9a-9f3d-6c2b8a1e4d7f",  # UUID shape
+], ids=["rec-prefixed", "ulid", "uuid"])
+def test_render_summary_line_a_shape_valid_record_id_still_links(valid_record_id):
+    """A Library-shaped id (`rec_...`, a ULID, a UUID) still renders with
+    its link — the new shape check must not reject a real id."""
+    line = RP.render_summary_line(
+        verdict="APPROVE", reviewed_commit="a" * 40, review_round=5,
+        record_id=valid_record_id,
+        record_url_template="https://reviews.example.test/r/{record_id}")
+    assert f"[`{valid_record_id}`](https://reviews.example.test/r/{valid_record_id})" in line
+
+
+# --- is_safe_record_id -------------------------------------------------------
+
+
+def test_is_safe_record_id_accepts_library_shaped_ids():
+    assert RP.is_safe_record_id("rec_synth_7")
+    assert RP.is_safe_record_id("01ARZ3NDEKTSV4RRFFQ69G5FAV")
+    assert RP.is_safe_record_id("0d8f6a3e-2b1c-4e9a-9f3d-6c2b8a1e4d7f")
+
+
+def test_is_safe_record_id_rejects_hostile_or_malformed_values():
+    assert not RP.is_safe_record_id("rec_synth`8")
+    assert not RP.is_safe_record_id("")
+    assert not RP.is_safe_record_id("a" * 129)
+    assert not RP.is_safe_record_id(12345)
+    assert not RP.is_safe_record_id(None)
+
+
 # --- the merge gate ---------------------------------------------------------
 
 REQ = ["reviewer", "security-reviewer"]

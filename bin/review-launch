@@ -706,7 +706,7 @@ class ClaudeSession:
 def _build_gate() -> "RL.ProductionGate":
     """The approver App id and owner (issue_01M88B9M7CTPZ8G7Q58301QB2W),
     read from the install — `APPROVER_APP_ID_PATH` and `INSTALL_JSON_PATH`'s
-    own `org` key — and used to construct `RL.ProductionGate`. Factored out
+    own `approver_owner` key — and used to construct `RL.ProductionGate`. Factored out
     of `main` so a test can call this alone, without also installing
     `main`'s own process-wide signal handlers or resolving a real sudo
     caller.

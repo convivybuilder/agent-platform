@@ -556,7 +556,7 @@ def _default_card_step_succeeds_with_no_network_call(agentctl, tmp_path_factory,
         # response at all, so there is no `budget.cap_usd` to apply to it.
         handle_file = tmp_path_factory.mktemp("card-handle") / run_id
         handle_file.write_text("test-stub-handle")
-        return handle_file, "card_test_stub"
+        return handle_file, "card_test_stub", "slip_test_stub"
     monkeypatch.setattr(agentctl, "_checkout_and_redeem_card", _stub_checkout_and_redeem_card)
 
 
@@ -1698,7 +1698,7 @@ def _policy_client_live_empty(monkeypatch):
     def _no_policy(*a, **k):
         return {"agent": None, "crew": None, "model": None, "explicit": {},
                 "exfiltration_builtins": [], "connector_servers": [],
-                "default": "allow", "version": 0}
+                "default": "allow", "version": 0, "extra_read_dirs": []}
     monkeypatch.setattr(policy_client, "resolve", _no_policy)
 
     # The per-dispatch memo is PROCESS-scoped, so without clearing it one test's
@@ -1715,6 +1715,9 @@ def _policy_client_live_empty(monkeypatch):
         memo = getattr(mod, "_LIBRARY_DENIALS_MEMO", None)
         if isinstance(memo, dict):
             memo.clear()
+        extra_dirs_memo = getattr(mod, "_LIBRARY_EXTRA_READ_DIRS_MEMO", None)
+        if isinstance(extra_dirs_memo, dict):
+            extra_dirs_memo.clear()
 
 
 # --- no test writes under the REAL tool-session scratch root (CQ·138 round 6) ---

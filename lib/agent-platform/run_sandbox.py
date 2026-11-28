@@ -1250,6 +1250,38 @@ def path_denied(path: Path, homes: Iterable[Path]) -> bool:
     return False
 
 
+def denied_overlap(grant: Path, homes: Iterable[Path]) -> "Path | None":
+    """The first `denied_read_paths(homes)` entry — directory or file — that a
+    resolved `grant` directory reopens, in either direction: `grant` IS that path,
+    sits under it (`path_denied`'s own question), or is wide enough to CONTAIN it
+    (a denied path sits under `grant` — the case `path_denied` does not ask, and
+    the one a grant of `/`, an account home, or `~/.config` needs: none of those
+    equals or sits under `.orient-control`/`.gitconfig`/the Orient token file, but
+    each holds one). `None` when `grant` overlaps nothing denied.
+
+    `grant` must already be resolved (`Path.resolve(strict=True)`, so a grant that
+    is itself a symlink is judged by its target) — this checks only the denied
+    side, resolved with the same fail-soft `Path.resolve()` `path_denied` already
+    uses (`OSError` skips that one entry rather than raising, since a denied path
+    that happens not to exist on this install denies nothing by not existing)."""
+    dirs, files = denied_read_paths(homes)
+    for f in files:
+        try:
+            target = f.resolve()
+        except OSError:
+            continue
+        if grant == target or target.is_relative_to(grant):
+            return f
+    for d in dirs:
+        try:
+            target = d.resolve()
+        except OSError:
+            continue
+        if grant == target or grant.is_relative_to(target) or target.is_relative_to(grant):
+            return d
+    return None
+
+
 # The Codex permission-profile name `codex_permission_overrides` renders the shared
 # deny list under, for a read-only (reviewer) launch. `codex_probe.launch_argv` passes
 # it to `-c default_permissions="..."`; slice 2 names a second profile for a writable
@@ -1678,6 +1710,19 @@ def git_common_dir(worktree: Path) -> Path | None:
 EXTRA_DENY_HOME_ENV = "AGENTCTL_SANDBOX_EXTRA_DENY_HOME"
 
 
+def dispatch_homes(home: Path) -> "list[Path]":
+    """The homes a dispatch's own `settings()` denies reads under: `home` (the
+    account home the run's claude is launched with), the calling process's own
+    `Path.home()`, and `EXTRA_DENY_HOME_ENV` when set — the exact list `settings()`
+    builds its `denied_dirs`/`denied_files` from. Factored out so a caller outside
+    `settings()` (CQ·734's `_library_extra_read_dirs`, validating a Library grant
+    before it ever reaches `read_allowlist`) checks a path against the SAME homes
+    a real dispatch denies, rather than a second list that could drift from this
+    one."""
+    extra = [Path(os.environ[EXTRA_DENY_HOME_ENV])] if os.environ.get(EXTRA_DENY_HOME_ENV) else []
+    return _unique([Path(home), Path.home(), *extra])
+
+
 def _ensure_packed_refs_exists(git_dir: Path) -> None:
     """Creates an empty `packed-refs` when none exists yet, so the unconditional
     `denyWrite` entry `settings()` adds for it binds a real file rather than a path
@@ -1976,8 +2021,7 @@ def settings(*, home: Path, worktree: Path, runs_root: Path | None = None,
     `runs_root` to give, trial or not) adds nothing, the same as every other
     `runs_root`-gated rule in this function. `trial=False` never reads this
     behavior at all, so a non-trial dispatch's output is unaffected by it."""
-    extra = [Path(os.environ[EXTRA_DENY_HOME_ENV])] if os.environ.get(EXTRA_DENY_HOME_ENV) else []
-    homes = _unique([Path(home), Path.home(), *extra])
+    homes = dispatch_homes(home)
     denied_dirs, denied_files = denied_read_paths(homes)
     claude_md_excludes = _unique([h / USER_CLAUDE_MD for h in homes]) if exclude_user_claude_md else []
     # Every home's own auto-memory glob (see MEMORY_WRITE_DENIED_RELDIR's own comment) —

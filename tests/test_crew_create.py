@@ -297,6 +297,11 @@ def sandbox(tmp_path, monkeypatch, agentctl):
     monkeypatch.setattr(projects, "PROJECTS_JSON", registry)
     projects._load_raw.cache_clear()
     monkeypatch.setattr(projects, "ROOT_OVERRIDE", root)
+    # `check_dispatch_resolves_home` calls `worktrees.desired_path`, which resolves
+    # a registry home through `worktrees.CONVIVY_ROOT` rather than through
+    # `projects.ROOT_OVERRIDE` — the same root in production (both read
+    # `builder_root.root()`), so this sandbox must point both at `root` too.
+    monkeypatch.setattr(CD.W, "CONVIVY_ROOT", root)
     monkeypatch.setattr(agentctl, "KNOWLEDGE_ROOT", knowledge)
     monkeypatch.setattr(CD, "DEFAULT_INDEX_DB", index)
     monkeypatch.setattr(VP, "base_url", lambda: library.url)

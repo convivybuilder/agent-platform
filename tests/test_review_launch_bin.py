@@ -114,11 +114,15 @@ def test_build_gate_passes_the_installs_own_app_id_and_owner_to_the_gate(
     hardcoded `"convivy"`). This fails against that code: neither constant
     exists any more, and the gate must instead carry exactly what this
     fixture's own files hold — a numeric id with surrounding whitespace
-    (proving it is stripped) and a synthetic, non-`convivy` organisation."""
+    (proving it is stripped) and `approver_owner`'s own synthetic
+    organisation, never `org`'s (a different, Builder-source-org value a
+    three-account adopter install also carries)."""
     app_id_path = tmp_path / "approver-app-id"
     app_id_path.write_text(" 918273 \n")
     install_json_path = tmp_path / "install.json"
-    install_json_path.write_text(json.dumps({"entities": ["default"], "org": "example-labs"}))
+    install_json_path.write_text(json.dumps({
+        "entities": ["default"], "org": "convivybuilder",
+        "approver_owner": "example-labs"}))
     monkeypatch.setattr(review_launch_bin, "APPROVER_APP_ID_PATH", app_id_path)
     monkeypatch.setattr(review_launch_bin, "INSTALL_JSON_PATH", install_json_path)
 
@@ -132,7 +136,8 @@ def test_build_gate_refuses_naming_the_file_when_the_app_id_file_is_missing(
         review_launch_bin, tmp_path, monkeypatch):
     app_id_path = tmp_path / "approver-app-id"  # never created: missing file
     install_json_path = tmp_path / "install.json"
-    install_json_path.write_text(json.dumps({"entities": ["default"], "org": "example-labs"}))
+    install_json_path.write_text(json.dumps({
+        "entities": ["default"], "approver_owner": "example-labs"}))
     monkeypatch.setattr(review_launch_bin, "APPROVER_APP_ID_PATH", app_id_path)
     monkeypatch.setattr(review_launch_bin, "INSTALL_JSON_PATH", install_json_path)
 

@@ -59,6 +59,7 @@ import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from functools import lru_cache
 from pathlib import Path
@@ -308,6 +309,16 @@ CLASSES = ("product", "project")
 # entirely is DELETED from the registry rather than archived — the three kit repos
 # (ARCH-427) are absent, not archived, because they left <root>/ altogether.
 LIFECYCLES = ("active", "sunset", "archived")
+
+# `reporting`, absent by default: whether a unit that isn't `private: true`
+# still leaves velocity reporting. "black-box" leaves it out and also joins
+# Orient's black-box spending group (Orient's own code, read off this same
+# field); "excluded" leaves it out of velocity reporting only. Agreed with
+# Orient through the Steward 2026-11-27 for the Ask unit (which cannot be
+# marked `private: true` — `co` launches a private crew with a strict MCP
+# config, and Ask needs its account connectors) and for archived
+# convivy-commercial.
+REPORTING_VALUES = ("black-box", "excluded")
 
 PRODUCTS_KEY = "_products"
 SCOPES_KEY = "_scopes"
@@ -1277,6 +1288,25 @@ def private_slugs() -> set[str]:
     return {slug for slug, u in units().items() if u.get("private") is True}
 
 
+def reporting_value(slug: str) -> str | None:
+    """A unit's `reporting` field: `"black-box"`, `"excluded"`, or `None` when the
+    unit carries none (every unit's behaviour before this field existed) or carries
+    a value outside those two — `validate_registry` refuses that at write time, but
+    a reader still has to decide what to do with a registry it didn't just write,
+    so this fails the same direction `private_slugs()` does: treat the unreadable
+    value as absent and say so on stderr, rather than raising and taking every
+    caller (`velocity_buckets`, `kb_project_bucket_map`, `bin/velocity-report`'s
+    `_gh_owners`) down with it."""
+    value = units().get(slug, {}).get("reporting")
+    if value is None:
+        return None
+    if value not in REPORTING_VALUES:
+        print(f"projects.reporting_value: {slug} has unknown reporting value {value!r}",
+              file=sys.stderr)
+        return None
+    return value
+
+
 def walled_off_slugs() -> set[str]:
     """The WALLED-OFF crew (platform/decisions/0100): the operator's own private
     use of the platform, registered so the platform knows it exists, with no row
@@ -1351,6 +1381,217 @@ def default_profile_overrides() -> dict[str, str]:
     for unit in load().values():
         out.update(unit.get("default_profile", {}))
     return out
+
+
+# The pull-request comment mode `agentctl review-post` and the review
+# launcher post under (E31 S1, platform/decisions/0024's Builder 1.0
+# checklist): `verdict` (the review_protocol stamp plus one summary line, no
+# review prose) or `full` (today's comment, with the summary line added).
+# `DEFAULT_REVIEW_COMMENT_MODE` stays `full` for this slice — nothing on any
+# pull request changes until a later slice adds a link to the stored review
+# and flips it, so a reader never loses access to a review in the meantime.
+REVIEW_COMMENT_MODE_KEY = "_review_comment_mode"
+REVIEW_COMMENT_MODES = ("verdict", "full")
+DEFAULT_REVIEW_COMMENT_MODE = "full"
+
+
+def review_comment_mode(repo: str) -> str:
+    """The comment mode for REPO: a per-repository `review_comment_mode` entry
+    on the unit that lists `repo` in its own `repos`/`aliases` (the same
+    per-repo-dict shape `typecheck`/`default_profile` already use) wins;
+    next the install-wide top-level `REVIEW_COMMENT_MODE_KEY`; else
+    `DEFAULT_REVIEW_COMMENT_MODE`.
+
+    An unreadable registry, or a value that is not one of
+    `REVIEW_COMMENT_MODES`, both read as `DEFAULT_REVIEW_COMMENT_MODE` with
+    one warning line to stderr — this setting must never fail a review post,
+    which is why it degrades rather than raising the way `raw_document()`
+    does for its own callers."""
+    try:
+        raw = raw_document()
+    except (OSError, json.JSONDecodeError, RegistryUnavailable) as e:
+        print(f"projects: the registry could not be read ({e}); using the "
+              f"built-in default review comment mode ({DEFAULT_REVIEW_COMMENT_MODE!r}) "
+              f"for {repo!r} this run.", file=sys.stderr)
+        return DEFAULT_REVIEW_COMMENT_MODE
+
+    per_repo = None
+    for key, unit in raw.items():
+        if key.startswith("_") or not isinstance(unit, dict):
+            continue
+        if repo in list(unit.get("repos", [])) + list(unit.get("aliases", [])):
+            per_repo = unit.get("review_comment_mode", {}).get(repo)
+            break
+    if per_repo is not None:
+        if per_repo in REVIEW_COMMENT_MODES:
+            return per_repo
+        print(f"projects: {repo!r} review_comment_mode {per_repo!r} is not one "
+              f"of {REVIEW_COMMENT_MODES}; using the built-in default "
+              f"({DEFAULT_REVIEW_COMMENT_MODE!r}) this run.", file=sys.stderr)
+        return DEFAULT_REVIEW_COMMENT_MODE
+
+    install_wide = raw.get(REVIEW_COMMENT_MODE_KEY)
+    if install_wide is None:
+        return DEFAULT_REVIEW_COMMENT_MODE
+    if install_wide in REVIEW_COMMENT_MODES:
+        return install_wide
+    print(f"projects: {REVIEW_COMMENT_MODE_KEY} {install_wide!r} is not one of "
+          f"{REVIEW_COMMENT_MODES}; using the built-in default "
+          f"({DEFAULT_REVIEW_COMMENT_MODE!r}) this run.", file=sys.stderr)
+    return DEFAULT_REVIEW_COMMENT_MODE
+
+
+# The URL template a posted review's summary line builds its link to the
+# stored Library review record from (E31 S2): `render_summary_line` fills
+# `{record_id}` in with the id `POST /review-records` returned. Install-wide,
+# like `REVIEW_COMMENT_MODE_KEY` above — every repo's reviews land in the
+# same Library instance, so there is no per-repo case to override it for —
+# and optional: with it unset, a posted comment's summary line shows the
+# bare record id with no link. This file names no hostname to link to; an
+# install that wants the link sets `REVIEW_RECORD_URL_TEMPLATE_KEY` in its
+# own registry.
+REVIEW_RECORD_URL_TEMPLATE_KEY = "_review_record_url_template"
+
+
+# RFC 3986 unreserved (ALPHA / DIGIT / "-" / "." / "_" / "~") and reserved
+# (gen-delims / sub-delims) characters, plus "%" for percent-encoding, minus
+# every character that can close or escape a markdown link or inject markup
+# through it: "(" ")" "[" "]" "<" ">" '"' "'" "`" and backslash. Whitespace is
+# not part of RFC 3986 at all, so it is excluded by omission, not by listing
+# it. Written as what a character MAY be (a positive set), so a character
+# nobody thought to name is rejected by default rather than let through.
+_RENDERED_RECORD_URL_SAFE_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    "-._~"            # unreserved
+    ":/?#@!$&*+,;="   # reserved, minus the markdown-breaking "(" ")" "[" "]"
+    "%"               # percent-encoding
+)
+
+
+def is_safe_rendered_review_record_url(rendered) -> bool:
+    """True once `rendered` — a `REVIEW_RECORD_URL_TEMPLATE_KEY` template
+    already formatted with a record id — is safe to splice unescaped into a
+    PR comment's markdown summary line: scheme `https`, a non-empty host,
+    and every character drawn from `_RENDERED_RECORD_URL_SAFE_CHARS` (PR
+    #1275 round 2, security-reviewer). The prefix-only check this
+    strengthens let a template such as
+    `https://good.example/{record_id}) [x](https://other.example` pass,
+    because nothing constrained what followed `https://`; filled in with a
+    real id, its `)` closed the rendered markdown link early and the rest
+    became free markup in every posted review.
+
+    Shared by `_is_usable_review_record_url_template` below, which checks a
+    SAMPLE id's render, and `review_protocol.render_summary_line`, which
+    checks the REAL id's render — the sample proves the template's own fixed
+    text is safe, not that every id the Library can ever return keeps the
+    render safe, so both checks run and this is the one function either
+    runs."""
+    if not isinstance(rendered, str) or not rendered:
+        return False
+    if any(ch not in _RENDERED_RECORD_URL_SAFE_CHARS for ch in rendered):
+        return False
+    parts = urllib.parse.urlsplit(rendered)
+    return parts.scheme == "https" and bool(parts.netloc)
+
+
+def _is_usable_review_record_url_template(template) -> bool:
+    """A template is usable only once proven: formatting it with a sample
+    record id must succeed (PR #1275 round 1, all three reviewers —
+    `{id}` raises `KeyError`, an unmatched brace raises `ValueError`, a bare
+    `{}` raises `IndexError`, each AFTER the Library record is already
+    written and before the comment posts) and the rendered result must pass
+    `is_safe_rendered_review_record_url` (PR #1275 round 2)."""
+    if not isinstance(template, str) or not template:
+        return False
+    try:
+        rendered = template.format(record_id="sample-record-id")
+    except (KeyError, IndexError, ValueError):
+        return False
+    return is_safe_rendered_review_record_url(rendered)
+
+
+def review_record_url_template() -> "str | None":
+    """The install-wide URL template for a link to a stored Library review
+    record, read from `REVIEW_RECORD_URL_TEMPLATE_KEY`; `None` when the key
+    is absent, the registry cannot be read, or the configured value fails
+    `_is_usable_review_record_url_template` — `render_summary_line` already
+    renders the bare record id with no link when given no template, so a
+    missing or bad setting must never fail a review post, only drop the
+    link. The registry-read and bad-value cases also print one warning line
+    to stderr; an absent key is the ordinary unconfigured case and warns of
+    nothing."""
+    try:
+        raw = raw_document()
+    except (OSError, json.JSONDecodeError, RegistryUnavailable) as e:
+        print(f"projects: the registry could not be read ({e}); posting "
+              f"review-record summaries with no link this run.", file=sys.stderr)
+        return None
+    template = raw.get(REVIEW_RECORD_URL_TEMPLATE_KEY)
+    if template is None:
+        return None
+    if _is_usable_review_record_url_template(template):
+        return template
+    print(f"projects: {REVIEW_RECORD_URL_TEMPLATE_KEY} {template!r} does not "
+          f"format with a sample record id into a safe https:// URL; "
+          f"posting review-record summaries with no link this run.", file=sys.stderr)
+    return None
+
+
+# The URL `bin/issues-waiting` links to beside its "N issues need you" line
+# (co's startup "needs a human" check), per ARCH-043. This file names no
+# hostname to link to, like REVIEW_RECORD_URL_TEMPLATE_KEY above — an
+# install that wants the link sets OPERATOR_ISSUES_URL_KEY in its own
+# registry; the Library sets it for Convivy's own install, so `co` keeps
+# the link there.
+OPERATOR_ISSUES_URL_KEY = "_operator_issues_url"
+
+
+def _is_usable_operator_issues_url(url) -> bool:
+    """A configured value is usable only once proven: a string, free of
+    whitespace and control characters, that `urllib.parse.urlsplit` reads
+    as scheme `https` with a non-empty host. Printed verbatim to a
+    terminal (`bin/issues-waiting`), so the control-character check stops
+    a forged escape sequence here directly — unlike
+    `REVIEW_RECORD_URL_TEMPLATE_KEY`'s markdown-safety check above, this
+    value is never filled with an id or spliced into markdown."""
+    if not isinstance(url, str) or not url:
+        return False
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7f for ch in url):
+        return False
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        # e.g. "https://[broken/issues" — urlsplit raises on a malformed
+        # bracketed host instead of just failing to parse one out. The bad
+        # value takes the same path as any other unusable one.
+        return False
+    return parts.scheme == "https" and bool(parts.netloc)
+
+
+def operator_issues_url() -> "str | None":
+    """The install-wide URL `bin/issues-waiting` links to, read from
+    `OPERATOR_ISSUES_URL_KEY`; `None` when the key is absent, the registry
+    cannot be read, or the configured value fails
+    `_is_usable_operator_issues_url` — issues-waiting already prints its
+    count line with no link when given none, so a missing or bad setting
+    must never fail that line, only drop the link. The registry-read and
+    bad-value cases also print one warning line to stderr; an absent key
+    is the ordinary unconfigured case and warns of nothing."""
+    try:
+        raw = raw_document()
+    except (OSError, json.JSONDecodeError, RegistryUnavailable) as e:
+        print(f"projects: the registry could not be read ({e}); printing "
+              f"the issues-waiting line with no link this run.", file=sys.stderr)
+        return None
+    url = raw.get(OPERATOR_ISSUES_URL_KEY)
+    if url is None:
+        return None
+    if _is_usable_operator_issues_url(url):
+        return url
+    print(f"projects: {OPERATOR_ISSUES_URL_KEY} {url!r} is not a plain "
+          f"https:// URL with no whitespace or control characters; "
+          f"printing the issues-waiting line with no link this run.", file=sys.stderr)
+    return None
 
 
 def private_unit_repo_names(private: set[str] | None = None) -> dict[str, set[str]]:
@@ -1610,6 +1851,9 @@ def validate_registry(raw: dict[str, Any]) -> None:
             v = u["adr_kb_projects"]
             if not (isinstance(v, list) and all(isinstance(s, str) and s for s in v)):
                 errors.append(f"{slug} adr_kb_projects must be a list of non-empty strings")
+        if "reporting" in u and u["reporting"] not in REPORTING_VALUES:
+            errors.append(
+                f"{slug} reporting {u['reporting']!r} must be one of {REPORTING_VALUES}")
         if "github_owner_private" in u and u["github_owner_private"] is not True:
             errors.append(
                 f"{slug} github_owner_private must be true or absent, never a "
@@ -2844,7 +3088,11 @@ def velocity_buckets() -> dict[str, list[str]]:
     before this read it live. Every non-private unit appears once under its own
     `display`, carrying its `repos` list unchanged; a BLACK BOX (`private: true`)
     is excluded outright, matching `tests/test_projects.py`'s
-    `test_repos_match_velocity_buckets`.
+    `test_repos_match_velocity_buckets` — as is a unit whose `reporting` reads
+    `"black-box"` or `"excluded"` (`reporting_value`), the same exclusion for a
+    unit that cannot carry `private: true` itself (Ask's `co` launch needs its
+    account connectors, which a private crew's strict MCP config would drop) or
+    that is archived rather than black-box (convivy-commercial).
 
     Ordered by each unit's own `velocity_order` (an int; lower sorts first) — the
     dashboard's column order, the one fact this table needed that the registry
@@ -2856,7 +3104,7 @@ def velocity_buckets() -> dict[str, list[str]]:
     rows = [
         (u.get("velocity_order"), u["display"], list(u.get("repos", [])))
         for slug, u in load().items()
-        if slug not in private
+        if slug not in private and reporting_value(slug) is None
     ]
     rows.sort(key=lambda r: (r[0] is None, r[0] if r[0] is not None else 0, r[1]))
     return {display: repos for _, display, repos in rows}
@@ -2869,7 +3117,9 @@ def kb_project_bucket_map() -> dict[str, str]:
     toward.
 
     Reads each non-private unit's `adr_kb_projects`, a list of KB slugs this
-    unit's ADRs are attributed under. Usually just the unit's own `kb_project`,
+    unit's ADRs are attributed under — skipping a unit whose `reporting` reads
+    `"black-box"` or `"excluded"`, exactly as `velocity_buckets` does. Usually
+    just the unit's own `kb_project`,
     but the field is independent of it on purpose, to cover what `kb_project`
     alone cannot express: a slug that predates the unit's current `kb_project`
     and names no unit's own `kb_project` today (`substrate` → Acme Ops,
@@ -2883,7 +3133,7 @@ def kb_project_bucket_map() -> dict[str, str]:
     private = private_slugs()
     out: dict[str, str] = {}
     for slug, u in load().items():
-        if slug in private:
+        if slug in private or reporting_value(slug) is not None:
             continue
         for kb_slug in u.get("adr_kb_projects", []):
             out[kb_slug] = u["display"]

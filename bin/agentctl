@@ -58,6 +58,7 @@ python_floor.ensure_floor("agentctl", __file__)
 
 import app_prefixes as AP  # noqa: E402
 import telemetry as T  # noqa: E402
+import fetched_documents as FD  # noqa: E402
 import registry as R   # noqa: E402
 import projects        # noqa: E402
 import policy_client  # noqa: E402
@@ -3685,20 +3686,20 @@ def _is_private_dispatch(repo: str | None, agent: dict | None) -> bool:
 # directory so the shape is immediately recognisable as "the same kind of
 # thing, a different root" to anyone who already knows RUNS_ROOT's layout.
 #
-# LIVES INSIDE THE CREW'S OWN GIT TREE, STRUCTURALLY GITIGNORED, NOT OUTSIDE
-# IT. A private crew's dispatch of a non-local-agent role resolves to the
-# PRIMARY checkout (`_spawn_dispatch`'s `keeps_primary`), so for the common
-# case `home_dir` IS that checkout's own working-tree root — there is no
-# sibling location next to it that sits outside every git tree rooted under
-# `home_dir` without inventing a second, divergent place future code has to
-# learn about. This follows the precedent `session-event-log.py` already set
-# for the identical problem one surface over: a private crew's hook log
-# already lives at `<crew home>/hook-log/` (`private_crew.py`'s own module
-# docstring), gitignored by convention rather than structurally excluded.
-# This directory does not repeat that gap: `T.create_run_dir`'s own
-# `_ensure_root(..., gitignore=True)` writes a `.gitignore` of `*` directly
-# inside it the first time it is created, so the crew's own `git add -A` can
-# never stage anything under it.
+# LIVES INSIDE THE CREW'S OWN HOME, NOT OUTSIDE IT. A private crew's dispatch
+# of a non-local-agent role resolves to the PRIMARY checkout (`_spawn_dispatch`'s
+# `keeps_primary`), so for the common case `home_dir` IS that home's own root —
+# there is no sibling location next to it that sits outside the home without
+# inventing a second, divergent place future code has to learn about. A
+# private home need not be a git checkout at all (`_registry_primary_for`
+# accepts one with no `.git`), so this directory cannot rely on git to keep
+# it out of anything; `T.create_run_dir`'s own `_ensure_root(..., gitignore=True)`
+# writes a `.gitignore` of `*` directly inside it the first time it is
+# created, which keeps a git-backed home's own `git add -A` from ever staging
+# it, same precedent `session-event-log.py` set one surface over for a
+# private crew's hook log at `<crew home>/hook-log/` (`private_crew.py`'s own
+# module docstring) — and is simply inert, nothing to gitignore away from,
+# when the home is a plain directory.
 PRIVATE_RUN_SUBDIR = "agent-runs"
 
 
@@ -4267,7 +4268,7 @@ def _run_card_handle_file(run_id: str) -> Path:
 
 def _checkout_and_redeem_card(issue_id: str, run_id: str, *, repo: str | None,
                               agent_name: str, profile: str,
-                              agent: dict | None = None) -> "tuple[Path, str]":
+                              agent: dict | None = None) -> "tuple[Path, str, str]":
     """The harness's own card step (platform/specs/library-card-client-plan
     PR 3, section "b"): check out `issue_id` under the dispatch's CREW
     credential — the same credential and the same `owner=run_id`
@@ -4277,7 +4278,12 @@ def _checkout_and_redeem_card(issue_id: str, run_id: str, *, repo: str | None,
     (`_run_card_handle_file`), `O_CREAT|O_EXCL` so two calls for the same
     `run_id` can never silently overwrite one another.
 
-    Returns `(handle_file, card_id)` on success. Raises `_LedgerCapRefused`
+    Returns `(handle_file, card_id, slip_id)` on success — `slip_id` is the
+    checkout's own slip, returned alongside `card_id` so the caller can
+    persist both onto meta.json (E3·9, issue_01M8DV3MWHXBQFXWG58Q91E8RP: the
+    Library's bundle-miss measure joins a run's docs-consulted post against
+    the slip the Library itself issued, and `slip_id` was read here and then
+    dropped on the floor before this round). Raises `_LedgerCapRefused`
     (see its own docstring) or `_CardRefused` — see that class's docstring —
     for every other failure, INCLUDING a held item: `_checkout_item_grant`
     raises a bare `SystemExit` for any non-200, non-ledger checkout answer
@@ -4350,7 +4356,7 @@ def _checkout_and_redeem_card(issue_id: str, run_id: str, *, repo: str | None,
         os.write(fd, redeemed.handle.encode("utf-8"))
     finally:
         os.close(fd)
-    return handle_file, redeemed.card_id
+    return handle_file, redeemed.card_id, slip_id
 
 
 def _end_run_cards_best_effort(run_id: str, reason: str) -> "IC.EndRunCardsResult | None":
@@ -4755,6 +4761,12 @@ _POLICY_CONSULTED: dict = {"ok": None}
 # every consumer within it sees that answer.
 _LIBRARY_DENIALS_MEMO: dict = {}
 
+# The SAME fetch's `extra_read_dirs` (library#399, Library-Protocol 1.5), keyed
+# by the identical (agent_name, crew, model) triple and filled in `_library_
+# denials` alongside `_LIBRARY_DENIALS_MEMO` — never a second `/policy/resolve`
+# call. `_library_extra_read_dirs` reads this.
+_LIBRARY_EXTRA_READ_DIRS_MEMO: dict = {}
+
 
 def _library_denials(agent_name: str, repo: str | None, model: str | None, *,
                      failover: bool = False) -> list[str]:
@@ -4851,7 +4863,66 @@ def _library_denials(agent_name: str, repo: str | None, model: str | None, *,
         d for d in policy_client.explicit_denials(record) + categorical
         if policy_client.is_safe_tool_name(d)))
     _LIBRARY_DENIALS_MEMO[memo_key] = out
+    _LIBRARY_EXTRA_READ_DIRS_MEMO[memo_key] = list(record.get("extra_read_dirs") or ())
     return out
+
+
+def _library_extra_read_dirs(agent_name: str, repo: str | None,
+                             model: str | None) -> tuple[Path, ...]:
+    """The Library's `extra_read_dirs` grant (library#399) for this dispatch's
+    (agent, crew), as `Path`s for `run_sandbox.read_allowlist` — read from the
+    SAME `/policy/resolve` fetch `_library_denials` already made and memoised
+    under the identical (agent_name, crew, model) key, never a second request.
+
+    `_library_denials` must already have run for this triple (`_spawn_dispatch`'s
+    preflight calls it first, before any run directory exists); `()` when it
+    granted nothing, which is every record below Library-Protocol 1.5 and every
+    1.5 record whose `extra_read_dirs` is empty — exactly today's settings.
+
+    RAISES `ValueError` ON A GRANTED DIRECTORY THAT DOES NOT EXIST, naming the
+    path and the (agent, crew) it was granted to. `run_sandbox.read_allowlist`
+    already raises on such an entry, with no agent or crew in the message; this
+    refuses before that generic raise, so the run's own `except Exception`
+    finalizer (around `_spawn_claude`) records a refusal naming the grant
+    rather than a bare "entry is not a directory" — the occurrence this exists
+    to fix is a run that starts and then can't read what it needs, so this
+    must refuse before the run's claude process ever starts.
+
+    ALSO RAISES `ValueError` ON A GRANTED DIRECTORY THAT REOPENS A PATH NO RUN MAY
+    READ (security review, PR #1278). `sandbox.filesystem.allowRead` takes
+    precedence over `denyRead` in this module (and `permissions.
+    additionalDirectories` likewise widens Read/Grep/Glob past `permissions.deny`),
+    so an unchecked grant of `/`, the account home, `~/.config`, or any directory
+    wide enough to also hold `DENIED_DIRS`/`DENIED_HOME_FILES`/the Orient token
+    file would reopen every one of them — the rule `run_sandbox`'s own `DENIED_DIRS`
+    comment states for every OTHER caller of `read_allowlist`, each of which
+    derives its own paths; this grant is the first one written by a person, through
+    Orient, outside this module's control. Each existing entry is resolved
+    (`Path.resolve(strict=True)`, so a symlink is judged by its target) and checked
+    with `run_sandbox.denied_overlap` against `run_sandbox.dispatch_homes` for the
+    SAME home `_spawn_dispatch` launches this run's claude with
+    (`run_sandbox.passwd_home()`) — equal to, under, or wide enough to contain a
+    denied path, any of the three refuses. The resolved path, not the raw string,
+    is what this returns, so `read_allowlist`'s own `allowRead`/
+    `additionalDirectories` entries never differ from what was actually checked."""
+    crew = projects.crew_for_repo(repo, KNOWLEDGE_ROOT)
+    memo_key = (agent_name, crew, model)
+    dirs = tuple(Path(p) for p in _LIBRARY_EXTRA_READ_DIRS_MEMO.get(memo_key, ()))
+    missing = [p for p in dirs if not p.is_dir()]
+    if missing:
+        raise ValueError(
+            f"the Library granted agent {agent_name!r} in crew {crew!r} the extra "
+            f"read directory {missing[0]}, but it does not exist")
+    homes = RS.dispatch_homes(RS.passwd_home())
+    resolved = tuple(p.resolve(strict=True) for p in dirs)
+    for original, real in zip(dirs, resolved):
+        overlap = RS.denied_overlap(real, homes)
+        if overlap is not None:
+            raise ValueError(
+                f"the Library granted agent {agent_name!r} in crew {crew!r} the extra "
+                f"read directory {original}, but it reopens {overlap}, a path no run "
+                f"may read — refusing the dispatch")
+    return resolved
 
 
 def _enforce_tool_policy() -> bool:
@@ -6951,11 +7022,22 @@ def _repo_needs_github_mint(repo: str) -> bool:
     cannot resolve to a path at all is not this function's question to answer —
     it still needs the mint, same as every call site behaved before this
     existed, so the mint still runs and whatever already happens next for an
-    unresolvable repo keeps happening unchanged."""
+    unresolvable repo keeps happening unchanged.
+
+    A resolved primary that is not a git checkout at all (a private crew's
+    home, platform/decisions/0043's fourth surface — `_primary_for` resolves
+    one with no `.git`) has no origin to mint against, same as a checkout
+    whose `origin` remote is simply absent: `_origin_is_known_non_github`'s
+    own `git remote get-url` read cannot tell "not a repository" apart from
+    an unresolvable remote and fails closed to "needs the mint" for both, so
+    this is checked first rather than folded into that shared reader, which
+    every other caller still uses against a real checkout."""
     try:
         primary = W.desired_path(repo, None)
     except ValueError:
         return True
+    if RS.git_common_dir(primary) is None:
+        return False
     return not _origin_is_known_non_github(primary)
 
 
@@ -9471,7 +9553,9 @@ def _run_session(*, args: argparse.Namespace, agent: dict, run_id: str,
             # union uses further down, computed once and reused rather than re-read.
             agent_tools = _resolved_agent_tools(agent, args.agent)
             web_tools = tuple(t for t in agent_tools if t in RS.WEB_TOOLS)
-            extra_read_dirs = _sibling_extra_read_dirs(agent_tools, repo)
+            extra_read_dirs = tuple(dict.fromkeys(
+                _sibling_extra_read_dirs(agent_tools, repo)
+                + _library_extra_read_dirs(args.agent, repo, spawn_model)))
             sandbox_json = RS.settings_json(
                 home=RS.passwd_home(), worktree=worktree, runs_root=RUNS_ROOT,
                 git_dir=git_dir, exclude_user_claude_md=fleet_delivered,
@@ -10253,7 +10337,7 @@ def _run_session(*, args: argparse.Namespace, agent: dict, run_id: str,
                 # got right.
                 _had_grant_before_card = agent.get("grant") is not None
                 try:
-                    _card_handle_file, _card_id = _checkout_and_redeem_card(
+                    _card_handle_file, _card_id, _slip_id = _checkout_and_redeem_card(
                         args.issue, run_id, repo=repo, agent_name=args.agent, profile=profile,
                         agent=agent)
                 except _LedgerCapRefused as e:
@@ -10268,7 +10352,8 @@ def _run_session(*, args: argparse.Namespace, agent: dict, run_id: str,
                     print(f"error: card_refused: {e.reason}", file=sys.stderr)
                     R.remove_run(run_id)
                     return 2
-                T.update_meta(run_dir, library_card="held", card_id=_card_id)
+                T.update_meta(run_dir, library_card="held", card_id=_card_id,
+                             slip_id=_slip_id)
                 if not _had_grant_before_card and agent.get("grant") is not None:
                     T.update_meta(run_dir,
                                  cost_cap_source=_run_cost_cap_for_agent(model, agent)[1])
@@ -15072,8 +15157,9 @@ def _finalize_run(*, run_dir: Path, worktree: Path, run_id: str, exit_code: int,
     if (run_dir / "tool_calls.jsonl").exists():
         for entry in T.iter_tool_calls(run_dir):
             if entry["tool_name"].startswith("mcp__kb__"):
+                doc_id = entry["input"].get("id")
                 queried.append({
-                    "id": entry["input"].get("id"),
+                    "id": doc_id,
                     "via": entry["tool_name"],
                     "args": entry["input"],
                 })
@@ -15085,6 +15171,18 @@ def _finalize_run(*, run_dir: Path, worktree: Path, run_id: str, exit_code: int,
         materialized_documents=(
             [] if materialized_documents is _UNSET else materialized_documents),
     )
+
+    # The docs-consulted Archives post below (E3·9) needs READ, not attempted:
+    # `fetched_documents.fetched_and_searched` already drops an errored call
+    # and each tool's own "no such document" answer (`_looks_like_a_miss`),
+    # unlike the raw `queried` pass above. Reduced to one entry per document
+    # id, first successful fetch wins on a repeat, by insertion order — never
+    # overwritten on a later hit for an id already in the dict.
+    _fetched_docs, _ = FD.fetched_and_searched(run_dir)
+    _runtime_doc_reads: dict[str, str] = {}
+    for _row in _fetched_docs:
+        if _row["kind"] == "knowledge" and _row["id"] not in _runtime_doc_reads:
+            _runtime_doc_reads[_row["id"]] = _row["fetched_at"]
 
     # `started_at` normalized here, ahead of the call, because `duration_s`
     # needs it; the other seven below stay `_UNSET` until the call itself,
@@ -15114,6 +15212,37 @@ def _finalize_run(*, run_dir: Path, worktree: Path, run_id: str, exit_code: int,
         ended_at=ended_at,
         duration_s=duration_s,
         trial=None if trial is _UNSET else trial,
+    )
+
+    # `card_id`/`slip_id` for the docs-consulted post just below: read off
+    # meta.json rather than threaded as a parameter, unlike every value
+    # `_post_model_resolution_signal` above takes — the card step
+    # (`_checkout_and_redeem_card`) writes both keys before `_spawn_claude`
+    # ever starts the run's own subprocess, so unlike `model`/`repo`/etc.
+    # there is no execution-window write this run's own subprocess could
+    # use to forge them. `None` for a run that never held a card, same as a
+    # missing or unreadable meta.json.
+    try:
+        _card_meta_for_signal = T.read_meta(run_dir)
+    except (OSError, ValueError):
+        _card_meta_for_signal = {}
+    _post_docs_consulted_signal(
+        run_id=run_id, repo=None if repo is _UNSET else repo,
+        crew=None if crew is _UNSET else crew,
+        card_id=_card_meta_for_signal.get("card_id"),
+        slip_id=_card_meta_for_signal.get("slip_id"),
+        ended_at=ended_at,
+        # sanitise_path, not sanitise: a doc id and a timestamp are both
+        # path-shaped names, and sanitise's long-run rule would redact a long
+        # one as a credential and break the Library's join on id. `at` comes
+        # from `tool_calls.jsonl`'s own `timestamp` the same as `doc_id` comes
+        # from its `input`, and `_bound_timestamp` only bounds its length and
+        # strips C0 control characters, not a display-unsafe character such
+        # as a right-to-left override — so it goes through the same
+        # sanitiser before it reaches the Library.
+        docs=[{"id": SC.sanitise_path(doc_id), "body_sha256": None,
+               "at": SC.sanitise_path(at) if isinstance(at, str) else None}
+              for doc_id, at in _runtime_doc_reads.items()],
     )
 
     # Every run's cost reaches the Library's spend ledger the moment it
@@ -15388,6 +15517,82 @@ def _post_model_resolution_record(*, run_id: str, cost: dict, outcome: dict,
         return
     if result not in ("created", "duplicate"):
         print(f"agentctl: model-resolution Archives record for {run_id} NOT "
+              f"delivered: {result}", file=sys.stderr)
+
+
+# Same per-attempt bound as `_MODEL_RESOLUTION_POST_TIMEOUT`, for the
+# identical reason: this call runs inline on every run's finalize, not as a
+# one-shot launchd job with "all the time in the world" (signal_client.
+# _DELIVERY_TIMEOUT's own comment), so a slow-but-not-down store must not
+# add up to `post_structured`'s 30s delivery budget to every run's exit.
+_DOCS_CONSULTED_POST_TIMEOUT = 3
+
+
+def _post_docs_consulted_signal(*, run_id: str, repo: str | None, crew: str | None,
+                                card_id: str | None, slip_id: str | None,
+                                ended_at: str, docs: list[dict]) -> None:
+    """Archives record of the documents THIS run actually read at runtime
+    (E3·9, issue_01M8DV3MWHXBQFXWG58Q91E8RP) — the read half of the Library's
+    bundle-miss/bundle-waste comparison; the issued half already reaches the
+    Library on each redeemed card slip.
+
+    Modeled on `_post_model_resolution_signal`, immediately above: the same
+    `crew is None` gate (CQ·489 comment 5369 — a private or black-box crew
+    never gets an Archives record) and the same best-effort contract — a
+    failed or refused post never fails or delays finalize. `repo` is passed
+    through to `projects.project_for_repo` the identical way `_post_model_
+    resolution_record` scopes its own `product`, and the posted `actor` is
+    the literal `"platform"` `post_structured` itself always sends, matching
+    what a model-resolution record carries.
+
+    POSTS THROUGH `SC.post_signal` DIRECTLY, not `post_structured`/
+    `_post_model_resolution_record` — the one place this does NOT reuse
+    model_resolution's own call. The route agreed with the Library on
+    2026-11-26 carries `source: "agentctl"`, distinct from every other
+    structured platform post's `"platform"`, and `post_structured` hardcodes
+    that field; building the payload here instead is the established pattern
+    for a caller that needs its own `source` (`github_activity.py`'s review/
+    merge/comment signals, posted the same way for the same reason).
+
+    `card_id`/`slip_id` are `None` together for a run that held no card —
+    `_finalize_run` reads both off meta.json's own keys, written at card
+    redeem before this run's subprocess ever starts (see its own call site's
+    comment for why that read, unlike every value threaded through `_post_
+    model_resolution_signal`, carries no forgery risk).
+
+    `docs` is the caller's own already-deduplicated `{id, body_sha256, at}`
+    list — `body_sha256` always `None` by the Library's own ruling for E3·9:
+    it joins issued and read documents on id alone, and agentctl never saw
+    the hash of the version a run's `mcp__kb__` call actually returned."""
+    if crew is None:
+        return
+    body = f"{run_id} read {len(docs)} knowledge-base documents at runtime"
+    payload = {
+        "source": "agentctl",
+        "kind": "run.docs_consulted",
+        "product": projects.project_for_repo(repo) or "platform",
+        "actor": "platform",
+        "stream": "docs-consulted",
+        "body": body,
+        "meta": {
+            "run": run_id,
+            "card_id": card_id,
+            "slip_id": slip_id,
+            "repo": repo,
+            "docs": docs,
+        },
+        "dedup_key": f"run.docs_consulted:{run_id}",
+        "produced_at": ended_at,
+    }
+    try:
+        result = SC.post_signal(payload, timeout=_DOCS_CONSULTED_POST_TIMEOUT,
+                                attempts=SC._DELIVERY_ATTEMPTS)
+    except Exception as e:  # defence in depth — post_signal already swallows
+        print(f"agentctl: docs-consulted Archives record for {run_id} NOT "
+              f"delivered: {type(e).__name__}: {e}", file=sys.stderr)
+        return
+    if result not in ("created", "duplicate"):
+        print(f"agentctl: docs-consulted Archives record for {run_id} NOT "
               f"delivered: {result}", file=sys.stderr)
 
 
@@ -24851,6 +25056,40 @@ def _post_review_record_to(base: str, fields: dict, *, tok: str | None = None) -
         return {"status": f"error:{e.__class__.__name__}", "error": str(e), "record": {}}
 
 
+def _review_post_round(pr: str, repo_full: str, repo_stamp: str, role: str,
+                       run_id: str = "") -> "int | None":
+    """This post's round for `role`: its prior authenticated round count
+    (`kb_merge.rounds_by_role`, the same counter `agentctl jcard-merge`
+    already applies to `_review_status_decision`'s own stamps) plus one, for
+    the round this call is about to post. `render_summary_line` renders `?`
+    on a `None` return — the round is display only and gates nothing, so any
+    failure here (a bad mint, an unreadable PR, a malformed stamp) must never
+    block the post itself.
+
+    `run_id`, when given, drops any stamp this SAME run already posted
+    before counting (PR #1275 round 1, reviewer): a repost of the same
+    review — which the codebase supports and tests — must show the same
+    round as the first post, not count its own earlier stamp as a prior one.
+
+    Reads the PR back the same way `review-status` does: one `read`-verb
+    token (`_gh_run_env`), the same `_gh_pr_json`/`_authenticated_stamps`
+    pair — a separate mint from the `verdict` token already open around the
+    rest of this call, which is scoped to posting, not to reading the PR
+    back. `echo=False` on the stamp read: a dropped unauthenticated stamp
+    here is this helper's own business, not something review-post's stdout
+    needs to narrate a second time."""
+    import kb_merge as KM  # noqa: PLC0415 — lazy, like the other kb helpers
+    try:
+        with _gh_run_env(repo_full, "read") as env:
+            view = _gh_pr_json(pr, ["headRefOid", "comments"], repo=repo_full, env=env)
+            stamps = _authenticated_stamps(view, allow_unverified=False, echo=False,
+                                           repo=repo_stamp, pr=pr, env=env)
+        prior_stamps = [s for s in stamps if not (run_id and s.run_id == run_id)]
+        return KM.rounds_by_role(prior_stamps, roles=(role,)).get(role, 0) + 1
+    except Exception:  # noqa: BLE001 — display only; a failed read renders `?`
+        return None
+
+
 def cmd_review_post(args) -> int:
     """Post a SHA-stamped review verdict to a PR (ARCH-184 phase 2).
 
@@ -25442,6 +25681,39 @@ def cmd_review_post(args) -> int:
                       f"with no durable Library record must not reach it. {where}",
                       file=sys.stderr)
                 return 1
+
+            # E31 S1/S2: the PR comment the setting actually governs, built now
+            # that `lib_result` carries the record id — `comment`, built above
+            # for the --dry-run preview, predates this slice and keeps that
+            # preview unaffected (a preview has no live record to show an id
+            # for).
+            #
+            # The round is `role`'s own prior authenticated round count
+            # (`_review_post_round`, the same `kb_merge.rounds_by_role` counter
+            # `agentctl jcard-merge` already applies to `_review_status_
+            # decision`'s stamps) plus one for the round this post is about —
+            # read under its own `read`-verb mint, one extra `gh pr view` per
+            # post. A failed read degrades to `?` (`_review_post_round`'s own
+            # fallback) rather than blocking the post: the round is display
+            # only and gates nothing. `run_id` excludes this same run's own
+            # earlier stamp, if any, so a repost shows the same round as the
+            # first post rather than counting itself as a new one.
+            review_round = _review_post_round(str(args.pr), repo_full, repo_stamp,
+                                              role, run_id)
+            # A PRIVATE review's record id is never shown or linked (PR #1275
+            # round 1, security-reviewer): the record itself is written
+            # through the private, prose-less path, so a link on a PUBLIC
+            # pull request gives a reader nothing and puts a private
+            # record's id on GitHub. Verdict, commit and round still render.
+            record_id = (None if is_private_review
+                        else (lib_result.get("record") or {}).get("id"))
+            summary_line = RP.render_summary_line(
+                verdict=args.verdict, reviewed_commit=reviewed_commit,
+                review_round=review_round, record_id=record_id,
+                record_url_template=projects.review_record_url_template())
+            mode = projects.review_comment_mode(repo_stamp)
+            comment = (f"{header}\n\n{summary_line}\n" if mode == "verdict"
+                      else f"{header}\n\n{summary_line}\n\n{visible}\n\n{review_body}\n")
 
             import tempfile
             with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as tf:

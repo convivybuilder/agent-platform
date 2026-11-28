@@ -27,11 +27,15 @@ WHAT THE LIBRARY SERVES, confirmed against the live endpoint rather than a spec:
      "explicit": {},                                    per-tool overrides
      "connector_servers": [...],                        MCP connector servers
      "exfiltration_builtins": ["DesignSync","RemoteTrigger","WebFetch"],
-     "default": "allow", "version": 0}
+     "default": "allow", "version": 0,
+     "extra_read_dirs": [...]}                           sent at Library-Protocol 1.5+
 
 `exfiltration_builtins` and `connector_servers` are denied to every dispatched
 worker by `categorical_denials`, and an explicit allow in a live record exempts
-one target. A dispatch whose policy the Library does not answer is refused
+one target. `extra_read_dirs` is the sorted list of absolute paths an operator
+granted this (agent, crew) pair read access to outside its dispatch home
+(library#399); `bin/agentctl` adds these to the run's sandbox read list. A
+dispatch whose policy the Library does not answer is refused
 (`PolicyUnavailable`, raised by `resolve`); nothing is served in its place, and
 nothing is kept on disk between dispatches.
 """
@@ -51,6 +55,14 @@ from signal_client import token
 
 TIMEOUT_S = 6
 
+# The Library's contract answer of 2026-11-26 (library#399, platform/contracts/
+# library-protocol §6.6 "Extra read directories, from version 1.5") — newer than
+# the `1` every other route here sends (`vault_plane.PROTOCOL_VERSION`), since
+# `extra_read_dirs` did not exist at `1`. A Library that predates 1.5 refuses
+# this header itself, so this client never reads a missing `extra_read_dirs`
+# key from an older Library as an empty grant list.
+PROTOCOL_VERSION = "1.5"
+
 
 class PolicyUnavailable(RuntimeError):
     """The Library did not answer. The message says what was observed."""
@@ -61,6 +73,11 @@ _CLASS_FIELDS = ("exfiltration_builtins", "connector_servers")
 
 def _is_string_list(value: Any) -> bool:
     return isinstance(value, list) and all(isinstance(v, str) for v in value)
+
+
+def _is_abs_path_list(value: Any) -> bool:
+    return isinstance(value, list) and all(
+        isinstance(v, str) and v.startswith("/") for v in value)
 
 
 def resolve(agent: str, crew: str | None, model: str | None, *,
@@ -93,9 +110,11 @@ def resolve(agent: str, crew: str | None, model: str | None, *,
     q = urllib.parse.urlencode(
         {k: v for k, v in (("agent", agent), ("crew", crew), ("model", model))
          if v is not None})
+    headers = vault_plane.library_headers(token=tok)
+    headers[vault_plane.PROTOCOL_HEADER] = PROTOCOL_VERSION
     try:
         req = urllib.request.Request(vault_plane.fixed_library_url("/policy/resolve?" + q),
-                                     headers=vault_plane.library_headers(token=tok))
+                                     headers=headers)
         with IC.pinned_opener().open(req, timeout=timeout) as r:
             raw = r.read()
     except urllib.error.HTTPError as exc:
@@ -121,6 +140,11 @@ def resolve(agent: str, crew: str | None, model: str | None, *,
             raise PolicyUnavailable(f"bad response: {field!r} is not a list of strings")
     if not isinstance(record.get("explicit"), dict):
         raise PolicyUnavailable("bad response: 'explicit' is missing or not an object")
+    extra_read_dirs = record.get("extra_read_dirs", [])
+    if not _is_abs_path_list(extra_read_dirs):
+        raise PolicyUnavailable("bad response: 'extra_read_dirs' is not a list of "
+                                 "absolute path strings")
+    record["extra_read_dirs"] = extra_read_dirs
     return record
 
 

@@ -3351,6 +3351,75 @@ def test_path_denied_is_true_for_an_unreadable_path(tmp_path, monkeypatch):
     assert RS.path_denied(tmp_path / "anything", [home]) is True
 
 
+def test_dispatch_homes_matches_what_settings_itself_denies(tmp_path):
+    """Factored out of settings() (PR #1278 round 1 revise, security review): the
+    list a caller outside this module checks a grant against (CQ·734's
+    `_library_extra_read_dirs`) must be the SAME one settings() itself builds its
+    own denyRead from, never a second list that could drift."""
+    home = tmp_path / "home"
+    rendered = RS.settings(home=home, worktree=tmp_path / "wt")
+    denied = set(rendered["sandbox"]["filesystem"]["denyRead"])
+    assert {str(h) for h in RS.dispatch_homes(home)} <= denied
+
+
+def test_denied_overlap_is_none_for_an_ordinary_sibling_directory(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    sibling = home / "ordinary-sibling"
+    sibling.mkdir()
+    assert RS.denied_overlap(sibling.resolve(), [home]) is None
+
+
+def test_denied_overlap_is_none_for_a_directory_outside_the_home(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    assert RS.denied_overlap(outside.resolve(), [home]) is None
+
+
+def test_denied_overlap_finds_a_grant_equal_to_a_denied_directory(tmp_path):
+    home = tmp_path / "home"
+    dirs, _ = RS.denied_read_paths([home])
+    denied_dir = dirs[0]
+    denied_dir.mkdir(parents=True)
+    assert RS.denied_overlap(denied_dir.resolve(), [home]) == denied_dir
+
+
+def test_denied_overlap_finds_a_grant_under_a_denied_directory(tmp_path):
+    home = tmp_path / "home"
+    dirs, _ = RS.denied_read_paths([home])
+    denied_dir = dirs[0]
+    nested = denied_dir / "nested"
+    nested.mkdir(parents=True)
+    assert RS.denied_overlap(nested.resolve(), [home]) == denied_dir
+
+
+def test_denied_overlap_finds_a_grant_that_contains_a_denied_path(tmp_path):
+    """The direction `path_denied` does not ask: a grant wide enough to hold a
+    denied path (the account home itself, say) is found even though the grant
+    sits ABOVE, not under, the denied path."""
+    home = tmp_path / "home"
+    home.mkdir()
+    dirs, files = RS.denied_read_paths([home])
+    overlap = RS.denied_overlap(home.resolve(), [home])
+    assert overlap in dirs or overlap in files
+
+
+def test_denied_overlap_follows_a_symlinked_grant_to_its_denied_target(tmp_path):
+    """A grant judged by its own path alone, rather than by
+    `Path.resolve(strict=True)`'s target, would miss this: `link` sits inside an
+    ordinary, un-denied directory, and only resolving it reaches `denied`."""
+    home = tmp_path / "home"
+    denied = home / RS.DENIED_DIRS[0]
+    denied.mkdir(parents=True)
+    allowed_parent = tmp_path / "allowed"
+    allowed_parent.mkdir()
+    link = allowed_parent / "link-onto-denied"
+    link.symlink_to(denied)
+    assert RS.denied_overlap(link.resolve(), [home]) == denied
+
+
 def test_settings_denied_read_and_edit_rules_come_from_denied_read_paths(tmp_path):
     """settings()'s own denyRead/Read(...)/Edit(...) rules must still carry exactly
     what denied_read_paths names for this home and the caller's own, on top of each

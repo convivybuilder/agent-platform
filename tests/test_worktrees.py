@@ -1273,6 +1273,25 @@ def test_link_primary_venv_refuses_a_real_file(fake_convivy):
     assert (target / ".venv").is_file()
 
 
+def test_link_primary_venv_noop_when_target_is_primary(fake_convivy):
+    """A `purpose=None` call (`allocate_worktree`'s reuse branch for a
+    private crew's home or any `keeps_primary` dispatch) passes the primary
+    as both arguments. The primary's own `.venv`, real directory included,
+    IS the venv already in place there, so this must return without raising
+    WorktreeVenvConflict and must leave it exactly as found — never
+    unlinked, never replaced."""
+    primary = fake_convivy / "cartographer"
+    (primary / ".venv" / "bin").mkdir(parents=True)
+    marker = primary / ".venv" / "IM_THE_REAL_VENV"
+    marker.write_text("")
+
+    W._link_primary_venv(primary, primary)
+
+    assert (primary / ".venv").is_dir()
+    assert not (primary / ".venv").is_symlink()
+    assert marker.exists()
+
+
 def test_cleanup_skip_precedence_unchanged(monkeypatch):
     """Skip checks fire in order: in_use > locked > dirty > ahead."""
     locked_ahead = _wt("locked-ahead", ahead=2, locked=True)
@@ -2909,6 +2928,91 @@ def test_registry_homes_is_empty_for_an_unreadable_registry(tmp_path, monkeypatc
     try:
         assert W._registry_homes() == []
         assert W._registry_primary_for("anything") is None
+    finally:
+        PJ._load_raw.cache_clear()
+
+
+# --- a private crew whose home is not a git checkout at all (platform/
+# decisions/0043's fourth surface) -------------------------------------------
+
+
+@pytest.fixture
+def private_non_git_registry(tmp_path, monkeypatch):
+    """A registry with one PRIVATE unit, "quillwort-crew", whose home is a
+    plain directory with no `.git` at all — the shape `agentctl spawn` could
+    not dispatch into before `_registry_primary_for` learned to accept a
+    private unit's home without requiring a git checkout. Yields
+    `(root, home)`."""
+    monkeypatch.setattr(W, "CONVIVY_ROOT", tmp_path)
+    monkeypatch.setattr(PJ, "ROOT_OVERRIDE", tmp_path)
+    reg = {
+        "quillwort-crew": {
+            "class": "project", "display": "Quillwort Crew", "owner": "convivy",
+            "home_dir": "<root>/Quillwort", "dirs": [], "crew": "quillwort-crew",
+            "lifecycle": "active", "products": [], "repos": ["Quillwort"],
+            "aliases": [], "kb": "local", "private": True,
+        },
+    }
+    reg_path = tmp_path / "projects.json"
+    reg_path.write_text(json.dumps(reg))
+    monkeypatch.setattr(PJ, "PROJECTS_JSON", reg_path)
+    PJ._load_raw.cache_clear()
+    home = tmp_path / "Quillwort"
+    home.mkdir()
+    yield tmp_path, home
+    PJ._load_raw.cache_clear()
+
+
+def test_registry_primary_for_resolves_a_private_home_with_no_git(private_non_git_registry):
+    _root, home = private_non_git_registry
+    assert W._registry_primary_for("Quillwort") == home
+    assert not (home / ".git").exists()
+
+
+def test_primary_for_resolves_a_private_home_with_no_git(private_non_git_registry):
+    _root, home = private_non_git_registry
+    assert W._primary_for("Quillwort") == home
+
+
+def test_is_dispatch_target_true_for_a_private_home_with_no_git(private_non_git_registry):
+    assert W.is_dispatch_target("Quillwort") is True
+
+
+def test_desired_path_resolves_a_private_home_with_no_git_to_the_primary(
+        private_non_git_registry):
+    """`allocate_worktree`'s own first call, for a `purpose=None` (primary-kept)
+    dispatch — the path `agentctl spawn` resolves a repo-local or private
+    dispatch through."""
+    _root, home = private_non_git_registry
+    assert W.desired_path("Quillwort", None) == home
+
+
+def test_registry_primary_for_still_refuses_a_public_unit_with_no_git(tmp_path, monkeypatch):
+    """The narrow scope of the fix above: a PUBLIC unit's home must still be a
+    real git checkout — only a unit the registry marks `private: True` gets
+    the exception. A public unit's home existing as a plain directory with no
+    `.git` reads exactly as before, `unknown repo`."""
+    monkeypatch.setattr(W, "CONVIVY_ROOT", tmp_path)
+    monkeypatch.setattr(PJ, "ROOT_OVERRIDE", tmp_path)
+    reg = {
+        "blackbox-fixture-crew": {
+            "class": "project", "display": "Blackbox Fixture Crew", "owner": "convivy",
+            "home_dir": "<root>/blackbox-fixture", "dirs": [], "crew": "blackbox-fixture-crew",
+            "lifecycle": "active", "products": [], "repos": ["blackbox-fixture"],
+            "aliases": [], "kb": "local",
+        },
+    }
+    reg_path = tmp_path / "projects.json"
+    reg_path.write_text(json.dumps(reg))
+    monkeypatch.setattr(PJ, "PROJECTS_JSON", reg_path)
+    PJ._load_raw.cache_clear()
+    home = tmp_path / "blackbox-fixture"
+    home.mkdir()
+    try:
+        assert W._registry_primary_for("blackbox-fixture") is None
+        with pytest.raises(ValueError, match="unknown repo"):
+            W._primary_for("blackbox-fixture")
+        assert W.is_dispatch_target("blackbox-fixture") is False
     finally:
         PJ._load_raw.cache_clear()
 

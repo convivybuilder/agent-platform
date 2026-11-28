@@ -227,7 +227,7 @@ def _task_for(merge: dict, pr: str) -> str:
         f"PR branch, because the branch is gone — the merge is in main.\n\n"
         "Say what "
         "shipped and why it matters, for the operator, in two or three sentences. This is the "
-        "entry a reader sees on team.convivy.com/engineering/changelog instead of the "
+        "entry a reader sees on the changelog page instead of the "
         "PR description — so write what the change DOES, not how it was implemented, "
         "and lead with the part that would surprise someone who had not been "
         "following.\n\n"
