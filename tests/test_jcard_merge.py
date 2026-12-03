@@ -79,6 +79,28 @@ def _stub_jcard_merge_mint(agentctl, monkeypatch, tmp_path, *, owner="example-or
     return state
 
 
+def _stub_admission(agentctl, monkeypatch, answer=None):
+    """`issue_client.check_merge_admission` — the Library's own gate `cmd_jcard_merge`
+    asks once its own conditions hold (CQ·534, E39). Approves by default;
+    `answer` replaces it with a refusal body, or an exception to raise. Records
+    each ask's arguments, so a test can assert the head sent is the head the
+    PUT is pinned to."""
+    import issue_client as IC
+    calls = []
+
+    def fake(repo_, pr_, head_sha_, requester_, **kw):
+        calls.append({"repo": repo_, "pr": pr_, "head_sha": head_sha_,
+                      "requester": requester_})
+        if isinstance(answer, BaseException):
+            raise answer
+        if answer is not None:
+            return answer
+        return {"approved": True, "reason": "", "head_sha": head_sha_,
+                "enforced": True, "missing": []}
+    monkeypatch.setattr(IC, "check_merge_admission", fake)
+    return calls
+
+
 def _stub_merge_put(agentctl, monkeypatch, response):
     """`GA.request`'s own PUT .../pulls/{n}/merge, the one direct call
     `cmd_jcard_merge` makes once minted — never through `GA.mint`'s own
@@ -198,6 +220,7 @@ def test_jcard_merge_exits_nonzero_and_revokes_on_a_409_sha_mismatch(
     _allow_jcard_repo(tmp_path, monkeypatch, owners=["example-org"])
     head = "f" * 40
     _approved_pr(agentctl, monkeypatch, head=head)
+    _stub_admission(agentctl, monkeypatch)
     state = _stub_jcard_merge_mint(agentctl, monkeypatch, tmp_path)
     _stub_merge_put(agentctl, monkeypatch,
                     (409, {"message": "Head branch was modified. Review and try the merge again."}))
@@ -232,6 +255,7 @@ def test_jcard_merge_proceeds_at_exactly_the_round_cap(
     head = "f" * 40
     _approved_pr(agentctl, monkeypatch, head=head,
                 rounds_by_role={"security-reviewer": 7})
+    _stub_admission(agentctl, monkeypatch)
     state = _stub_jcard_merge_mint(agentctl, monkeypatch, tmp_path)
     calls = _stub_merge_put(agentctl, monkeypatch,
                             (200, {"merged": True, "sha": "c" * 40}))
@@ -250,6 +274,7 @@ def test_jcard_merge_success_carries_the_verdicts_head_and_revokes_the_token(
     _allow_jcard_repo(tmp_path, monkeypatch, owners=["example-org"], app_id="777777")
     head = "f" * 40
     _approved_pr(agentctl, monkeypatch, head=head)
+    admission = _stub_admission(agentctl, monkeypatch)
     state = _stub_jcard_merge_mint(agentctl, monkeypatch, tmp_path, owner="example-org")
     merged_sha = "c" * 40
     calls = _stub_merge_put(agentctl, monkeypatch, (200, {"merged": True, "sha": merged_sha}))
@@ -262,5 +287,108 @@ def test_jcard_merge_success_carries_the_verdicts_head_and_revokes_the_token(
     assert put["method"] == "PUT"
     assert put["url"].endswith(f"/repos/{REPO}/pulls/5/merge")
     assert put["body"] == {"sha": head, "merge_method": "merge"}
+    assert admission == [{"repo": REPO, "pr": 5, "head_sha": head,
+                          "requester": "agentctl jcard-merge"}]
     assert state["revoked"] is True
     assert merged_sha in capsys.readouterr().out
+
+
+# --- the Library's own merge/admission gate (CQ·534, E39) -------------------
+#
+# `cmd_jcard_merge` asks `POST /merge/admission` once its own three conditions
+# hold, at the exact head it puts on the merge PUT, and refuses rather than
+# merging on its own gate alone when the Library refuses or cannot be reached.
+
+def test_jcard_merge_refuses_when_the_library_refuses_and_never_merges(
+        agentctl, monkeypatch, tmp_path, capsys):
+    _allow_jcard_repo(tmp_path, monkeypatch, owners=["example-org"])
+    head = "f" * 40
+    _approved_pr(agentctl, monkeypatch, head=head)
+    _no_mint(agentctl, monkeypatch)
+
+    def never_requested(*a, **k):
+        raise AssertionError("a Library refusal must stop before the merge PUT")
+    monkeypatch.setattr(agentctl.GA, "request", never_requested)
+    _stub_admission(agentctl, monkeypatch, answer={
+        "approved": False, "reason": "review round cap exceeded", "head_sha": head,
+        "enforced": True,
+        "missing": [{"kind": "stamp", "role": "reviewer", "workflow": None,
+                     "detail": "no APPROVE at this head", "retryable": False}]})
+
+    rc = agentctl.cmd_jcard_merge(_ns(pr=5, repo=REPO))
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "jcard-merge: refused" in err
+    assert "review round cap exceeded" in err
+    assert "stamp" in err and "reviewer" in err and "no APPROVE at this head" in err
+
+
+def test_jcard_merge_refuses_when_the_library_is_unreachable_and_never_merges(
+        agentctl, monkeypatch, tmp_path, capsys):
+    import issue_client as IC
+    _allow_jcard_repo(tmp_path, monkeypatch, owners=["example-org"])
+    _approved_pr(agentctl, monkeypatch, head="f" * 40)
+    _no_mint(agentctl, monkeypatch)
+
+    def never_requested(*a, **k):
+        raise AssertionError("an unreachable Library must stop before the merge PUT")
+    monkeypatch.setattr(agentctl.GA, "request", never_requested)
+    _stub_admission(agentctl, monkeypatch, answer=IC.MergeAdmissionError(
+        "transport:TimeoutError", "timed out"))
+
+    rc = agentctl.cmd_jcard_merge(_ns(pr=5, repo=REPO))
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert "could not ask the Library" in err and "timed out" in err
+
+
+def test_jcard_merge_retryable_refusal_names_every_entry_and_the_rerun_note(
+        agentctl, monkeypatch, tmp_path, capsys):
+    """A `jcard-merge` refusal whose `missing` entries are all `retryable: true`
+    means the Library's own check has not caught up to this head. It refuses at
+    once, but must still name every entry and say a re-run may succeed once the
+    head finishes reporting, the same wording `kb merge` uses."""
+    _allow_jcard_repo(tmp_path, monkeypatch, owners=["example-org"])
+    head = "f" * 40
+    _approved_pr(agentctl, monkeypatch, head=head)
+    _no_mint(agentctl, monkeypatch)
+
+    def never_requested(*a, **k):
+        raise AssertionError("a retryable refusal must stop before the merge PUT")
+    monkeypatch.setattr(agentctl.GA, "request", never_requested)
+    calls = _stub_admission(agentctl, monkeypatch, answer={
+        "approved": False, "reason": "checks still pending", "head_sha": head,
+        "enforced": True,
+        "missing": [
+            {"kind": "check_pending", "role": None, "workflow": "validate",
+             "detail": "no conclusion yet", "retryable": True},
+            {"kind": "check_pending", "role": None, "workflow": "unit-tests",
+             "detail": "queued", "retryable": True}]})
+
+    rc = agentctl.cmd_jcard_merge(_ns(pr=5, repo=REPO))
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "validate" in err and "unit-tests" in err
+    assert "may still finish reporting" in err and "re-run jcard-merge" in err
+    assert calls == [{"repo": REPO, "pr": 5, "head_sha": head,
+                      "requester": "agentctl jcard-merge"}]
+
+
+def test_jcard_merge_never_asks_admission_when_its_own_gate_refuses(
+        agentctl, monkeypatch, tmp_path, capsys):
+    _allow_jcard_repo(tmp_path, monkeypatch, owners=["example-org"])
+    _no_mint(agentctl, monkeypatch)
+    head = "f" * 40
+    _trust_all_stamps(agentctl, monkeypatch)
+    _fake_pr_view(agentctl, monkeypatch, head=head, rollup=[{"conclusion": "SUCCESS"}],
+                 comments=[_stamp_comment(agentctl, "reviewer", head,
+                                          verdict="REQUEST_CHANGES"),
+                           _stamp_comment(agentctl, "security-reviewer", head)])
+
+    def never_asked(*a, **k):
+        raise AssertionError("a FAIL verdict must never reach the Library")
+    import issue_client as IC
+    monkeypatch.setattr(IC, "check_merge_admission", never_asked)
+
+    rc = agentctl.cmd_jcard_merge(_ns(pr=5, repo=REPO))
+    assert rc == 1

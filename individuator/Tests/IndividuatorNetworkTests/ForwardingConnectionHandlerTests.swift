@@ -859,8 +859,9 @@ extension PoolBlockingIntegrationSuites {
     }
 
     /// `Self.allowlist`'s own widget route is destined `.bosun`, standing in
-    /// for the one production `.bosun` entry, `POST /merge-reports`: a
-    /// card's five capabilities (library-protocol contract §2.6) cover only
+    /// for the production `.bosun` entries (`POST /merge-reports`, `POST
+    /// /merge-advice`): a card's five capabilities (library-protocol
+    /// contract §2.6) cover only
     /// Library item and Reference Room routes, so a carded request matched
     /// to a `.bosun` route is refused here, before the destination is even
     /// resolved to an address.

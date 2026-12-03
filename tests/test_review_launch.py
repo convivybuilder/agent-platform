@@ -57,8 +57,28 @@ def _one_entity_install_json(tmp_path, *, entity: str = DEFAULT_ENTITY) -> Path:
     return path
 
 
+@pytest.fixture(autouse=True)
+def _fake_review_record_post(monkeypatch):
+    """Every test in this file writes its Library review record through this
+    default success fake (E31 S3) — this file's whole point, per its own
+    module docstring, is that no test here makes a network call, and
+    `issue_client.post_review_record`'s own default (no `tok`) resolves a
+    credential from `Path.home()` and then reaches the real Library.
+    `review_launch`'s `IC` is the SAME `issue_client` module object this
+    patches — a module is a singleton in `sys.modules`, so there is nothing
+    further to patch on `RL`'s own side. A test exercising the record-write
+    PATH ITSELF overrides this with its own `monkeypatch.setattr(issue_client,
+    "post_review_record", ...)` call, which simply replaces this default for
+    that one test."""
+    import issue_client
+    monkeypatch.setattr(
+        issue_client, "post_review_record",
+        lambda fields, tok=None: {"status": "ok", "record": {"id": "rec_default_test"}})
+
+
 def _main(argv, *, gate, session, run_dir_for, caller_account=AGENTS_ACCOUNT,
          install_json_path=None, registry_token_path=None, tmp_path=None,
+         review_record_token_path=None, private_review_token_dir=None,
          main_branch="main", stderr=None):
     """Wraps `RL.main` with the pre-CQ·665 test shape: a ready-built `session`
     (never a factory) and a `run_dir_for(run_id)` (never `(account, run_id)`)
@@ -73,11 +93,25 @@ def _main(argv, *, gate, session, run_dir_for, caller_account=AGENTS_ACCOUNT,
     every test here runs with `PROJECTS_JSON` set (the suite-wide autouse
     fixture in `tests/conftest.py`), so `main`'s own registry read never
     reaches `projects._fetch_registry_from_library`, the only place this
-    path matters."""
+    path matters.
+
+    `review_record_token_path`/`private_review_token_dir` (E31 S3) default
+    to a readable, non-empty token file and an empty directory under
+    `tmp_path` — never actually READ for their content, since this file's
+    own autouse `_fake_review_record_post` fixture replaces `issue_client.
+    post_review_record` outright, but still readable so `_post_review_
+    record`'s own "no credential configured"/"credential unreadable"
+    refusals never fire for a test that has no opinion on either."""
     if install_json_path is None:
         install_json_path = _one_entity_install_json(tmp_path)
     if registry_token_path is None:
         registry_token_path = tmp_path / "registry-reader-token"
+    if review_record_token_path is None:
+        review_record_token_path = tmp_path / "review-record-token"
+        review_record_token_path.write_text("sentinel-review-record-token\n")
+    if private_review_token_dir is None:
+        private_review_token_dir = tmp_path / "private-review-tokens"
+        private_review_token_dir.mkdir(exist_ok=True)
     kwargs = {}
     if stderr is not None:
         kwargs["stderr"] = stderr
@@ -87,6 +121,8 @@ def _main(argv, *, gate, session, run_dir_for, caller_account=AGENTS_ACCOUNT,
         run_dir_for=lambda _account, run_id: run_dir_for(run_id),
         caller_account=caller_account, install_json_path=install_json_path,
         registry_token_path=registry_token_path,
+        review_record_token_path=review_record_token_path,
+        private_review_token_dir=private_review_token_dir,
         main_branch=main_branch, **kwargs)
 
 
@@ -278,11 +314,13 @@ class FakeGate:
     READ_TOKEN = "sentinel-read-token-should-never-reach-the-session"
     WRITE_TOKEN = "sentinel-write-token-should-never-reach-the-session"
 
-    def __init__(self, *, record, base_at_fetch="main", base_at_post=None, state="OPEN"):
+    def __init__(self, *, record, base_at_fetch="main", base_at_post=None, state="OPEN",
+                comments=None):
         self.record = record
         self.base_at_fetch = base_at_fetch
         self.base_at_post = base_at_post if base_at_post is not None else base_at_fetch
         self.state = state
+        self.comments = comments if comments is not None else []
         self.calls = []
         self.posted_checks = []
         self.posted_comments = []
@@ -306,6 +344,10 @@ class FakeGate:
         self.calls.append(("fetch_diff", repo, token, base_ref, head_sha))
         return "diff --git a/x b/x\n"
 
+    def fetch_comments(self, repo, pr, token):
+        self.calls.append(("fetch_comments", repo, pr, token))
+        return self.comments
+
     def post_comment(self, repo, pr, token, body):
         self.posted_comments.append((repo, pr, token, body))
 
@@ -325,10 +367,17 @@ class FakeSession:
     `RL.extract_verdict`, never a file), and `.env()` records what it was
     asked to build so a test can inspect it. `.owner()` returns this
     process's OWN uid/gid, so `review_launch.prepare_run_dir`'s default
-    `fchown=os.fchown` succeeds as a self-chown without requiring root."""
+    `fchown=os.fchown` succeeds as a self-chown without requiring root.
 
-    def __init__(self, verdict="APPROVE", home_path=None):
+    `.last_review_text()` (E31 S3) stands in for the real `ClaudeSession`'s
+    own `RL.extract_review_text` read of the same stdout `.run()` parses the
+    verdict from — `review_text`, defaulting to a synthetic string distinct
+    from `verdict`, so a test asserting on a posted Library record's `prose`
+    can tell the two apart."""
+
+    def __init__(self, verdict="APPROVE", home_path=None, review_text="(fake full review text)"):
         self.verdict = verdict
+        self.review_text = review_text
         self.envs_built = []
         self.runs = []
         self._home = home_path
@@ -350,6 +399,9 @@ class FakeSession:
     def run(self, *, cmd, env, cwd):
         self.runs.append(dict(cmd=cmd, env=env, cwd=cwd))
         return 0, self.verdict
+
+    def last_review_text(self):
+        return self.review_text
 
 
 def test_launched_sessions_environment_has_no_key_path_and_no_write_token(tmp_path):
@@ -694,6 +746,24 @@ def test_the_session_command_defaults_to_the_pinned_claude_binarys_absolute_path
     cmd = RL.session_command(prompt="review this", settings_json=SANDBOX_JSON)
     assert cmd[0] == RL.REVIEWERS_CLAUDE_BIN == "/opt/builder/reviewers/claude"
     assert cmd[0].startswith("/"), "a bare name would be looked up on PATH"
+
+
+def test_the_session_command_denies_the_agent_tool():
+    """CQ·762 (E29, platform/decisions/0058 — every dispatch goes through
+    `agentctl spawn`): the launcher must hard-deny `Agent` itself, not leave it
+    refused only by the sandbox settings' allow-list omitting it. Passed as the
+    single argv token `--disallowedTools=Agent`, built from `RL.DISALLOWED_TOOLS`
+    (the one definition `bin/agentctl`'s policy record also reads), not as two
+    separate arguments (`--disallowedTools`, `Agent`): the trailing `--` before
+    the prompt already ends option parsing, so the two forms behave the same
+    here — the `=` form is this flag's chosen shape, not a protection the
+    two-argument form lacks."""
+    cmd = RL.session_command(prompt="review this PR", settings_json=SANDBOX_JSON)
+    assert "--disallowedTools=Agent" in cmd
+    assert RL.DISALLOWED_TOOLS == ("Agent",)
+    idx = cmd.index("--disallowedTools=Agent")
+    assert cmd[idx + 1:] == ["--", "review this PR"], (
+        "the arguments after --disallowedTools=Agent must be unchanged")
 
 
 def test_build_prompt_carries_the_fetched_record_and_run_dir_files(tmp_path):
@@ -1349,14 +1419,18 @@ def test_render_comment_carries_the_summary_line_under_the_default_full_setting(
     """The suite-wide default synthetic registry sets no comment-mode field
     for `agent-platform`, so this is the built-in default (`full`) — the
     summary line must still be present: the launcher carries no review
-    prose, so `full` renders identically to `verdict` here."""
+    prose, so `full` renders identically to `verdict` here.
+
+    `review_round`/`record_id` default to `None` here — this call passes
+    neither, as every caller did before E31 S3 gave `main` its own round and
+    record id to pass (see `test_main_...` below for those)."""
     comment = RL.render_comment(repo=REPO, pr=5, role="reviewer", run_id="run-1",
                                 head_sha=HEAD, base_at_fetch="main", base_at_post="main",
                                 verdict="APPROVE")
     assert "**verdict:** APPROVE" in comment
     assert f"`{HEAD[:9]}`" in comment
-    assert "**round:** ?" in comment, "this launcher counts no round"
-    assert "**record:** `?`" in comment, "this launcher writes no Library review record"
+    assert "**round:** ?" in comment, "no review_round was passed"
+    assert "**record:** `?`" in comment, "no record_id was passed"
 
 
 def test_render_comment_carries_the_same_summary_line_under_an_explicit_verdict_setting(
@@ -1377,6 +1451,437 @@ def test_render_comment_carries_the_same_summary_line_under_an_explicit_verdict_
                                      verdict="APPROVE")
     assert "**verdict:** APPROVE" in verdict_comment
     assert full_comment == verdict_comment
+
+
+# --- E31 S3: the launcher writes its review to the Library, as a review ----
+# --- record, before it ever posts the check run or the comment -------------
+#
+# Synthetic ids throughout (`run-order-synth`, `rec_summary_synth`, ...) —
+# never a real run, crew or machine name.
+
+
+def test_main_writes_the_review_record_before_the_check_and_the_comment(tmp_path, monkeypatch):
+    """E31 S3: the posting run's own Library record goes first (mirrors
+    `cmd_review_post`'s own ordering, issue_01M3830J6EKZ394Q8AVYRQGN40) —
+    neither the check run nor the PR comment may be posted before it lands."""
+    import issue_client
+    order = []
+    monkeypatch.setattr(
+        issue_client, "post_review_record",
+        lambda fields, tok=None: (order.append("record"),
+                                  {"status": "ok", "record": {"id": "rec_order_synth"}})[1])
+
+    record = RL.PRRecord(head_sha=HEAD, base_ref="main", title="t", body="b")
+
+    class _OrderedGate(FakeGate):
+        def post_comment(self, repo, pr, token, body):
+            order.append("comment")
+            super().post_comment(repo, pr, token, body)
+
+        def post_check(self, repo, token, **kw):
+            order.append("check")
+            super().post_check(repo, token, **kw)
+
+    gate = _OrderedGate(record=record, base_at_fetch="main", base_at_post="main")
+    session = FakeSession(verdict="APPROVE", home_path=tmp_path / "home")
+
+    exit_code = _main(
+        ["--repo", REPO, "--pr", "5", "--role", "reviewer", "--run-id", "run-order-synth"],
+        gate=gate, session=session, run_dir_for=lambda run_id: tmp_path / "runs" / run_id,
+        tmp_path=tmp_path)
+
+    assert exit_code == 0
+    assert order == ["record", "comment", "check"]
+
+
+def test_main_posted_comment_carries_the_records_id_and_round(tmp_path, monkeypatch):
+    """E31 S3: the comment's summary line carries the Library record's own
+    id and the round `_post_round` counted from the PR's existing stamps —
+    one prior `reviewer` stamp makes this post round 2."""
+    import issue_client
+    monkeypatch.setattr(
+        issue_client, "post_review_record",
+        lambda fields, tok=None: {"status": "ok", "record": {"id": "rec_summary_synth"}})
+
+    prior_comment = {"body": RP.render_header(
+        pr="5", repo=REPO, reviewed_commit=HEAD, verdict="REQUEST_CHANGES",
+        agent="reviewer", run_id="run-prior-synth")}
+    record = RL.PRRecord(head_sha=HEAD, base_ref="main", title="t", body="b")
+    gate = FakeGate(record=record, base_at_fetch="main", base_at_post="main",
+                    comments=[prior_comment])
+    session = FakeSession(verdict="APPROVE", home_path=tmp_path / "home")
+
+    exit_code = _main(
+        ["--repo", REPO, "--pr", "5", "--role", "reviewer", "--run-id", "run-current-synth"],
+        gate=gate, session=session, run_dir_for=lambda run_id: tmp_path / "runs" / run_id,
+        tmp_path=tmp_path)
+
+    assert exit_code == 0
+    comment = gate.posted_comments[0][3]
+    assert "rec_summary_synth" in comment
+    assert "**round:** 2" in comment
+
+
+@pytest.mark.parametrize("lib_status, lib_error", [
+    ("error:400", "bad field"),
+    ("error:URLError", "synthetic transport failure"),
+], ids=["refused", "transport-failure"])
+def test_main_posts_nothing_when_the_record_write_does_not_land(
+        tmp_path, monkeypatch, lib_status, lib_error):
+    """E31 S3: a refused record write and a transport failure both read as
+    `status != "ok"` from `issue_client.post_review_record` (its own
+    docstring: never raises, reports either as its `status`) — and either
+    one must post neither the check run nor the comment, the same rule
+    `cmd_review_post` follows."""
+    import issue_client
+    monkeypatch.setattr(
+        issue_client, "post_review_record",
+        lambda fields, tok=None: {"status": lib_status, "error": lib_error, "record": {}})
+
+    record = RL.PRRecord(head_sha=HEAD, base_ref="main", title="t", body="b")
+    gate = FakeGate(record=record, base_at_fetch="main", base_at_post="main")
+    session = FakeSession(verdict="APPROVE", home_path=tmp_path / "home")
+    stderr = io.StringIO()
+
+    exit_code = _main(
+        ["--repo", REPO, "--pr", "5", "--role", "reviewer", "--run-id", "run-nolanding-synth"],
+        gate=gate, session=session, run_dir_for=lambda run_id: tmp_path / "runs" / run_id,
+        tmp_path=tmp_path, stderr=stderr)
+
+    assert exit_code == 1
+    assert gate.posted_comments == []
+    assert gate.posted_checks == []
+    assert not any(call[0] == "mint_write_token" for call in gate.calls), (
+        "the record write runs before the write token is even minted — a "
+        "refusal here must cost nothing past the read-side fetch the "
+        "session's own prompt already needed")
+    assert lib_status in stderr.getvalue()
+
+
+PRIVATE_CREW_SYNTH_REPO = "convivy/private-crew-synth-repo"
+
+
+def _private_crew_synth_registry_document():
+    return {
+        "private-crew-synth": {
+            "repos": ["private-crew-synth-repo"], "aliases": [], "entity": DEFAULT_ENTITY,
+            "private": True, "kb": "local", "task_text_public": False,
+        },
+    }
+
+
+def test_main_private_review_writes_its_record_but_shows_no_record_id(tmp_path, monkeypatch):
+    """CQ·557/library#323: a private crew's own record carries only the six
+    prose-less fields (`_post_review_record`'s `is_private` branch), written
+    with that crew's own per-product token — but its id is never shown or
+    linked on the posted comment, the same rule PR #1275 round 1 set for
+    `cmd_review_post`."""
+    import issue_client
+    posted_fields = []
+    monkeypatch.setattr(
+        issue_client, "post_review_record",
+        lambda fields, tok=None: (posted_fields.append((fields, tok)),
+                                  {"status": "ok", "record": {"id": "rec_private_synth"}})[1])
+    monkeypatch.setattr(RL.projects, "raw_document", _private_crew_synth_registry_document)
+    private_token_dir = tmp_path / "private-review-tokens"
+    private_token_dir.mkdir()
+    (private_token_dir / "review-record-writer-private-crew-synth-token").write_text(
+        "sentinel-private-token\n")
+
+    record = RL.PRRecord(head_sha=HEAD, base_ref="main", title="t", body="b")
+    gate = FakeGate(record=record, base_at_fetch="main", base_at_post="main")
+    session = FakeSession(verdict="APPROVE", home_path=tmp_path / "home")
+
+    exit_code = _main(
+        ["--repo", PRIVATE_CREW_SYNTH_REPO, "--pr", "5", "--role", "reviewer",
+         "--run-id", "run-private-synth"],
+        gate=gate, session=session, run_dir_for=lambda run_id: tmp_path / "runs" / run_id,
+        tmp_path=tmp_path, private_review_token_dir=private_token_dir)
+
+    assert exit_code == 0
+    assert len(posted_fields) == 1
+    fields, tok = posted_fields[0]
+    assert "prose" not in fields, "a private record carries no review prose"
+    assert tok == "sentinel-private-token"
+    comment = gate.posted_comments[0][3]
+    assert "**record:** `?`" in comment, "a private record's id is never shown or linked"
+
+
+def test_main_renders_unknown_round_and_still_posts_when_the_stamp_read_fails(
+        tmp_path, monkeypatch):
+    """E31 S3: the round is display only and gates nothing — a failed read
+    of the PR's comments (`_post_round`'s own catch-all) must never block
+    the post, and must not keep the record id it DID get from rendering."""
+    import issue_client
+    monkeypatch.setattr(
+        issue_client, "post_review_record",
+        lambda fields, tok=None: {"status": "ok", "record": {"id": "rec_roundfail_synth"}})
+
+    record = RL.PRRecord(head_sha=HEAD, base_ref="main", title="t", body="b")
+
+    class _FlakyCommentsGate(FakeGate):
+        def fetch_comments(self, repo, pr, token):
+            raise RL.GA.Unreadable("synthetic comments read failure")
+
+    gate = _FlakyCommentsGate(record=record, base_at_fetch="main", base_at_post="main")
+    session = FakeSession(verdict="APPROVE", home_path=tmp_path / "home")
+
+    exit_code = _main(
+        ["--repo", REPO, "--pr", "5", "--role", "reviewer", "--run-id", "run-roundfail-synth"],
+        gate=gate, session=session, run_dir_for=lambda run_id: tmp_path / "runs" / run_id,
+        tmp_path=tmp_path)
+
+    assert exit_code == 0
+    comment = gate.posted_comments[0][3]
+    assert "**round:** ?" in comment
+    assert "rec_roundfail_synth" in comment, "the round failure must not block the record id"
+
+
+def test_post_round_returns_none_when_kb_merge_import_fails(monkeypatch):
+    """CQ·770 round 1: `_post_round`'s own docstring names the case where its
+    lazy `import kb_merge as KM` fails (a copied worktree, the shared deploy
+    area, or a no-venv path without `knowledge`) — that ImportError must
+    land in the same catch-all as any other failure, not escape before the
+    `try` even starts."""
+    import sys
+    monkeypatch.setitem(sys.modules, "kb_merge", None)
+    gate = FakeGate(record=RL.PRRecord(head_sha=HEAD, base_ref="main", title="t", body="b"))
+
+    result = RL._post_round(gate, repo=REPO, pr=5, token="tok", role="reviewer",
+                            run_id="run-importfail-synth")
+
+    assert result is None
+
+
+# --- CQ·739: `_post_review_record`'s credential refusals, driven through ---
+# --- `main` itself, never the bare helper (PR #1280 round 1) ---------------
+#
+# An install that updates into this release without delivering the new E31
+# S3 credential files reaches exactly these branches — Shipwright's own
+# failure mode. Each case asserts `main` posts neither the check run nor the
+# comment, and names the failure on stderr. Synthetic names throughout.
+
+
+class _ExplodingTokenPath:
+    """Stands in for a credential path that must never be read in a given
+    test — `.read_text()` raises instead of returning content, so a test
+    asserting "the general token is never read" fails LOUDLY (an
+    uncaught exception) if control flow ever reaches it, rather than
+    relying on an assertion that could itself go unreached."""
+
+    def read_text(self):
+        raise AssertionError("this credential path must never be read")
+
+    def __str__(self):
+        return "<exploding-token-path-must-not-be-read>"
+
+
+def _post_review_record_spy(monkeypatch):
+    """Replaces the autouse default success fake with one that also records
+    every call, so a test can assert the Library client was never reached."""
+    import issue_client
+    calls = []
+    monkeypatch.setattr(
+        issue_client, "post_review_record",
+        lambda fields, tok=None: (calls.append((fields, tok)),
+                                  {"status": "ok", "record": {"id": "rec_unreachable_synth"}})[1])
+    return calls
+
+
+def test_main_posts_nothing_when_the_general_credential_file_is_missing(tmp_path, monkeypatch):
+    calls = _post_review_record_spy(monkeypatch)
+    record = RL.PRRecord(head_sha=HEAD, base_ref="main", title="t", body="b")
+    gate = FakeGate(record=record, base_at_fetch="main", base_at_post="main")
+    session = FakeSession(verdict="APPROVE", home_path=tmp_path / "home")
+    stderr = io.StringIO()
+
+    exit_code = _main(
+        ["--repo", REPO, "--pr", "5", "--role", "reviewer", "--run-id", "run-notoken-missing-synth"],
+        gate=gate, session=session, run_dir_for=lambda run_id: tmp_path / "runs" / run_id,
+        tmp_path=tmp_path, stderr=stderr,
+        review_record_token_path=tmp_path / "review-record-token-does-not-exist")
+
+    assert exit_code == 1
+    assert gate.posted_comments == []
+    assert gate.posted_checks == []
+    assert calls == []
+    assert "could not be read" in stderr.getvalue()
+
+
+def test_main_posts_nothing_when_the_general_credential_file_is_blank(tmp_path, monkeypatch):
+    calls = _post_review_record_spy(monkeypatch)
+    blank_token_path = tmp_path / "review-record-token-blank"
+    blank_token_path.write_text("   \n\t  \n")
+
+    record = RL.PRRecord(head_sha=HEAD, base_ref="main", title="t", body="b")
+    gate = FakeGate(record=record, base_at_fetch="main", base_at_post="main")
+    session = FakeSession(verdict="APPROVE", home_path=tmp_path / "home")
+    stderr = io.StringIO()
+
+    exit_code = _main(
+        ["--repo", REPO, "--pr", "5", "--role", "reviewer", "--run-id", "run-notoken-blank-synth"],
+        gate=gate, session=session, run_dir_for=lambda run_id: tmp_path / "runs" / run_id,
+        tmp_path=tmp_path, stderr=stderr, review_record_token_path=blank_token_path)
+
+    assert exit_code == 1
+    assert gate.posted_comments == []
+    assert gate.posted_checks == []
+    assert calls == []
+    assert "is empty" in stderr.getvalue()
+
+
+@pytest.mark.parametrize("unreadable_kind", ["directory", "mode_000"])
+def test_main_posts_nothing_when_the_general_credential_file_cannot_be_read(
+        tmp_path, monkeypatch, unreadable_kind):
+    if unreadable_kind == "mode_000" and os.geteuid() == 0:
+        pytest.skip("root reads a mode-000 file anyway; this case needs a non-root euid")
+
+    calls = _post_review_record_spy(monkeypatch)
+    token_path = tmp_path / "review-record-token-unreadable"
+    if unreadable_kind == "directory":
+        token_path.mkdir()
+    else:
+        token_path.write_text("sentinel-review-record-token\n")
+        token_path.chmod(0o000)
+
+    record = RL.PRRecord(head_sha=HEAD, base_ref="main", title="t", body="b")
+    gate = FakeGate(record=record, base_at_fetch="main", base_at_post="main")
+    session = FakeSession(verdict="APPROVE", home_path=tmp_path / "home")
+    stderr = io.StringIO()
+
+    try:
+        exit_code = _main(
+            ["--repo", REPO, "--pr", "5", "--role", "reviewer",
+             "--run-id", f"run-notoken-unreadable-{unreadable_kind}-synth"],
+            gate=gate, session=session, run_dir_for=lambda run_id: tmp_path / "runs" / run_id,
+            tmp_path=tmp_path, stderr=stderr, review_record_token_path=token_path)
+    finally:
+        if unreadable_kind == "mode_000":
+            token_path.chmod(0o600)
+
+    assert exit_code == 1
+    assert gate.posted_comments == []
+    assert gate.posted_checks == []
+    assert calls == []
+    assert "could not be read" in stderr.getvalue()
+
+
+def test_main_posts_nothing_when_no_review_record_token_path_is_configured(tmp_path, monkeypatch):
+    """`review_record_token_path=None` (every call site predating E31 S3)
+    means "not configured" — `main`'s own docstring says this refuses to
+    post a record at all, naming that, rather than defaulting to some
+    other credential."""
+    calls = _post_review_record_spy(monkeypatch)
+    record = RL.PRRecord(head_sha=HEAD, base_ref="main", title="t", body="b")
+    gate = FakeGate(record=record, base_at_fetch="main", base_at_post="main")
+    session = FakeSession(verdict="APPROVE", home_path=tmp_path / "home")
+    stderr = io.StringIO()
+    install_json_path = _one_entity_install_json(tmp_path)
+
+    exit_code = RL.main(
+        ["--repo", REPO, "--pr", "5", "--role", "reviewer", "--run-id", "run-notoken-none-synth"],
+        gate=gate, session_factory=lambda **_kw: session,
+        run_dir_for=lambda _account, run_id: tmp_path / "runs" / run_id,
+        caller_account=AGENTS_ACCOUNT, install_json_path=install_json_path,
+        registry_token_path=tmp_path / "registry-reader-token",
+        review_record_token_path=None,
+        private_review_token_dir=tmp_path / "private-review-tokens",
+        stderr=stderr)
+
+    assert exit_code == 1
+    assert gate.posted_comments == []
+    assert gate.posted_checks == []
+    assert calls == []
+    assert "no review-record credential is configured" in stderr.getvalue()
+
+
+PRIVATE_CREW_MISSING_TOKEN_SYNTH_REPO = "convivy/private-crew-missing-token-synth-repo"
+
+
+def _private_crew_missing_token_synth_registry_document():
+    return {
+        "private-crew-missing-token-synth": {
+            "repos": ["private-crew-missing-token-synth-repo"], "aliases": [],
+            "entity": DEFAULT_ENTITY, "private": True, "kb": "local",
+            "task_text_public": False,
+        },
+    }
+
+
+def test_main_posts_nothing_when_a_private_crews_own_token_is_missing(tmp_path, monkeypatch):
+    """A private crew's record is written with that crew's OWN per-product
+    token (`_private_review_record_token_path`), never the general
+    `review_record_token_path` — missing the former must refuse, and must
+    never fall back to reading or sending the latter."""
+    calls = _post_review_record_spy(monkeypatch)
+    monkeypatch.setattr(RL.projects, "raw_document",
+                        _private_crew_missing_token_synth_registry_document)
+    # Present, readable, non-empty — and never touched, because the private
+    # branch never reaches it (`_ExplodingTokenPath` fails the test loudly
+    # if it ever is).
+    general_token_path = _ExplodingTokenPath()
+    private_token_dir = tmp_path / "private-review-tokens"
+    private_token_dir.mkdir()  # no per-crew token file written inside it
+
+    record = RL.PRRecord(head_sha=HEAD, base_ref="main", title="t", body="b")
+    gate = FakeGate(record=record, base_at_fetch="main", base_at_post="main")
+    session = FakeSession(verdict="APPROVE", home_path=tmp_path / "home")
+    stderr = io.StringIO()
+
+    exit_code = _main(
+        ["--repo", PRIVATE_CREW_MISSING_TOKEN_SYNTH_REPO, "--pr", "5", "--role", "reviewer",
+         "--run-id", "run-private-missing-token-synth"],
+        gate=gate, session=session, run_dir_for=lambda run_id: tmp_path / "runs" / run_id,
+        tmp_path=tmp_path, stderr=stderr,
+        review_record_token_path=general_token_path, private_review_token_dir=private_token_dir)
+
+    assert exit_code == 1
+    assert gate.posted_comments == []
+    assert gate.posted_checks == []
+    assert calls == [], "the general token must never be sent to the Library client"
+    assert "could not be read" in stderr.getvalue()
+
+
+PRIVATE_CREW_NO_PRODUCT_SYNTH_REPO = "convivy/private-crew-no-product-synth-repo"
+
+
+def _private_crew_no_product_synth_registry_document():
+    return {
+        "private-crew-no-product-synth": {
+            "repos": ["private-crew-no-product-synth-repo"], "aliases": [],
+            "entity": DEFAULT_ENTITY, "private": True, "kb": "local",
+            "task_text_public": False,
+        },
+    }
+
+
+def test_main_posts_nothing_when_a_private_crews_repo_resolves_to_no_product(
+        tmp_path, monkeypatch):
+    """`_post_review_record`'s `is_private` branch needs `projects.
+    project_for_repo` to resolve a product before it can even look up a
+    per-crew token — resolving to none (`projects.project_for_repo` returns
+    `None`) must refuse on that alone."""
+    calls = _post_review_record_spy(monkeypatch)
+    monkeypatch.setattr(RL.projects, "raw_document",
+                        _private_crew_no_product_synth_registry_document)
+    monkeypatch.setattr(RL.projects, "project_for_repo", lambda repo: None)
+
+    record = RL.PRRecord(head_sha=HEAD, base_ref="main", title="t", body="b")
+    gate = FakeGate(record=record, base_at_fetch="main", base_at_post="main")
+    session = FakeSession(verdict="APPROVE", home_path=tmp_path / "home")
+    stderr = io.StringIO()
+
+    exit_code = _main(
+        ["--repo", PRIVATE_CREW_NO_PRODUCT_SYNTH_REPO, "--pr", "5", "--role", "reviewer",
+         "--run-id", "run-private-no-product-synth"],
+        gate=gate, session=session, run_dir_for=lambda run_id: tmp_path / "runs" / run_id,
+        tmp_path=tmp_path, stderr=stderr)
+
+    assert exit_code == 1
+    assert gate.posted_comments == []
+    assert gate.posted_checks == []
+    assert calls == []
+    assert "no registered product resolves" in stderr.getvalue()
 
 
 # --- CQ·665: each entity gets its own `agents`/`reviewers` account pair ----
@@ -1803,6 +2308,8 @@ def test_main_builds_the_session_for_each_entitys_own_resolved_account(tmp_path,
     the run directory must live under that same resolved account."""
     monkeypatch.setattr(RL.projects, "raw_document", lambda: _registry_two_entities())
     install_json = _multi_entity_install_json(tmp_path, accounts=EXAMPLE_ACCOUNTS)
+    record_token_path = tmp_path / "review-record-token"
+    record_token_path.write_text("sentinel-review-record-token\n")
 
     for repo, entity in ((EXAMPLE_A_REPO, "example-a"), (EXAMPLE_B_REPO, "example-b")):
         record = RL.PRRecord(head_sha=HEAD, base_ref="main", title="t", body="b")
@@ -1825,7 +2332,8 @@ def test_main_builds_the_session_for_each_entitys_own_resolved_account(tmp_path,
             ["--repo", repo, "--pr", "5", "--role", "reviewer", "--run-id", "run-xyz"],
             gate=gate, session_factory=session_factory, run_dir_for=run_dir_for,
             caller_account=f"{entity}-agents", install_json_path=install_json,
-            registry_token_path=tmp_path / "registry-reader-token")
+            registry_token_path=tmp_path / "registry-reader-token",
+            review_record_token_path=record_token_path)
 
         assert exit_code == 0
         assert built == [(f"{entity}-reviewers",
@@ -1903,12 +2411,16 @@ def test_main_fetches_the_registry_using_the_token_at_registry_token_path(
     session = FakeSession(verdict="APPROVE", home_path=tmp_path / "reviewers-home")
     install_json = _one_entity_install_json(tmp_path)
 
+    record_token_path = tmp_path / "review-record-token"
+    record_token_path.write_text("sentinel-review-record-token\n")
+
     exit_code = RL.main(
         ["--repo", REPO, "--pr", "5", "--role", "reviewer", "--run-id", "run-xyz"],
         gate=gate, session_factory=lambda **_kw: session,
         run_dir_for=lambda _account, run_id: tmp_path / "runs" / run_id,
         caller_account=AGENTS_ACCOUNT, install_json_path=install_json,
-        registry_token_path=token_path)
+        registry_token_path=token_path,
+        review_record_token_path=record_token_path)
 
     assert exit_code == 0
     assert len(seen_requests) == 1

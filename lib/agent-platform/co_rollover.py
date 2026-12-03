@@ -240,7 +240,7 @@ def spawn_successor(session_name: str, cwd: str, product: str, handoff_path: str
     fence exists. What actually protects the predecessor on the SUCCESS path
     is that its own Claude session is synchronously blocked inside the Bash
     tool call running `co-rollover`, which does not return until `verify_up`
-    does (up to 30s) — so it has no opportunity to act on `.claude/` at all,
+    does (up to 120s) — so it has no opportunity to act on `.claude/` at all,
     regardless of whether the fence is armed yet.
 
     THAT PROTECTION DOES NOT COVER A FAILED SPAWN. If `verify_up` times out
@@ -327,12 +327,25 @@ def spawn_successor(session_name: str, cwd: str, product: str, handoff_path: str
     return {"window_index": window_index, "pane_id": parts[1]}
 
 
-def verify_up(session_name: str, window_index: int, *, timeout: float = 30.0,
+def verify_up(session_name: str, window_index: int, *, timeout: float = 120.0,
               poll_interval: float = 2.0, sleep=time.sleep, clock=time.monotonic) -> tuple[bool, str]:
     """Poll the successor's window until its pane shows the remote-control
-    banner (up), a known failure signature (failed), or `timeout` elapses
-    (also failed). Returns `(ok, pane_text)` — `pane_text` is always the last
-    capture, for the caller to report on a failure.
+    banner (up), a known failure signature (failed), or `timeout` elapses.
+
+    `timeout` defaults to 120 s because a successor spends its first stretch
+    refreshing the knowledge repo and re-individuating `.claude/` before
+    `claude` starts and prints the banner. Thirty seconds expired first on
+    2026-11-28: the rollover answered not-up about 32 s after the spawn, two
+    seconds before the successor's first transcript event, and parked with
+    both sessions live.
+
+    The deadline does not end the poll. The pane is captured once more
+    before `verify_up` answers not-up, because the banner can land in the
+    capture taken right as the deadline passes. A failure signature answers
+    failed at once, on that final capture as on any other.
+
+    Returns `(ok, pane_text)` — `pane_text` is always the last capture, for
+    the caller to report on a failure.
 
     Do NOT check `pane_current_command`: the skill's own history records that
     it races (still reading `zsh` for several seconds into a good launch,
@@ -350,8 +363,13 @@ def verify_up(session_name: str, window_index: int, *, timeout: float = 30.0,
         if FAILED_RE.search(last):
             return False, last
         if clock() >= deadline:
-            return False, last
+            break
         sleep(poll_interval)
+    out = _run(["tmux", "capture-pane", "-t", target, "-p"])
+    last = out if out is not None else last
+    if UP_RE.search(last):
+        return True, last
+    return False, last
 
 
 def select_window(session_name: str, window_index: int) -> None:

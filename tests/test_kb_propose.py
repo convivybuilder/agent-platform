@@ -1211,5 +1211,5 @@ def test_a_proposal_from_a_run_ends_on_the_coauthor_line_after_the_kb_write(
     msg = _git(cage.checkout, "log", "-1", "--format=%B",
                f"origin/{_only_kb_branch(cage)}").stdout.rstrip().splitlines()
     name = agentctl.model_display_name("deepseek/deepseek-v4-flash")
-    assert msg[-1] == f"Co-Authored-By: {name} <noreply@convivy.com>"
+    assert msg[-1] == f"Co-Authored-By: {name} <noreply@models.invalid>"
     assert msg[-2].startswith("KB-Write: propose ")

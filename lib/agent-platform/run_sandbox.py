@@ -22,6 +22,7 @@ import os
 import pwd
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -871,6 +872,294 @@ def run_private_objects_dir(worktree: Path, git_dir: Path) -> Path:
     return private_objects_dir(git_dir, _linked_gitdir(worktree))
 
 
+# The `mkdtemp` prefix every `_snapshot_private_objects` directory is named with
+# (security review round 2 of issue_01M8GJ5DC267GQC4EW75NJ948K). Distinct from every
+# other prefix in this module for the same reason those are distinct from each other:
+# nothing here needs to share a glob with them.
+PRIVATE_OBJECTS_SNAPSHOT_PREFIX = "agentctl-private-objects-snapshot-"
+
+# The two shapes git's own object store ever uses under an "objects" directory
+# (`git help gitrepository-layout`): a two-hex-digit loose-object fanout directory
+# holding 38-hex object files, and `pack/pack-<hash>.{pack,idx,rev}`. Anything else
+# found under a private store — a stray `info/`, a name that is neither — is never
+# one of these and so is never copied by `_copy_private_object_store`.
+_LOOSE_FANOUT_NAME_RE = re.compile(r"^[0-9a-f]{2}$")
+_LOOSE_OBJECT_NAME_RE = re.compile(r"^[0-9a-f]{38}$")
+_PACK_FILE_NAME_RE = re.compile(r"^pack-[0-9a-f]{40,64}\.(pack|idx|rev)$")
+
+
+def _private_objects_dir_is_well_formed(git_dir: Path, private_dir: Path) -> bool:
+    """True exactly when `private_dir` is one of the paths `private_objects_dir` itself
+    ever builds for `git_dir`: `git_dir / PRIVATE_OBJECTS_DIRNAME`, or
+    `git_dir / "worktrees" / <any name> / PRIVATE_OBJECTS_DIRNAME` — never merely
+    "resolves to somewhere under `git_dir`", which is what round 1's check actually
+    accepted (security review round 2's secondary note). A plain comparison of the
+    given path strings' own components, never a filesystem lookup: the shape a caller
+    is allowed to name is fixed by this module's own two constructors, so there is
+    nothing to resolve."""
+    if private_dir.name != PRIVATE_OBJECTS_DIRNAME:
+        return False
+    parent = private_dir.parent
+    if parent == git_dir:
+        return True
+    return parent.parent == git_dir / "worktrees"
+
+
+# GitHub refuses a push of any object larger than 2 GiB, so a legitimate pack or
+# loose object can never exceed this — a per-file cap for `_copy_regular_file`,
+# the same role `_MAX_TOOL_CALLS_BYTES`/`MAX_JWKS_BYTES` play for other reads of
+# data this process does not trust (security review round 5 of
+# issue_01M8GJ5DC267GQC4EW75NJ948K: `private_dir` is run-writable, and nothing
+# before this bounded a run from putting an arbitrarily large file there for
+# `import_live_private_objects` to copy every 20 seconds).
+_MAX_PRIVATE_OBJECT_FILE_BYTES = 2 * 1024**3
+_COPY_CHUNK_BYTES = 1024 * 1024
+
+
+def _copy_regular_file(dir_fd: int, name: str, dest: Path, log_path: Path) -> None:
+    """Copies one file into `dest`, opened by `name` relative to `dir_fd` with
+    `O_NOFOLLOW` — never by `log_path` itself, which is for the one stderr line this
+    prints when the open fails (a symlink planted at `name`, a permission error, a
+    race that removed it since the caller listed it), when the opened file turns out
+    not to be a regular one (`fstat` AFTER the open, the only way to learn this
+    without a second, independently racy lookup by name), or when it is a regular
+    file reached through more than one link (`st_nlink != 1`): `O_NOFOLLOW` refuses a
+    symlink planted at `name`, but a hard link IS a regular file by every check up to
+    that one — the same gap, and the same fix, `bin/agentctl`'s `cmd_pr_open` already
+    has for its own worktree-root file (`st_nlink != 1`, security review round 2 of
+    PR #1263: "a hard link is a regular file but not a private store's own object").
+    `private_dir` is run-writable, so a run can `ln` a file it can only name — another
+    worktree's own private store, anything else it can reach a path to — at a
+    shape-matching name inside its own store, and have THIS process, not the
+    sandboxed one, read it with whatever permission it holds. Also refuses an entry
+    over `_MAX_PRIVATE_OBJECT_FILE_BYTES`, checked against the same `fstat` above, and
+    stops a copy that grows past that cap while being read — `private_dir` is
+    run-writable for as long as the run lives, so a plain write there can extend a
+    file after this function's own `fstat` and before the copy that follows it
+    finishes (security review round 5 of issue_01M8GJ5DC267GQC4EW75NJ948K). None of
+    these cases raises; the caller's walk continues past whichever entry this skips.
+    The copy itself — `os.fdopen`, the destination `open`, each chunk's `write` — is
+    not guarded the same way and can still raise `OSError` (disk full being the
+    realistic case); `_snapshot_private_objects` is what cleans up after that."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    except OSError as e:
+        print(f"run_sandbox: import_private_objects skipping {log_path} ({e}); "
+              f"continuing.", file=sys.stderr)
+        return
+    try:
+        # `fstat` BEFORE ever wrapping `fd` in a file object: `os.fdopen` on a
+        # directory's own fd raises `IsADirectoryError` rather than letting this
+        # check run first, which would turn the directory case this guards against
+        # (a non-regular entry at a loose-object-shaped name) into an unhandled
+        # raise instead of the one-line skip every other anomaly here gets.
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            print(f"run_sandbox: import_private_objects skipping {log_path} (not a "
+                  f"regular file); continuing.", file=sys.stderr)
+            return
+        if st.st_nlink != 1:
+            print(f"run_sandbox: import_private_objects skipping {log_path} (has "
+                  f"{st.st_nlink} links; it must be a regular file with exactly one "
+                  f"link, not a hard link to another file); continuing.",
+                  file=sys.stderr)
+            return
+        if st.st_size > _MAX_PRIVATE_OBJECT_FILE_BYTES:
+            print(f"run_sandbox: import_private_objects skipping {log_path} "
+                  f"({st.st_size} bytes, over the {_MAX_PRIVATE_OBJECT_FILE_BYTES}-byte "
+                  f"cap); continuing.", file=sys.stderr)
+            return
+        with os.fdopen(fd, "rb") as src:
+            fd = -1  # os.fdopen now owns it; its own context manager closes it.
+            copied = 0
+            over_cap = False
+            with open(dest, "wb") as dst:
+                while True:
+                    chunk = src.read(_COPY_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    copied += len(chunk)
+                    if copied > _MAX_PRIVATE_OBJECT_FILE_BYTES:
+                        over_cap = True
+                        break
+                    dst.write(chunk)
+            if over_cap:
+                dest.unlink(missing_ok=True)
+                print(f"run_sandbox: import_private_objects skipping {log_path} (grew "
+                      f"past the {_MAX_PRIVATE_OBJECT_FILE_BYTES}-byte cap while being "
+                      f"copied); continuing.", file=sys.stderr)
+    finally:
+        if fd != -1:
+            os.close(fd)
+
+
+def _copy_private_object_store(root_fd: int, private_dir: Path, snapshot: Path) -> None:
+    """Copies every loose object and pack file physically present under the already-
+    open `root_fd` (a private store's own root) into `snapshot`, reading each one
+    relative to its own parent directory's file descriptor (`dir_fd=`, `O_NOFOLLOW`)
+    rather than by a path string a second, independent lookup could have had swapped
+    out from under it — the fix for security review round 2 of
+    issue_01M8GJ5DC267GQC4EW75NJ948K: `import_private_objects` used to check
+    `private_dir` once (an `lstat` and a `resolve`) and then hand that same path
+    STRING to several git subprocesses afterward, each one its own fresh lookup a
+    live run — which this module's own `import_live_private_objects` deliberately
+    runs this alongside — could win a race against, by replacing the entry (or an
+    entry INSIDE it, never checked at all under the old code) with a symlink between
+    this function's own check and git's own open. Once an entry here is open, the fd
+    refers to the inode it opened, not the name at which it was found — nothing a
+    later rename or symlink swap at that name does can change what gets read.
+
+    Only the two shapes `_LOOSE_FANOUT_NAME_RE`/`_PACK_FILE_NAME_RE` name are ever
+    copied — a fanout directory's own entry, or the `pack` directory's own entry,
+    that is itself a symlink (planted at that name instead of a real directory) fails
+    the `O_NOFOLLOW` open and is skipped, named on one stderr line, never followed;
+    the directory's own case is logged and skipped. Anything else under `private_dir`
+    (a stray `info/`, a name that is neither of the two shapes) is never one of
+    git's own object-store entries and is silently ignored, not copied."""
+    for entry in os.scandir(root_fd):
+        if entry.name == "pack":
+            try:
+                pack_fd = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                  dir_fd=root_fd)
+            except OSError as e:
+                print(f"run_sandbox: import_private_objects skipping "
+                      f"{private_dir / entry.name} ({e}); continuing.", file=sys.stderr)
+                continue
+            try:
+                dest_pack = snapshot / "pack"
+                dest_pack.mkdir(mode=0o700, exist_ok=True)
+                for pack_entry in os.scandir(pack_fd):
+                    if not _PACK_FILE_NAME_RE.match(pack_entry.name):
+                        continue
+                    _copy_regular_file(pack_fd, pack_entry.name, dest_pack / pack_entry.name,
+                                       private_dir / "pack" / pack_entry.name)
+            finally:
+                os.close(pack_fd)
+        elif _LOOSE_FANOUT_NAME_RE.match(entry.name):
+            try:
+                fanout_fd = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                    dir_fd=root_fd)
+            except OSError as e:
+                print(f"run_sandbox: import_private_objects skipping "
+                      f"{private_dir / entry.name} ({e}); continuing.", file=sys.stderr)
+                continue
+            try:
+                dest_fanout = snapshot / entry.name
+                dest_fanout.mkdir(mode=0o700, exist_ok=True)
+                for obj_entry in os.scandir(fanout_fd):
+                    if not _LOOSE_OBJECT_NAME_RE.match(obj_entry.name):
+                        continue
+                    _copy_regular_file(fanout_fd, obj_entry.name, dest_fanout / obj_entry.name,
+                                       private_dir / entry.name / obj_entry.name)
+            finally:
+                os.close(fanout_fd)
+        # Neither shape: not one of git's own object-store entries (a stray `info/`,
+        # anything else) — ignored, never copied.
+
+
+def _open_dir_chain(root: Path, relative: Path) -> int:
+    """Opens `root / relative`, walking one path component at a time from `root`
+    (opened once, by path — the caller's own responsibility that nothing the store
+    being imported controls can write `root` itself) down through `relative`'s own
+    components, each opened `O_DIRECTORY | O_NOFOLLOW` relative to the PREVIOUS
+    component's own file descriptor (`dir_fd=`), never by a path string a second,
+    independent lookup could have had an intermediate component of swapped for a
+    symlink.
+
+    `O_NOFOLLOW` on a single multi-component path string (`os.open(str(path), ...)`,
+    round 3's own prior form) refuses a symlink only at the LAST component — every
+    component before it is resolved normally, following any symlink found there.
+    Security review round 3 of issue_01M8GJ5DC267GQC4EW75NJ948K: for a `private_dir`
+    built from a linked worktree, the intermediate component is
+    `<git_dir>/worktrees/<name>` itself, which IS run-writable (`settings()`:
+    `allow_write.append(linked)`, and `_protect_rest_of_git_dir` exempts it wholesale
+    from its deny walk, denying only the three pointer files inside it, never the
+    `<name>` entry itself) — so a run could `rm` its own `<name>` and replace it with
+    a symlink to a directory it fully controls, pre-populated with a crafted store,
+    and the single-open form would follow it there undetected. Walking from `root`
+    (`git_dir`, which the run cannot write) one component at a time, each relative to
+    the fd already open on its parent, means `<name>` is opened `O_NOFOLLOW` exactly
+    like every other component — a symlink there is refused the same as one at the
+    final component always was.
+
+    Raises the same `OSError` a direct `os.open` on the full path would, including
+    `FileNotFoundError` when a component is simply missing, the moment any
+    component — intermediate or final — is not a real directory there. Closes every
+    fd it opens along the way except the last; the caller owns that one."""
+    fd = os.open(str(root), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in relative.parts:
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        return fd
+    except OSError:
+        os.close(fd)
+        raise
+
+
+def _snapshot_private_objects(git_dir: Path, private_dir: Path) -> "Path | None":
+    """Returns a fresh, dispatcher-owned directory (mode 0700, `tempfile.mkdtemp`'s own
+    unguessable suffix, under the resolved system temp root — never inside
+    `private_dir` itself, which a live run can still write into) holding a copy of
+    every loose object and pack file `private_dir` physically has, or `None` (after
+    printing exactly one stderr line) when `private_dir`'s own root cannot be opened
+    at all. `None`, silently, when it simply does not exist — the ordinary case of a
+    run that never wrote an object, or a dry run, which never creates it.
+
+    The temp root, not `git_dir`, because this function's own caller can be running
+    INSIDE the very dispatched run whose sandbox already grants write access to the
+    shared system temp roots (`SCRATCH_ROOTS`) for its OWN scratch writes — the same
+    directory `create_eval_scratch_dir`/`create_tool_session_scratch_dir` already use
+    for a scratch space a SIBLING run must not be able to guess the name of, for the
+    same reason: `mkdtemp`'s random suffix, not the directory's location, is what
+    keeps this snapshot apart from anything a concurrent run could plant into it.
+
+    `private_dir` is reached by `_open_dir_chain`, walking from `git_dir` (not
+    run-writable) down through `private_dir.relative_to(git_dir)`'s own components —
+    `PRIVATE_OBJECTS_DIRNAME` alone, or `"worktrees", <name>, PRIVATE_OBJECTS_DIRNAME`
+    for a linked worktree — each opened `O_DIRECTORY | O_NOFOLLOW` relative to its
+    own parent's fd (security review round 3 of issue_01M8GJ5DC267GQC4EW75NJ948K; see
+    `_open_dir_chain`'s own docstring for why a single multi-component open on the
+    path string, round 3's prior form, is not enough: it refuses a symlink only at
+    the last component, and a linked worktree's own intermediate `<name>` component
+    is run-writable). Refusing outright (one stderr line) when any component is
+    missing or is not a real directory there, or is itself a symlink — the same
+    cases the old `lstat`-based check refused, but checked at every component, not
+    only the last: everything found inside the final, open directory is then read
+    through THAT file descriptor (`_copy_private_object_store`), never looked up by
+    path a second time.
+
+    The caller removes the returned directory once it is done with it, on every
+    path including failure — and so does this function, on its OWN failure: a copy
+    error partway through `_copy_private_object_store` (disk full, a transient I/O
+    error) is caught here, the already-created snapshot directory is removed, and
+    the exception is re-raised, so a directory the caller never received a handle to
+    is not left for the caller's own `finally` to miss (reviewer finding, round 3:
+    the caller's cleanup runs only once this function has already returned the
+    directory to it)."""
+    try:
+        root_fd = _open_dir_chain(git_dir, private_dir.relative_to(git_dir))
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        print(f"run_sandbox: import_private_objects refusing {private_dir} ({e}); "
+              f"skipping.", file=sys.stderr)
+        return None
+    try:
+        tmp_root = os.path.realpath(tempfile.gettempdir())
+        snapshot = Path(tempfile.mkdtemp(prefix=PRIVATE_OBJECTS_SNAPSHOT_PREFIX, dir=tmp_root))
+        os.chmod(snapshot, 0o700)
+        try:
+            _copy_private_object_store(root_fd, private_dir, snapshot)
+        except Exception:
+            shutil.rmtree(snapshot, ignore_errors=True)
+            raise
+        return snapshot
+    finally:
+        os.close(root_fd)
+
+
 def import_private_objects(git_dir: Path, private_dir: Path, *, remove: bool = True) -> None:
     """Move a finished run's own objects from `private_dir` into the shared store under
     `git_dir`, through git's own verified transfer — never a file copy — so every caller
@@ -911,42 +1200,137 @@ def import_private_objects(git_dir: Path, private_dir: Path, *, remove: bool = T
     call's own enumeration but BEFORE an unconditional `rmtree` would be destroyed with no
     recovery path. `remove=False` leaves every file in `private_dir` in place — re-imported
     (cheaply: already-present objects are skipped) on the next periodic tick, and physically
-    removed only once by the one `remove=True` call this run's own end makes."""
-    if not private_dir.is_dir():
+    removed only once by the one `remove=True` call this run's own end makes.
+
+    Refuses `private_dir` (one stderr line, never a raise) unless it is exactly one of the
+    paths `private_objects_dir` itself ever builds for `git_dir`
+    (`_private_objects_dir_is_well_formed`) and every component from `git_dir` down to its
+    own root can be opened as a real directory, not a symlink anywhere along the way
+    (`_snapshot_private_objects`'s own `_open_dir_chain` walk). Absent entirely (the common
+    case — no run ever wrote one) is still a silent no-op, exactly as before.
+
+    Never points a git subprocess at `private_dir` itself (security review round 2 of
+    issue_01M8GJ5DC267GQC4EW75NJ948K): round 1's fix checked `private_dir` once — an
+    `lstat` and a `resolve` — and then handed that same path STRING to three later git
+    subprocesses, each one its own fresh, independent lookup a live run (which
+    `import_live_private_objects` deliberately runs this alongside) could win a race
+    against by swapping the entry, or an entry INSIDE it (never checked at all under
+    round 1), for a symlink between the check and git's own open. `_snapshot_private_objects`
+    copies every object this store physically holds into a fresh, dispatcher-owned
+    temporary directory FIRST, reading each one through a file descriptor opened relative
+    to its own parent directory's fd with `O_NOFOLLOW` rather than by a path string a
+    second lookup could have swapped — every git subprocess below reads that snapshot,
+    never `private_dir`, so a swap happening after this function's own copy can change
+    nothing it still reads. Round 3 closes the same gap one level higher: the root open
+    itself used to be a single multi-component `os.open` on the path string, which only
+    `O_NOFOLLOW`-refuses a symlink at the LAST component, leaving a linked worktree's own
+    run-writable intermediate `<name>` directory free to be swapped for a symlink between
+    `_private_objects_dir_is_well_formed`'s string check and that open — `_open_dir_chain`
+    walks every component the same `O_NOFOLLOW`-relative-to-parent way `_copy_private_object_store`
+    already does for what's inside it."""
+    git_dir = Path(git_dir)
+    private_dir = Path(private_dir)
+    if not _private_objects_dir_is_well_formed(git_dir, private_dir):
+        print(f"run_sandbox: import_private_objects refusing {private_dir} (not the exact "
+              f"private-objects path private_objects_dir builds under {git_dir}); "
+              f"skipping.", file=sys.stderr)
         return
-    base_env = {k: v for k, v in os.environ.items()
-               if k not in GIT_OBJECT_REDIRECT_VARS}
-    source_env = {**base_env, "GIT_DIR": str(git_dir), "GIT_OBJECT_DIRECTORY": str(private_dir)}
-    names = subprocess.run(
-        ["git", "cat-file", "--batch-all-objects", "--batch-check=%(objectname)"],
-        env=source_env, capture_output=True, text=True, check=True,
-    ).stdout
-    if names.strip():
-        # A plain existence check against the shared store (its own GIT_DIR, no private
-        # override) — not a trust decision: an object this reports present was ALREADY
-        # verified by a prior index-pack (or was in the shared store to begin with), and
-        # one reported missing is still only packed, never copied, below. This is what
-        # keeps a long-running run's repeated `remove=False` ticks cheap: tick N+1 does
-        # not re-pack what tick N already moved.
-        shared_env = {**base_env, "GIT_DIR": str(git_dir)}
-        checked = subprocess.run(
-            ["git", "cat-file", "--batch-check=%(objectname) %(objecttype)"],
-            input=names, env=shared_env, capture_output=True, text=True, check=True,
+    snapshot = _snapshot_private_objects(git_dir, private_dir)
+    if snapshot is None:
+        return
+    try:
+        base_env = {k: v for k, v in os.environ.items()
+                   if k not in GIT_OBJECT_REDIRECT_VARS}
+        source_env = {**base_env, "GIT_DIR": str(git_dir), "GIT_OBJECT_DIRECTORY": str(snapshot)}
+        names = subprocess.run(
+            ["git", "cat-file", "--batch-all-objects", "--batch-check=%(objectname)"],
+            env=source_env, capture_output=True, text=True, check=True,
         ).stdout
-        missing = [line.split(" ", 1)[0] for line in checked.splitlines()
-                  if line.endswith(" missing")]
-        if missing:
-            pack = subprocess.run(
-                ["git", "pack-objects", "--stdout"],
-                input=("\n".join(missing) + "\n").encode(), env=source_env,
-                capture_output=True, check=True,
+        if names.strip():
+            # A plain existence check against the shared store (its own GIT_DIR, no private
+            # override) — not a trust decision: an object this reports present was ALREADY
+            # verified by a prior index-pack (or was in the shared store to begin with), and
+            # one reported missing is still only packed, never copied, below. This is what
+            # keeps a long-running run's repeated `remove=False` ticks cheap: tick N+1 does
+            # not re-pack what tick N already moved.
+            shared_env = {**base_env, "GIT_DIR": str(git_dir)}
+            checked = subprocess.run(
+                ["git", "cat-file", "--batch-check=%(objectname) %(objecttype)"],
+                input=names, env=shared_env, capture_output=True, text=True, check=True,
             ).stdout
-            subprocess.run(
-                ["git", "index-pack", "--stdin"],
-                input=pack, env={**base_env, "GIT_DIR": str(git_dir)}, capture_output=True, check=True,
-            )
+            missing = [line.split(" ", 1)[0] for line in checked.splitlines()
+                      if line.endswith(" missing")]
+            if missing:
+                pack = subprocess.run(
+                    ["git", "pack-objects", "--stdout"],
+                    input=("\n".join(missing) + "\n").encode(), env=source_env,
+                    capture_output=True, check=True,
+                ).stdout
+                subprocess.run(
+                    ["git", "index-pack", "--stdin"],
+                    input=pack, env={**base_env, "GIT_DIR": str(git_dir)}, capture_output=True,
+                    check=True,
+                )
+    finally:
+        shutil.rmtree(snapshot, ignore_errors=True)
     if remove:
         shutil.rmtree(private_dir, ignore_errors=True)
+
+
+def import_live_private_objects(git_dir: Path) -> None:
+    """`import_private_objects(..., remove=False)` for EVERY live private object store
+    under `git_dir`, not just one caller's own worktree — the fetch-side narrowing of
+    the same window `_stream_transcript`'s periodic tick already narrows for the one
+    run it is dispatching (bin/agentctl, `_LIVE_IMPORT_INTERVAL_S`): a run's branch ref
+    moves the moment it commits, in the SHARED ref store, but the commit itself lands in
+    that run's own private store (`private_objects_dir`) until the next periodic tick or
+    the run's own end catches it up. Any OTHER git process reading `git_dir`'s shared
+    objects in that window — a fetch included — trips on the ref pointing nowhere
+    (`test_a_live_runs_unimported_commit_breaks_fetch_in_any_other_checkout`). Calling
+    this immediately before such a fetch narrows that window for it specifically,
+    rather than waiting out the next periodic tick — it does not close the window: a
+    run can still commit after this call returns and before the fetch it precedes runs.
+
+    Finds every private store the way `private_objects_dir` builds one: directly under
+    `git_dir` (the main checkout's own case) and under each linked worktree's own
+    `<git_dir>/worktrees/<name>` directory. `remove=False` throughout, for the same
+    reason `_stream_transcript`'s own tick uses it — a run whose commit this call is
+    racing may still be writing into its private store, and deleting it out from under
+    that write is the incident `import_private_objects`'s own docstring describes.
+
+    `<name>` comes from a plain `worktrees_dir.iterdir()` — a name only, never
+    resolved or checked against a symlink — but that is safe exactly because nothing
+    here trusts the name as a path to open: each candidate is just a STRING handed to
+    `import_private_objects`, which re-derives `private_dir.relative_to(git_dir)` and
+    walks it component by component with `_open_dir_chain` (`_snapshot_private_objects`),
+    the same `O_NOFOLLOW`-relative-to-parent way regardless of how the candidate was
+    discovered. A `<name>` this call lists that turns out to be a symlink by the time
+    `import_private_objects` opens it is refused there, not followed.
+
+    Never raises: a store this process cannot read or that git rejects (a transient
+    permission error, a store a concurrent `remove=True` end-of-run import is mid-way
+    through deleting) is logged by name and skipped, so one bad store never stops the
+    fetch this precedes, or the import of every other live store."""
+    git_dir = Path(git_dir)
+    candidates = [git_dir / PRIVATE_OBJECTS_DIRNAME]
+    worktrees_dir = git_dir / "worktrees"
+    try:
+        entries = list(worktrees_dir.iterdir()) if worktrees_dir.is_dir() else []
+    except OSError as e:
+        print(f"run_sandbox: import_live_private_objects could not list {worktrees_dir} "
+              f"({e}); only {git_dir}'s own store, if any, will be imported.",
+              file=sys.stderr)
+        entries = []
+    candidates += [entry / PRIVATE_OBJECTS_DIRNAME for entry in entries]
+    for private_dir in candidates:
+        try:
+            import_private_objects(git_dir, private_dir, remove=False)
+        except (OSError, subprocess.CalledProcessError) as e:
+            print(f"run_sandbox: import_live_private_objects could not import "
+                  f"{private_dir} ({e}); continuing with the other stores.",
+                  file=sys.stderr)
+
+
 # Files in a linked worktree's own git directory that git reads as pointers or config. A run
 # that wrote one could point git at a config it wrote, with `core.fsmonitor` or
 # `core.hooksPath`, and git would run that command on the next git command in the worktree.

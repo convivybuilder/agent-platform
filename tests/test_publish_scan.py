@@ -1241,6 +1241,36 @@ def test_commits_new_to_remote_does_not_trust_a_symbolic_ref_under_another_name(
     )
 
 
+def test_refresh_remote_tracking_refs_imports_live_private_objects_first(
+        tmp_path, monkeypatch):
+    """Round 1 (reviewer, blocking; issue_01M8GJ5DC267GQC4EW75NJ948K): this
+    primitive's own fetch shares `wt`'s objects with every other checkout of the
+    same repository, so a live sibling run's own unimported commit can break it
+    the same way it breaks `cmd_publish`'s fetches — `agentctl publish`'s two
+    calls into this function and `bin/push-content-gate`'s own call all share
+    this one primitive rather than each importing at its own call site."""
+    wt = tmp_path / "wt"
+    sp.run(["git", "init", "-q", "-b", "main", str(wt)], check=True)
+    (wt / "f.txt").write_text("root\n")
+    _commit(wt, "root")
+
+    import run_sandbox as RS
+    calls = []
+    git_dir = RS.git_common_dir(wt)
+    monkeypatch.setattr(publish_scan.RS, "git_common_dir", lambda w: git_dir)
+    monkeypatch.setattr(publish_scan.RS, "import_live_private_objects",
+                        lambda gd: calls.append(gd))
+
+    origin = tmp_path / "origin.git"
+    sp.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+    _git(wt, "remote", "add", "origin", str(origin))
+
+    refresh = publish_scan.refresh_remote_tracking_refs(wt, str(origin), "origin")
+
+    assert refresh.returncode == 0, refresh.stderr
+    assert calls == [git_dir]
+
+
 def test_shipwright_checkout_defaults_to_the_sibling_of_the_primary_checkout(
         tmp_path, monkeypatch):
     monkeypatch.delenv(publish_scan.OC.ENV_VAR, raising=False)

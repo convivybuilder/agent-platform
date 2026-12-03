@@ -84,6 +84,17 @@ class _FakeCardLibrary:
         self.checkout_tokens: list[str] = []
         self.release_tokens: list[str] = []
         self.unreachable = False
+        # Simulates the occurrence this file's timeout/connection-error tests
+        # cover (issue_01M8JG6AV9HYS5CYGF3H1TD165): the Library's own
+        # `_do_checkout` can take the epic's lease and THEN the response
+        # never reaches this client. `checkout_exception`, when set, is
+        # raised from `.open()` for a checkout AFTER recording the lease in
+        # `leases` (issue_id -> owner) exactly as a real committed-but-
+        # unanswered checkout would have. `release_responses` lets a test
+        # make the matching release itself fail (a status other than 200).
+        self.checkout_exception: Exception | None = None
+        self.leases: dict[str, str] = {}
+        self.release_responses: dict[str, tuple[int, dict]] = {}
 
     @staticmethod
     def _bearer_token(req) -> str:
@@ -102,6 +113,11 @@ class _FakeCardLibrary:
             payload = json.loads(req.data.decode("utf-8")) if req.data else {}
             self.checkout_log.append({"issue_id": issue_id, **payload})
             self.checkout_tokens.append(self._bearer_token(req))
+            if self.checkout_exception is not None:
+                owner = payload.get("owner")
+                if owner:
+                    self.leases[issue_id] = owner
+                raise self.checkout_exception
             status, body = self.checkout_responses.get(
                 issue_id, (404, {"error": "no such item"}))
             if status != 200:
@@ -114,6 +130,14 @@ class _FakeCardLibrary:
             payload = json.loads(req.data.decode("utf-8")) if req.data else {}
             self.release_log.append({"issue_id": issue_id, **payload})
             self.release_tokens.append(self._bearer_token(req))
+            owner = payload.get("owner")
+            status, body = self.release_responses.get(issue_id, (200, {}))
+            if status != 200:
+                raise urllib.error.HTTPError(
+                    req.full_url, status, "refused", None,
+                    io.BytesIO(json.dumps(body).encode("utf-8")))
+            if self.leases.get(issue_id) == owner:
+                del self.leases[issue_id]
             return _Served(b"{}")
         raise AssertionError(f"unexpected request: {method} {parts.path}")
 
@@ -171,6 +195,41 @@ def test_a_held_item_409_refuses_as_card_refused_with_no_release(agentctl, card_
         agentctl._checkout_and_redeem_card(
             "issue_test", "run-x", repo="agent-platform", agent_name="coder", profile="p")
     assert card_library.release_log == []
+
+
+def test_a_checkout_timeout_releases_the_lease_it_may_have_taken(agentctl, card_library):
+    """issue_01M8JG6AV9HYS5CYGF3H1TD165: the Library can take the epic's
+    lease and then the checkout's own response never reaches this client
+    (`_library_post` raises `_LibraryUnreachable`, a `TimeoutError` here).
+    This run's own lease, under its own run id, must not be left live
+    behind a `card_refused` that never started."""
+    card_library.checkout_exception = TimeoutError("timed out")
+    with pytest.raises(agentctl._CardRefused, match="unreachable"):
+        agentctl._checkout_and_redeem_card(
+            "issue_test", "run-x", repo="agent-platform", agent_name="coder", profile="p")
+    assert card_library.release_log == [{"issue_id": "issue_test", "owner": "run-x"}]
+    assert "issue_test" not in card_library.leases
+
+
+def test_a_checkout_connection_error_releases_the_lease_too(agentctl, card_library):
+    card_library.checkout_exception = ConnectionRefusedError("refused")
+    with pytest.raises(agentctl._CardRefused, match="unreachable"):
+        agentctl._checkout_and_redeem_card(
+            "issue_test", "run-x", repo="agent-platform", agent_name="coder", profile="p")
+    assert card_library.release_log == [{"issue_id": "issue_test", "owner": "run-x"}]
+    assert "issue_test" not in card_library.leases
+
+
+def test_a_release_that_itself_fails_still_names_the_lease_in_the_refusal(
+        agentctl, card_library):
+    card_library.checkout_exception = TimeoutError("timed out")
+    card_library.release_responses["issue_test"] = (500, {"error": "boom"})
+    with pytest.raises(agentctl._CardRefused, match="unreachable") as excinfo:
+        agentctl._checkout_and_redeem_card(
+            "issue_test", "run-x", repo="agent-platform", agent_name="coder", profile="p")
+    assert card_library.release_log == [{"issue_id": "issue_test", "owner": "run-x"}]
+    assert "issue_test" in str(excinfo.value)
+    assert "run-x" in str(excinfo.value)
 
 
 def test_a_ledger_409_raises_LedgerCapRefused_not_CardRefused(agentctl, card_library):

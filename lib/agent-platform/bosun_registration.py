@@ -100,6 +100,7 @@ from cryptography import x509
 from cryptography.x509.oid import ExtendedKeyUsageOID
 
 import bosun_authz as AU
+import bosun_merge_advice as BMA
 import bosun_merge_reconcile as BMR
 import builder_root as BR
 import vault_plane  # noqa: F401 — imported for its urlopen-hardening side effect
@@ -947,6 +948,50 @@ _MERGE_REPORT_REFUSAL_HTTP_STATUS = {
 }
 
 
+# --- the pre-merge advice route (E5·1; POST /merge-advice) -----------------
+# (bosun_merge_advice.py carries the whole business logic; this is the same
+# thin cert-check-then-delegate shape handle_merge_report uses above)
+
+
+def handle_merge_advice(peer_cert_der: bytes | None, body: object) -> "BMA.MergeAdviceOutcome":
+    """Deck's pre-merge advice ask, reaching this mTLS listener through the
+    Individuator's forwarding socket exactly as `/merge-reports` does
+    (`ForwardingAllowlist.swift`'s `.bosun`-destined entry for this route).
+    The advice informs and never gates (deck/decisions/0003): Deck draws
+    `message` and never blocks or retries the press on it.
+
+    The only check made HERE is that a client certificate is present at
+    all — the same minimal gate `handle_merge_report` applies, for the same
+    reason: the TLS handshake itself already refuses any connection whose
+    certificate does not chain to the Library's root (`build_server_ssl_
+    context`'s `CERT_REQUIRED`). This route writes nothing either way, so
+    unlike `handle_registration`/`handle_authorization` there is no session
+    or ceiling to bind the caller to."""
+    if not peer_cert_der:
+        return BMA.MergeAdviceOutcome(
+            ok=False, reason="bad_certificate", message="no client certificate was presented")
+    return BMA.process_merge_advice(body)
+
+
+# HTTP statuses for `/merge-advice`'s outcomes. Every `ok=True` answer is
+# 200 regardless of `reason` (the Deck contract: "HTTP 200 whenever the
+# Keel answered") — this table is consulted only when `ok` is false, the
+# same split `_MERGE_REPORT_REFUSAL_HTTP_STATUS` makes above. `bad_request`/
+# `credential_missing`/`github_unreachable`/`library_unreachable`/
+# `internal_error` carry the same statuses `/merge-reports` gives their
+# counterparts (`malformed_body`/`credential_missing`/`github_unreachable`/
+# `library_unreachable`/`internal_error`), per the Deck contract: "the same
+# vocabulary and HTTP statuses /merge-reports uses".
+_MERGE_ADVICE_REFUSAL_HTTP_STATUS = {
+    "bad_certificate": 401,
+    "bad_request": 400,
+    "credential_missing": 503,
+    "github_unreachable": 503,
+    "library_unreachable": 503,
+    "internal_error": 500,
+}
+
+
 # --- HTTP/TLS plumbing — thin IO glue, not itself the thing under test ----
 
 # HTTP statuses for each refusal reason. 0092/library-protocol pin 401 for
@@ -1016,6 +1061,8 @@ class _RegistrationHandler(http.server.BaseHTTPRequestHandler):
             self._do_authorize()
         elif self.path == "/merge-reports":
             self._do_merge_report()
+        elif self.path == "/merge-advice":
+            self._do_merge_advice()
         else:
             self.send_response(404)
             self.end_headers()
@@ -1067,6 +1114,19 @@ class _RegistrationHandler(http.server.BaseHTTPRequestHandler):
         if outcome.item_id:
             payload["item_id"] = outcome.item_id
         status = 200 if outcome.ok else _MERGE_REPORT_REFUSAL_HTTP_STATUS.get(outcome.reason, 502)
+        _write_json(self, status, payload)
+
+    def _do_merge_advice(self):
+        der = self.connection.getpeercert(binary_form=True)
+        body = self._read_json_body()
+        outcome = handle_merge_advice(der, body)
+        payload: dict = {"ok": outcome.ok, "reason": outcome.reason, "message": outcome.message}
+        if outcome.ok:
+            payload["clear"] = outcome.clear
+            payload["detail"] = outcome.detail
+            _write_json(self, 200, payload)
+            return
+        status = _MERGE_ADVICE_REFUSAL_HTTP_STATUS.get(outcome.reason, 502)
         _write_json(self, status, payload)
 
 

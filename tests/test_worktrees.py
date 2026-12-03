@@ -2757,6 +2757,55 @@ def test_github_fetch_a_failed_mint_fetches_nothing(tmp_path, monkeypatch):
     assert calls == []
 
 
+# --- _github_fetch folds every live run's own private store into the shared one
+# before fetching (issue_01M8GJ5DC267GQC4EW75NJ948K) -----------------------------
+
+
+def test_github_fetch_imports_a_live_runs_private_objects_before_fetching(tmp_path):
+    """A linked worktree's "run" committed with GIT_OBJECT_DIRECTORY at its own
+    private store and never imported — the branch ref, in the shared ref store
+    `primary` reads, points at a commit no plain git call can resolve yet
+    (knowledge#793's own window, reproduced directly in
+    test_run_sandbox.test_a_live_runs_unimported_commit_breaks_fetch_in_any_other_checkout).
+    `_github_fetch` must fold that store in BEFORE fetching, so the fetch — which
+    `origin` here (a non-github bare repo) runs as a plain `git fetch` — succeeds
+    instead of dying on "bad object", and the commit is readable from the shared
+    store with no override afterward."""
+    import run_sandbox as RS
+
+    origin = tmp_path / "origin.git"
+    _sp.run(["git", "init", "-q", "--bare", "-b", "trunk", str(origin)], check=True)
+    primary = tmp_path / "primary"
+    _sp.run(["git", "init", "-q", "-b", "trunk", str(primary)], check=True)
+
+    def g(*a, cwd=primary, env=None, check=True):
+        return _sp.run(
+            ["git", "-C", str(cwd), "-c", "user.email=t@t", "-c", "user.name=t", *a],
+            capture_output=True, text=True, env=env, check=check)
+
+    g("commit", "-q", "--allow-empty", "-m", "base")
+    g("remote", "add", "origin", str(origin))
+    g("push", "-q", "origin", "trunk")
+
+    g("worktree", "add", "-q", "-b", "agent/foo", str(tmp_path / "wt"))
+    wt = tmp_path / "wt"
+    git_dir = RS.git_common_dir(wt)
+    private_dir = RS.run_private_objects_dir(wt, git_dir)
+    private_dir.mkdir()
+    env = {**_os.environ, "GIT_OBJECT_DIRECTORY": str(private_dir),
+          "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(git_dir / "objects")}
+    g("commit", "-q", "--allow-empty", "-m", "private, unimported", cwd=wt, env=env)
+    new_head = g("rev-parse", "HEAD", cwd=wt).stdout.strip()
+
+    cp = W._github_fetch(primary, "origin", check=False)
+    assert cp.returncode == 0, cp.stderr
+
+    shared = g("cat-file", "-e", f"{new_head}^{{commit}}", check=False)
+    assert shared.returncode == 0, "the run's commit must be readable from the shared store"
+    # remove=False: a live run could still write into its own store.
+    assert private_dir.exists()
+
+
 # --- dispatchability (ARCH-392) -----------------------------------------------
 # `review-post` refuses a run-id-less APPROVE on a dispatchable repo, so a wrong
 # answer here is a security-relevant control failing open (a discarded stamp the

@@ -18,8 +18,8 @@ Metrics (per 7/30/90-day window, per bucket + a grand total):
 
 Sources, by what each repo has:
   • local git clone → commits, net LOC, reverts (all cloned repos).
-  • GitHub (gh)     → PRs merged + features (best-effort; skipped if the repo doesn't
-                      resolve, e.g. the local-only *-commercial sites).
+  • GitHub (gh)     → PRs merged + features (best-effort; a failed query carries the
+                      last-known-good value forward rather than writing a false 0).
   • A project whose home directory isn't flat under <root>/ (several projects
     today are cloned a level down under a shared umbrella directory) resolves
     through the registry's own home_dir rather than a name list here — see
@@ -31,8 +31,8 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -45,9 +45,9 @@ import python_floor  # noqa: E402
 python_floor.ensure_floor("velocity-report", __file__)
 
 class FetchError(Exception):
-    """A GitHub fetch failed after retries — distinct from 'the repo has no GitHub
-    remote.' The caller carries forward the last-known-good value instead of writing
-    a false zero, so a transient gh blip never pollutes the metrics or the history."""
+    """A GitHub fetch failed after retries. The caller carries forward the
+    last-known-good value instead of writing a false zero, so a transient gh
+    blip never pollutes the metrics or the history."""
 
 import builder_root as BR  # noqa: E402
 import operator_config  # noqa: E402
@@ -62,7 +62,22 @@ OUT_PATH = RUNS_ROOT / "velocity" / "velocity.json"
 HISTORY_PATH = RUNS_ROOT / "velocity" / "velocity-history.jsonl"
 BASELINE_PATH = RUNS_ROOT / "velocity" / "velocity-baseline.json"
 SCORECARD_DIR = RUNS_ROOT / "scorecard"
+# velocity-report's OWN clones of every GitHub bucket repo, counted from in
+# place of a crew's working checkout (issue_01M8KSK3ZGYVXJR0ZKKNF90D8C) — a
+# crew's checkout can be shallow, or shared and off-limits to fetch into
+# (<root>/knowledge serves the knowledge index; a fetch that moves its refs
+# can break the index sync). `ensure_mirror` is the only writer here.
+MIRRORS_ROOT = RUNS_ROOT / "velocity" / "mirrors"
 WINDOWS = (7, 30, 90)
+
+# The sibling agentctl, falling back to the deployed one — same shape
+# bin/changelog-drain and bin/dependabot-review already use: `~/.local/bin`
+# symlinks into whichever branch this checkout is on (platform/decisions/
+# 0059 rule 5), which a deploy-pinned copy of this script must not reach
+# back into.
+_SIBLING_AGENTCTL = Path(__file__).resolve().parent / "agentctl"
+AGENTCTL = (_SIBLING_AGENTCTL if _SIBLING_AGENTCTL.is_file()
+           else Path.home() / ".local" / "bin" / "agentctl")
 
 # bucket → repos, read live from the install registry (`projects.velocity_buckets()`)
 # rather than hand-maintained here — every non-private unit's own `display` and
@@ -230,32 +245,19 @@ def repo_path(repo: str) -> Path:
     return resolved
 
 
+def mirror_path(repo: str) -> Path:
+    """Where velocity-report keeps its OWN full, non-shallow clone of a
+    GitHub bucket repo — created and kept current by `ensure_mirror`, never
+    a crew's working checkout. Shares `repo_path`'s own name validation:
+    every `BUCKETS` entry traces back to a registry write, not reviewed
+    source (security-reviewer, PR #987)."""
+    if not _safe_bare_repo(repo):
+        raise ValueError(f"{repo!r} is not a bare repo name")
+    return MIRRORS_ROOT / f"{repo}.git"
+
+
 def gh_full(repo: str) -> str:
     return f"{GH_OWNER.get(repo, 'convivy')}/{repo}"
-
-
-# A GitHub remote URL in the HTTPS, `ssh://git@` or `git@host:` form,
-# capturing its `owner/repo` — the same shape `worktrees._GITHUB_REMOTE_RE`
-# and `main_suite._GITHUB_REMOTE_RE` recognize, copied rather than imported
-# (this is a script, not an importable module).
-_GITHUB_REMOTE_RE = re.compile(
-    r"^(?:https://|ssh://git@|git@)github\.com[:/](?P<slug>[^/]+/[^/]+?)(?:\.git)?/?$",
-    re.IGNORECASE)
-
-
-def _origin_github_slug(repo: str) -> str | None:
-    """`owner/repo` for `repo`'s own cloned `origin` remote, parsed straight off
-    that URL — never through the registry's `gh_full`/`GH_OWNER`, which a fetch
-    has no business needing just to name the repo its own clone is already
-    pointed at (E10 S10a revise round 2). `None` when there is no local clone,
-    no `origin` remote, or a remote `_GITHUB_REMOTE_RE` does not match — the
-    caller falls back to `gh_full` in that case, the one case this cannot cover:
-    a repo with no local clone at all has no checkout URL to parse."""
-    url = (_git(repo, ["remote", "get-url", "origin"]) or "").strip()
-    if not url:
-        return None
-    m = _GITHUB_REMOTE_RE.match(url)
-    return m.group("slug") if m else None
 
 
 def _git(repo: str, args: list[str], *, env: dict | None = None) -> str | None:
@@ -270,49 +272,99 @@ def _git(repo: str, args: list[str], *, env: dict | None = None) -> str | None:
     return r.stdout if r.returncode == 0 else None
 
 
-def git_fetch(repo: str) -> None:
-    """Refresh origin/* so commit/LOC counts reflect the pushed branch, not a
-    possibly-stale local clone (best-effort; offline/no-remote repos just skip).
+class MirrorError(Exception):
+    """`ensure_mirror` could not create or refresh a GitHub bucket repo's
+    owned mirror. Distinct from a plain git failure the caller might retry
+    silently: the caller marks the repo degraded instead of falling back to
+    the crew's working checkout or skipping it."""
 
-    Authenticates with a minted convivy-bosun read token when the repo is on
-    GitHub (E10 S10a, platform/specs/github-credential-seam) — the same
-    `GA.run_git_config_pairs` pairs `cmd_git` (`bin/agentctl`) and
-    `dispatch_env`'s own seventh gap already build, never this process's own
-    ambient ssh key or `gh` login. A failed mint fetches nothing — as best-
-    effort as any other fetch failure here, but named on stderr rather than
-    silently skipped.
 
-    The slug is `_origin_github_slug`'s own parse of this clone's `origin`
-    remote, falling back to `gh_full`/`GH_OWNER` (the registry) only for a
-    repo with no local clone at all — there is no checkout URL to parse in
-    that case, and `_git` below is a no-op for it regardless (round 2)."""
-    if not _is_on_github(repo):
-        _git(repo, ["fetch", "--quiet", "origin"])
-        return
-    slug = _origin_github_slug(repo) or gh_full(repo)
+def ensure_mirror(repo: str) -> None:
+    """Create (first use) or fetch (every call after) velocity-report's own
+    `--mirror` clone of a GitHub bucket repo at `mirror_path(repo)`, through
+    `agentctl git -R <owner/repo>` — the install's own GitHub App token,
+    minted and applied inside that subprocess, never by this process. Run
+    from inside the mirror's own directory (the destination's parent for the
+    first clone, since it does not exist yet): `agentctl git -R` takes no
+    `-C` of its own — its git args are `argparse.REMAINDER` right after `-R`,
+    so a `-C` there is parsed as agentctl's own option and refused before any
+    mint (bin/agent-platform-autopull's `fetch_shipwright`) — hence `cwd`
+    rather than `-C`.
+
+    `--mirror`, not `--bare`: a plain `--bare` clone configures no `origin`
+    remote fetch refspec at all (git-clone(1)), so a later plain `fetch`
+    would have nothing to fetch. A mirror clone's remote carries
+    `+refs/*:refs/*`, so `main_ref` reads this clone's `refs/heads/main`
+    directly — the namespace a mirror clone populates, never
+    `refs/remotes/origin/main`.
+
+    The slug is `gh_full(repo)` — the registry's own `GH_OWNER` table —
+    NEVER a parse of the crew checkout's own `origin` remote: that remote is
+    a crew-writable value (any session in the crew can rewrite it), and the
+    convivy-bosun App this mints through can read every repository in the
+    org, so a rewritten remote would make this function clone whatever
+    repository the crew checkout currently points at into the mirrors
+    directory (security review).
+
+    Raises `MirrorError` naming what failed; never touches `repo_path(repo)`,
+    the crew's own working checkout, which this function never reads either."""
+    slug = gh_full(repo)
+    mp = mirror_path(repo)
+    if (mp / "HEAD").exists():
+        verb, argv, cwd = "fetch", [str(AGENTCTL), "git", "-R", slug,
+                                    "fetch", "--quiet"], mp
+    else:
+        verb = "clone"
+        mp.parent.mkdir(parents=True, exist_ok=True)
+        argv = [str(AGENTCTL), "git", "-R", slug, "clone", "--mirror", "--quiet",
+                f"git@github.com:{slug}.git", str(mp)]
+        cwd = mp.parent
     try:
-        app = GA.installed_app()
-        with GA.mint_token(slug, "read", key_path=app.key_path, app_id=app.app_id) as token:
-            env = GA.strip_git_trace_env(dict(os.environ))
-            pairs = GA.run_git_config_pairs(token, slug)
-            start = int(env.get("GIT_CONFIG_COUNT") or 0)
-            for offset, (key, value) in enumerate(pairs):
-                env[f"GIT_CONFIG_KEY_{start + offset}"] = key
-                env[f"GIT_CONFIG_VALUE_{start + offset}"] = value
-            env["GIT_CONFIG_COUNT"] = str(start + len(pairs))
-            _git(repo, ["fetch", "--quiet", "origin"], env=env)
-    except GA.Unreadable as e:
-        print(f"velocity-report: cannot mint a read-only GitHub token for {slug} "
-              f"({e}); skipping fetch", file=sys.stderr)
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=300, cwd=str(cwd))
+    except (OSError, subprocess.SubprocessError) as e:
+        if verb == "clone":
+            # git refuses to clone into a destination that already exists and is
+            # non-empty but not a complete repo (git-clone(1)) — a half-written
+            # directory from this failed attempt would otherwise wedge every
+            # later run into this same failure forever. A clone that raised
+            # (e.g. TimeoutExpired, a subclass of SubprocessError) can have
+            # already created that destination, exactly like a nonzero exit.
+            shutil.rmtree(mp, ignore_errors=True)
+        raise MirrorError(f"{verb} of {slug}'s mirror failed to run ({e})") from e
+    if r.returncode != 0:
+        if verb == "clone":
+            shutil.rmtree(mp, ignore_errors=True)
+        raise MirrorError(
+            f"{verb} of {slug}'s mirror failed: {(r.stderr or r.stdout).strip()}")
+
+
+def git_fetch(repo: str) -> str | None:
+    """Refresh the source this run counts `repo` from, so commit/LOC counts
+    reflect the pushed branch rather than a possibly-stale clone: always
+    `ensure_mirror` — velocity-report's own clone, never the crew's working
+    checkout (issue_01M8KSK3ZGYVXJR0ZKKNF90D8C).
+
+    Returns None on success, or a reason naming why the mirror could not be
+    created or refreshed, for the caller to record as degraded and report
+    (`main()`'s own aggregate warning, mirroring how a shallow clone is
+    reported)."""
+    try:
+        ensure_mirror(repo)
+    except MirrorError as e:
+        return str(e)
+    return None
 
 
 def main_ref(repo: str) -> str:
-    """Count against origin/main when the clone tracks a remote (authoritative,
-    post-fetch), else the local main/HEAD."""
-    # Counts run against the sha the exact remote-tracking ref holds. `show-ref
-    # --verify` applies none of git's search rules, so a tag named `origin/main`, or
-    # one standing in for the ref after `fetch --prune` removed it, is never counted.
-    sha = (_git(repo, ["show-ref", "--verify", "--hash", "refs/remotes/origin/main"]) or "").strip()
+    """Count against the mirror's own `main`, authoritative post-fetch.
+
+    Reads `counting_path(repo)` — always velocity-report's own mirror — whose
+    `refs/heads/main` (a `--mirror` clone has no `refs/remotes/origin/*` of
+    its own) is the ref read for every repo."""
+    # Counts run against the sha the exact ref holds. `show-ref --verify` applies
+    # none of git's search rules, so a tag named `origin/main`, or one standing in
+    # for the ref after `fetch --prune` removed it, is never counted.
+    sha = (_git_counted(repo, ["show-ref", "--verify", "--hash", "refs/heads/main"]) or "").strip()
     return sha if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha) else "HEAD"
 
 
@@ -332,9 +384,11 @@ def is_shallow(repo: str) -> bool:
     under-counted while net LOC inside any window containing that date was
     over-counted.
 
-    A missing or non-git path is not shallow — `_git` returns None and the repo
-    contributes nothing to the counts either way."""
-    return (_git(repo, ["rev-parse", "--is-shallow-repository"]) or "").strip() == "true"
+    Reads `counting_path(repo)`, like `main_ref` above, so this reports on
+    velocity-report's own mirror rather than the crew's checkout. A missing
+    or non-git path is not shallow — `_git_counted` returns None and the
+    repo contributes nothing to the counts either way."""
+    return (_git_counted(repo, ["rev-parse", "--is-shallow-repository"]) or "").strip() == "true"
 
 
 def shallow_repos() -> list[str]:
@@ -368,42 +422,56 @@ def _gh_json(args: list[str], env: dict, tries: int = 3):
     return None
 
 
-def _is_on_github(repo: str) -> bool:
-    """Whether the repo resolves on GitHub — the authoritative, offline no-GitHub
-    signal, kept separate from 'the query failed.' A cloned repo is on GitHub iff its
-    origin remote is github.com (so the local-only *-commercial sites read false); a
-    repo not cloned locally (gh-only by design) is assumed on GitHub, so a failed
-    query for it is treated as a transient error to carry forward, not a false 'no
-    remote' that would zero its count."""
-    p = repo_path(repo)
-    if not (p / ".git").exists():
-        return True
-    url = (_git(repo, ["remote", "get-url", "origin"]) or "").strip()
-    # Match github.com only as the URL host — scp form (git@github.com:owner/repo),
-    # url form (https://github.com/…, ssh://git@github.com/…), or the gh alias
-    # (github:owner/repo). Anchoring to a host boundary avoids a false positive on a
-    # look-alike host like github.com.evil.example (security review, PR #94).
-    return bool(re.search(r"(^|@|//)github\.com[:/]", url)) or url.startswith("github:")
+def counting_path(repo: str) -> Path:
+    """Where this run reads `repo`'s history from for every count `main_ref`,
+    `is_shallow`, `git_metrics` and `commits_total` take: velocity-report's
+    own owned mirror (`mirror_path`), never a crew's working checkout
+    (`repo_path`) — which may be shallow, or shared and off-limits to fetch
+    into (issue_01M8KSK3ZGYVXJR0ZKKNF90D8C)."""
+    return mirror_path(repo)
+
+
+def _is_repo_dir(p: Path) -> bool:
+    """True for either shape `counting_path` can resolve to: a normal
+    checkout's `.git` subdirectory, or a bare/mirror clone's own `HEAD`."""
+    return (p / ".git").exists() or (p / "HEAD").exists()
+
+
+def _git_counted(repo: str, args: list[str]) -> str | None:
+    """Like `_git`, but reads from `counting_path(repo)` rather than
+    `repo_path(repo)` — the one substitution every counted git read in this
+    file (`main_ref`, `is_shallow`, `git_metrics`, `commits_total`) makes, so
+    a GitHub repo is counted from velocity-report's own mirror throughout."""
+    p = counting_path(repo)
+    if not _is_repo_dir(p):
+        return None
+    try:
+        r = subprocess.run(["git", "-C", str(p), *args],
+                           capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout if r.returncode == 0 else None
 
 
 # --- per-repo harvest (IO) --------------------------------------------------
 
 def git_metrics(repo: str, since_iso: str, until_iso: str | None = None) -> dict:
-    """commits, net LOC, and revert count from the local clone (or zeros/None).
+    """commits, net LOC, and revert count from `counting_path(repo)` —
+    velocity-report's own mirror (zeros/None when it has no clone yet).
 
     `until_iso` upper-bounds the window (for as-of history reconstruction); omit it for
     the live 'since now' harvest."""
     out = {"commits": 0, "loc_added": 0, "loc_removed": 0, "reverts": 0,
-           "has_local": (repo_path(repo) / ".git").exists()}
+           "has_local": _is_repo_dir(counting_path(repo))}
     if not out["has_local"]:
         return out
     ref = main_ref(repo)
     rng = [f"--since={since_iso}"] + ([f"--until={until_iso}"] if until_iso else [])
 
-    n = _git(repo, ["rev-list", "--count", *rng, ref])
+    n = _git_counted(repo, ["rev-list", "--count", *rng, ref])
     out["commits"] = int(n.strip()) if n and n.strip().isdigit() else 0
 
-    subjects = _git(repo, ["log", *rng, "--pretty=format:%s", ref])
+    subjects = _git_counted(repo, ["log", *rng, "--pretty=format:%s", ref])
     if subjects:
         out["reverts"] = sum(1 for ln in subjects.splitlines() if _REVERT_RE.search(ln))
 
@@ -465,9 +533,9 @@ def git_metrics(repo: str, since_iso: str, until_iso: str | None = None) -> dict
     # commit count counts merges rather than commits, which is a different measure
     # of activity than the one the dashboard asks for, and no ruling asked to
     # change it. Only the LOC arithmetic was wrong.
-    numstat = _git(repo, ["log", *rng, "--first-parent", "--numstat",
-                          "--pretty=tformat:", ref, "--", ".",
-                          *[f":(exclude){p}" for p in LOC_EXCLUDES]])
+    numstat = _git_counted(repo, ["log", *rng, "--first-parent", "--numstat",
+                                  "--pretty=tformat:", ref, "--", ".",
+                                  *[f":(exclude){p}" for p in LOC_EXCLUDES]])
     if numstat:
         add = rem = 0
         for ln in numstat.splitlines():
@@ -478,18 +546,14 @@ def git_metrics(repo: str, since_iso: str, until_iso: str | None = None) -> dict
     return out
 
 
-def gh_pr_metrics(repo: str, since_date: str, until_date: str | None = None) -> dict | None:
+def gh_pr_metrics(repo: str, since_date: str, until_date: str | None = None) -> dict:
     """merged-PR count + feat-typed (features shipped) in the window, via gh.
 
-    Returns None when the repo genuinely has no GitHub remote (the local-only
-    *-commercial sites), which the caller records as no_gh. Raises FetchError when the
-    repo IS on GitHub but the query failed after retries — the caller then carries the
-    last-known-good value forward rather than writing a false 0 (the bug that once
+    Raises FetchError when the query failed after retries — the caller then carries
+    the last-known-good value forward rather than writing a false 0 (the bug that once
     showed a bucket 0 merged in the 30-day window while 7d/90d were fine). `until_date`
     upper-bounds the merged range for as-of history reconstruction; omit it for the
     live window."""
-    if not _is_on_github(repo):
-        return None
     try:
         with GA.read_token_env(gh_full(repo)) as env:
             search = f"merged:{since_date}..{until_date}" if until_date else f"merged:>={since_date}"
@@ -527,18 +591,15 @@ def loc_now(repo: str) -> int:
 
 
 def commits_total(repo: str) -> int:
-    n = _git(repo, ["rev-list", "--count", main_ref(repo)])
+    n = _git_counted(repo, ["rev-list", "--count", main_ref(repo)])
     return int(n.strip()) if n and n.strip().isdigit() else 0
 
 
-def prs_total(repo: str) -> int | None:
+def prs_total(repo: str) -> int:
     """All-time merged-PR count via GraphQL totalCount (one cheap call).
 
-    None when the repo has no GitHub remote; raises FetchError when it's on GitHub but
-    the query failed after retries, so the caller carries forward instead of flipping
-    the repo to no_gh / 0 on a transient blip."""
-    if not _is_on_github(repo):
-        return None
+    Raises FetchError when the query failed after retries, so the caller carries
+    forward instead of writing a false 0 on a transient blip."""
     owner, _, name = gh_full(repo).partition("/")
     q = ('{repository(owner:"%s",name:"%s"){pullRequests(states:MERGED){totalCount}}}'
          % (owner, name))
@@ -576,17 +637,16 @@ def build_alltime(prev: dict | None = None) -> dict:
             loc, commits = loc_now(repo), commits_total(repo)
             stale = False
             try:
-                prs = prs_total(repo)          # None = no GitHub remote, int = ok
-                no_gh = prs is None
+                prs = prs_total(repo)
             except FetchError:
-                # On GitHub but the fetch failed — carry the last-known-good total
-                # forward instead of flipping the repo to no_gh / 0.
+                # The fetch failed — carry the last-known-good total forward
+                # instead of writing a false 0.
                 prs = _prev_alltime_repo(prev, bucket, repo).get("prs_total")
-                no_gh, stale = False, True
+                stale = True
             rows.append({"repo": repo, "loc_now": loc, "commits_total": commits,
                          "prs_total": prs or 0,
-                         "no_local": not (repo_path(repo) / ".git").exists(),
-                         "no_gh": no_gh, "pr_stale": stale})
+                         "no_local": not _is_repo_dir(counting_path(repo)),
+                         "pr_stale": stale})
             bt["loc_now"] += loc
             bt["commits_total"] += commits
             bt["prs_total"] += prs or 0
@@ -657,12 +717,17 @@ def adrs_minted(since_iso: str, until_iso: str | None = None) -> dict[str, int]:
     checkout count as minted history. That checkout is the one every agent on this
     machine reads, branch work in it is a known hazard with a written rescue
     procedure, and this number lands on Orient's /velocity page with nothing
-    marking it degraded."""
-    added = _git("knowledge", ["log", main_ref("knowledge"), f"--since={since_iso}",
-                               *([f"--until={until_iso}"] if until_iso else []),
-                               "--diff-filter=A",
-                               "--name-only", "--pretty=format:", "--",
-                               "projects/*/decisions/*.md"])
+    marking it degraded.
+
+    READS `_git_counted`, not `_git` — `main_ref("knowledge")` can name a commit
+    that only exists in velocity-report's own mirror (`counting_path`), so a
+    `git log` against the crew checkout for that sha fails outright, reading as
+    zero ADRs with nothing marking it degraded."""
+    added = _git_counted("knowledge", ["log", main_ref("knowledge"), f"--since={since_iso}",
+                                       *([f"--until={until_iso}"] if until_iso else []),
+                                       "--diff-filter=A",
+                                       "--name-only", "--pretty=format:", "--",
+                                       "projects/*/decisions/*.md"])
     out: dict[str, int] = {}
     if not added:
         return out
@@ -685,11 +750,16 @@ def arch_entries(since_iso: str, until_iso: str | None = None) -> int:
 
     COUNTS AGAINST `main_ref`, for the same reason as `adrs_minted` above:
     <root>/substrate is a working checkout committed in directly, and this
-    `git log` followed its HEAD until 2026-09-07."""
-    diff = _git("substrate", ["log", main_ref("substrate"), f"--since={since_iso}",
-                              *([f"--until={until_iso}"] if until_iso else []),
-                              "-p", "--unified=0",
-                              "--pretty=format:", "--", "decisions.md"])
+    `git log` followed its HEAD until 2026-09-07.
+
+    READS `_git_counted`, not `_git` — the same reason `adrs_minted` does: a
+    `main_ref("substrate")` sha from velocity-report's own mirror can be
+    unresolvable against the crew checkout, which would silently read zero
+    ARCH entries rather than fail loudly."""
+    diff = _git_counted("substrate", ["log", main_ref("substrate"), f"--since={since_iso}",
+                                      *([f"--until={until_iso}"] if until_iso else []),
+                                      "-p", "--unified=0",
+                                      "--pretty=format:", "--", "decisions.md"])
     if not diff:
         return 0
     ids = set()
@@ -707,7 +777,7 @@ def _blank_metrics() -> dict:
     return {"commits": 0, "prs_merged": 0, "features": 0, "loc_added": 0,
             "loc_removed": 0, "reverts": 0, "adrs": 0, "arch": 0,
             "ci_runs": 0, "ci_first_pass": 0, "scored": 0, "survived": 0,
-            "no_gh_repos": [], "no_local_repos": []}
+            "no_local_repos": []}
 
 
 def _add(dst: dict, src: dict) -> None:
@@ -753,8 +823,8 @@ def _norm_rate(rate: float, baseline_rate: float) -> float | None:
 
     A bucket with a real baseline that fell to zero this window scores 0 (a genuine
     stall). But with no frozen baseline *and* no activity there's no basis to score, so
-    this returns None (the component drops out) rather than a misleading 0 — that's the
-    local-only bucket with no GitHub PRs to measure, not a slow one."""
+    this returns None (the component drops out) rather than a misleading 0 — that's a
+    freshly added bucket with no PR history yet to measure, not a slow one."""
     if baseline_rate > 0:
         return max(0.0, min(100.0, 50.0 * rate / baseline_rate))
     return 50.0 if rate > 0 else None
@@ -968,10 +1038,7 @@ def build_window(days: int, now: datetime, prev: dict | None = None,
             except FetchError:
                 pr_error = True          # carried forward below, not written as 0
             else:
-                if pr is None:
-                    bm["no_gh_repos"].append(repo)
-                else:
-                    _add(bm, pr)
+                _add(bm, pr)
             q = pr_quality.get(repo)
             if q:
                 _add(bm, q)
@@ -1033,8 +1100,14 @@ def _load_previous(path: Path) -> dict:
         return {}
 
 
-def build(now: datetime, prev: dict | None = None, baseline: dict | None = None) -> dict:
+def build(now: datetime, prev: dict | None = None, baseline: dict | None = None,
+         mirror_errors: dict[str, str] | None = None) -> dict:
+    """`mirror_errors` is this run's `{repo: reason}` for a GitHub repo whose owned
+    mirror (`ensure_mirror`) could not be created or refreshed — `main()`'s own
+    `--fetch` pass collects it; a caller computing without fetching (the default)
+    passes none, matching an unmeasured/not-yet-fetched repo rather than a failed one."""
     prev = prev or {}
+    mirror_errors = mirror_errors or {}
     windows = {str(d): build_window(d, now, prev) for d in WINDOWS}
     attach_index(windows, baseline)
     # `degraded` is always present and always the same shape, so a consumer reads
@@ -1049,6 +1122,9 @@ def build(now: datetime, prev: dict | None = None, baseline: dict | None = None)
             "shallow_repos": shallow,
             "shallow_buckets": sorted(b for b, repos in BUCKETS.items()
                                       if any(r in shallow for r in repos)),
+            "mirror_errors": dict(sorted(mirror_errors.items())),
+            "mirror_error_buckets": sorted(b for b, repos in BUCKETS.items()
+                                          if any(r in mirror_errors for r in repos)),
         },
         "windows": windows,
         "alltime": build_alltime(prev),
@@ -1067,17 +1143,20 @@ def main(argv=None) -> int:
     p.add_argument("--print", action="store_true", help="print a terminal summary too")
     p.add_argument("--no-write", action="store_true", help="compute but don't write the JSON")
     p.add_argument("--fetch", action="store_true",
-                   help="git fetch each clone first so counts reflect origin/main (the daily job uses this)")
+                   help="refresh each repo's owned mirror first so counts reflect main (the daily job uses this)")
     p.add_argument("--rebaseline", action="store_true",
                    help="re-freeze the velocity-index baseline from the current 90-day window")
     p.add_argument("--backfill", type=int, metavar="WEEKS", default=0,
                    help="reconstruct up to WEEKS past weekly index history points (run once to seed the trend)")
     args = p.parse_args(argv)
 
+    mirror_errors: dict[str, str] = {}
     if args.fetch:
         for repos in BUCKETS.values():
             for repo in repos:
-                git_fetch(repo)
+                err = git_fetch(repo)
+                if err:
+                    mirror_errors[repo] = err
 
     now = datetime.now(timezone.utc)
     out = Path(args.out)
@@ -1101,7 +1180,7 @@ def main(argv=None) -> int:
         print(f"froze velocity baseline ({baseline['created']}, {baseline['window_days']}d window)",
               file=sys.stderr)
 
-    data = build(now, _load_previous(out), baseline)
+    data = build(now, _load_previous(out), baseline, mirror_errors)
 
     # Say it on stderr as well as in the JSON. The field serves a renderer; this
     # serves whoever runs the report by hand and would otherwise read truncated
@@ -1109,16 +1188,22 @@ def main(argv=None) -> int:
     # checkout went unnoticed from 2026-08-23 to 2026-09-06.
     deg = data["degraded"]
     if deg["shallow_repos"]:
+        # The remedy is against velocity-report's OWN mirror, never the
+        # crew's working checkout `repo_path` resolves to.
         remedies = ", ".join(
-            f"cd {repo_path(r)} && agentctl git -R {_origin_github_slug(r) or gh_full(r)} "
-            f"fetch --unshallow" if _is_on_github(r)
-            else f"git -C {repo_path(r)} fetch --unshallow"
+            f"cd {mirror_path(r)} && agentctl git -R {gh_full(r)} fetch --unshallow"
             for r in deg["shallow_repos"])
         print(f"WARNING: shallow clone(s) {', '.join(deg['shallow_repos'])} — history is "
               f"truncated at the graft, so commit counts under-report and net LOC "
               f"over-reports inside any window holding the graft date. Affected bucket(s): "
               f"{', '.join(deg['shallow_buckets'])}. Repair with: {remedies}.",
               file=sys.stderr)
+    if deg["mirror_errors"]:
+        named = ", ".join(f"{r} ({why})" for r, why in deg["mirror_errors"].items())
+        print(f"WARNING: could not create or refresh the owned mirror for "
+              f"{named} — counted as degraded rather than falling back to the "
+              f"crew's working checkout. Affected bucket(s): "
+              f"{', '.join(deg['mirror_error_buckets'])}.", file=sys.stderr)
 
     if not args.no_write:
         out.parent.mkdir(parents=True, exist_ok=True)

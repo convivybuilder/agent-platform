@@ -67,6 +67,10 @@ else
 fi
 TS="${TAILSCALE_WATCHDOG_CLI:-$DEFAULT_TS}"
 STATE="${TAILSCALE_WATCHDOG_STATE:-$HOME/.local/state/tailscale-watchdog}"
+# The console's HID idle time comes from ioreg, overridable so a test can drive
+# the Safari block's "is somebody at the keyboard" branch without a console of
+# its own, the same reason TS and STATE are overridable.
+IOREG="${TAILSCALE_WATCHDOG_IOREG:-/usr/sbin/ioreg}"
 LOG=$STATE/watchdog.log
 FAILS=$STATE/consecutive-failures
 LAST=$STATE/last-action
@@ -80,6 +84,7 @@ COOLDOWN=600          # seconds between recovery attempts
 HEALTH_TIMEOUT=20     # seconds any single health probe may take
 UP_TIMEOUT=60         # outer bound on `tailscale up`, over the CLI's own 30s
 LOCK_STALE=600        # seconds after which a held lock is assumed abandoned
+CONSOLE_IDLE_LIMIT=600  # console idle, in seconds, under which Safari is left alone
 
 mkdir -p "$STATE" 2>/dev/null
 
@@ -245,22 +250,42 @@ sys.exit(0 if ok else 1)
 PY
 }
 
-# --- Safari has no business on a machine with no monitor -------------------------
+# --- Safari is not welcome on an unattended machine ------------------------------
 #
 # Claude Code's OAuth flow calls its openBrowser path, macOS had no http handler
 # set, and the fallback is Safari. One launch on 2026-07-17 became 29 processes
-# holding 5.7GB of compressed memory by 2026-08-13 — which exhausted swap and got
+# holding 5.7GB of compressed memory by 2026-08-13, which exhausted swap and got
 # tmux shells SIGKILLed. The default handler is now a stub that logs the URL, so
-# this should never fire; it fires anyway, because "should never" is what the
-# last three months of this machine were made of.
+# an unattended Safari should never appear. On 2026-11-28 at 15:41:37 MST this
+# block killed a Safari the operator had opened at the console, under them. A
+# running Safari looks identical in the process list either way, so the
+# console's HID idle time decides. Below CONSOLE_IDLE_LIMIT somebody may
+# be at the keyboard, and Safari is left alone with one log line carrying the
+# idle seconds. When ioreg is missing, fails, or prints no parseable
+# HIDIdleTime, there is no evidence of a person and it kills, because the
+# unattended runaway is the failure this block exists to prevent.
 if /usr/bin/pgrep -f "Safari.app/Contents/MacOS/Safari$" >/dev/null 2>&1; then
-    n=$(/usr/bin/pgrep -cf "com.apple.WebKit" 2>/dev/null || echo "?")
-    log "SAFARI RUNNING on a headless box (${n} WebKit procs) — killing it"
-    /usr/bin/killall -TERM Safari 2>/dev/null
-    sleep 5
-    /usr/bin/pgrep -f "Safari.app/Contents/MacOS/Safari$" >/dev/null 2>&1 && \
-        /usr/bin/killall -9 Safari 2>/dev/null
-    log "  -> Safari stopped; check ~/.local/state/headless-browser/urls.log for what asked for a browser"
+    # HIDIdleTime is nanoseconds and ioreg can print more than one; the first
+    # is the console's. Divided to seconds before the comparison, because a
+    # nanosecond counter runs to 19 digits and shell arithmetic is 64-bit.
+    _idle_ns=$("$IOREG" -c IOHIDSystem 2>/dev/null \
+        | sed -n 's/.*"HIDIdleTime" = \([0-9][0-9]*\)[[:space:]]*$/\1/p' | head -n 1)
+    _idle_s=
+    case "$_idle_ns" in
+        ''|*[!0-9]*) ;;          # unreadable: no evidence of a person, so kill
+        *) _idle_s=$(( _idle_ns / 1000000000 )) ;;
+    esac
+    if [ -n "$_idle_s" ] && [ "$_idle_s" -lt "$CONSOLE_IDLE_LIMIT" ]; then
+        log "SAFARI LEFT RUNNING — console idle ${_idle_s}s, under ${CONSOLE_IDLE_LIMIT}s, so someone may be at the keyboard"
+    else
+        n=$(/usr/bin/pgrep -cf "com.apple.WebKit" 2>/dev/null || echo "?")
+        log "SAFARI RUNNING with nobody at the console (${n} WebKit procs) — killing it"
+        /usr/bin/killall -TERM Safari 2>/dev/null
+        sleep 5
+        /usr/bin/pgrep -f "Safari.app/Contents/MacOS/Safari$" >/dev/null 2>&1 && \
+            /usr/bin/killall -9 Safari 2>/dev/null
+        log "  -> Safari stopped; check ~/.local/state/headless-browser/urls.log for what asked for a browser"
+    fi
 fi
 
 if healthy; then

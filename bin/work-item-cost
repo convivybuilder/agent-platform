@@ -26,16 +26,23 @@ it is reported as its own "run-only"/"ledger-only" count.
 With --outcomes, the report is cost per outcome (agent x model x work-item class,
 cost_join.build_outcome_table, E16·3) with no Course needed: a fixed item's and an
 abandoned item's cost are kept apart, and a coverage block says what share of runs in
-the window carried a work-item id at all. Alongside it, a second table (agent x model x label prefix,
-cost_join.build_no_work_item_table) covers runs that carried no work item at all —
-invisible to the table above, since it only measures what joined an item. This is
-step 3 of the model-fit plan (platform/specs/model-fit-plan): explainer and
-web-researcher dispatches carry no work item, so neither has a cost-per-outcome row
-without it.
+the window carried a work-item id at all. Each row also carries its own review pass
+share, rounds-to-pass and run duration (CQ·157): `reviewed_items`/`passed_items`/
+`review_pass_share` (null, never 0, when nothing in the row was reviewed) come from
+the reviewer runs aimed at each of the row's own items' PRs, and `median_rounds_to_pass`/
+`median_duration_s` from those same items' rounds and runs. Alongside it, a second
+table (agent x model x label prefix, cost_join.build_no_work_item_table) covers runs
+that carried no work item at all — invisible to the table above, since it only
+measures what joined an item. This is step 3 of the model-fit plan
+(platform/specs/model-fit-plan): explainer and web-researcher dispatches carry no
+work item, so neither has a cost-per-outcome row without it. --trial limits both
+tables to one trial arm (meta.trial), for comparing a model-fit trial's arms on
+rounds-to-pass.
 
-CLI: --days N (default 30) · --json · --course <id> · --product <name> · --outcomes.
---outcomes exits 1 if given with --course or --product: --course/--product already
-print an outcome table, and the two modes are not additive.
+CLI: --days N (default 30) · --json · --course <id> · --product <name> · --outcomes ·
+--trial <name>. --outcomes exits 1 if given with --course or --product: --course/
+--product already print an outcome table, and the two modes are not additive.
+--trial exits 1 unless given with --outcomes.
 """
 from __future__ import annotations
 
@@ -196,10 +203,20 @@ def render_course(course_report: dict, outcome: dict) -> str:
 def _render_outcome_rows(rows: list[dict]) -> list[str]:
     """The agent x model x class table shared by --course/--product and
     --outcomes: one line per (row, lane), with fixed and abandoned cost kept
-    apart on the same line rather than summed."""
+    apart on the same line rather than summed. The REVIEWED/PASSED/PASS% /
+    ROUNDS/DURATION columns are the row's own (not the lane's): they repeat
+    unchanged across every lane line of the same row, the same way AGENT/
+    MODEL/CLASS already do."""
     lines = [f"{'AGENT':<18} {'MODEL':<26} {'CLASS':<12} {'LANE':<22} {'RUNS':>5} "
-             f"{'COST':>12} {'FIXED':>6} {'MEDIAN':>10} {'ABANDONED':>9} {'AB. COST':>10}"]
+             f"{'COST':>12} {'FIXED':>6} {'MEDIAN':>10} {'ABANDONED':>9} {'AB. COST':>10} "
+             f"{'REVIEWED':>8} {'PASSED':>6} {'PASS%':>6} {'RNDS':>5} {'DUR(s)':>8}"]
     for row in rows:
+        pass_share = row.get("review_pass_share")
+        pass_pct = f"{pass_share * 100:.0f}%" if pass_share is not None else "—"
+        rounds = row.get("median_rounds_to_pass")
+        rounds_text = f"{rounds:.1f}" if rounds is not None else "—"
+        dur = row.get("median_duration_s")
+        dur_text = f"{dur:,.0f}" if dur is not None else "—"
         for lane, lb in row["lanes"].items():
             median = (f"${lb['median_fixed_item_usd']:,.2f}"
                       if lb["median_fixed_item_usd"] is not None else "—")
@@ -207,7 +224,9 @@ def _render_outcome_rows(rows: list[dict]) -> list[str]:
                 f"{_printable(row['agent'])[:18]:<18} {_printable(row['model'])[:26]:<26} "
                 f"{_printable(row['class'])[:12]:<12} {_printable(lane)[:22]:<22} "
                 f"{lb['runs']:>5} {_money(lb):>12} {lb['fixed_items']:>6} {median:>10} "
-                f"{lb['abandoned_items']:>9} {_money_value(lb['abandoned_usd']):>10}")
+                f"{lb['abandoned_items']:>9} {_money_value(lb['abandoned_usd']):>10} "
+                f"{row.get('reviewed_items', 0):>8} {row.get('passed_items', 0):>6} "
+                f"{pass_pct:>6} {rounds_text:>5} {dur_text:>8}")
     return lines
 
 
@@ -322,11 +341,19 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--product", help="the product whose live Course --course defaults to")
     ap.add_argument("--outcomes", action="store_true",
                     help="cost per outcome: agent x model x work-item class, no Course needed")
+    ap.add_argument("--trial",
+                    help="with --outcomes, limit the table to runs dispatched for this "
+                         "trial arm (meta.trial) — e.g. a model-fit trial's arms")
     args = ap.parse_args(argv if argv is not None else sys.argv[1:])
 
     if args.outcomes and (args.course or args.product):
         print("work-item-cost: --outcomes cannot be combined with --course or "
               "--product; --course/--product already print an outcome table, "
+              "no report written", file=sys.stderr)
+        return 1
+
+    if args.trial and not args.outcomes:
+        print("work-item-cost: --trial only applies with --outcomes; "
               "no report written", file=sys.stderr)
         return 1
 
@@ -341,8 +368,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.outcomes:
         queue_ids = fetch_queue_ids()
-        outcome = cj.build_outcome_table(start, end, items, queue_ids)
-        outcome["no_work_item"] = cj.build_no_work_item_table(start, end, items)
+        outcome_kwargs = {}
+        if args.trial:
+            trial = args.trial
+            outcome_kwargs["node_filter"] = lambda n, _trial=trial: n.get("trial") == _trial
+        outcome = cj.build_outcome_table(start, end, items, queue_ids, **outcome_kwargs)
+        outcome["no_work_item"] = cj.build_no_work_item_table(start, end, items, **outcome_kwargs)
         print(json.dumps(outcome, indent=2, sort_keys=True) if args.json
               else render_outcomes(outcome))
         return 0

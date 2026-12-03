@@ -165,6 +165,7 @@ from pathlib import Path
 import crew_registration as CR  # `_install_entities`, reused by `resolve_accounts` (CQ·665)
 import dispatch_env as DE
 import github_app as GA
+import issue_client as IC  # `post_review_record` — the SAME client `cmd_review_post` uses (E31 S3)
 import projects
 import review_protocol as RP
 import run_sandbox as RS  # the sandbox every reviewer session runs under (Option A, Slate a-ow0q4o)
@@ -936,6 +937,14 @@ def build_prompt(*, role: str, record: PRRecord, run_dir: Path, marker: str) -> 
 # `session_command`'s default `claude_bin` (round 3 of #732, finding 7).
 REVIEWERS_CLAUDE_BIN = "/opt/builder/reviewers/claude"
 
+# The tools `session_command` hard-denies via `--disallowedTools` for every
+# review-class run (CQ·762). `bin/agentctl`'s `_write_policy` reads this same
+# tuple (`RL.DISALLOWED_TOOLS`) for its policy-record `launcher_denied` field,
+# rather than carrying a second `("Agent",)` literal of its own — round 1
+# review on #1300: the two were independent literals that could drift apart
+# with nothing to catch it.
+DISALLOWED_TOOLS = ("Agent",)
+
 
 def session_command(*, claude_bin: str = REVIEWERS_CLAUDE_BIN, prompt: str,
                     settings_json: str) -> "list[str]":
@@ -976,13 +985,26 @@ def session_command(*, claude_bin: str = REVIEWERS_CLAUDE_BIN, prompt: str,
     dispatch path sets this same `TP.MODE_ENFORCE` unconditionally for every
     spawn; reading it from `tool_policy` here, rather than writing a second
     `"dontAsk"` literal, is what keeps the two launch paths from drifting on
-    which mode a review session runs under."""
+    which mode a review session runs under.
+
+    `--disallowedTools=Agent` (CQ·762, E29's "every dispatch goes through
+    `agentctl spawn`"; platform/decisions/0058; the tool named in
+    `DISALLOWED_TOOLS`, above) hard-denies the `Agent` tool itself, rather
+    than leaving it refused only by the sandbox settings' allow-list omitting
+    it — the same tool `bin/agentctl`'s own `_disallowed_tools` always
+    appends to its deny list, for every agent, review-class included. Passed
+    as the single argv token `--disallowedTools=Agent`, not as two separate
+    arguments (`--disallowedTools`, `Agent`): the trailing `--` before
+    `prompt` already ends option parsing, so the two forms behave the same
+    here — the `=` form is this flag's chosen shape, not a protection the
+    two-argument form lacks."""
     # `settings_json` is the sandbox (run_sandbox.settings_json). It is required:
     # a session built without it would run unsandboxed, and no default is offered.
     # `--` keeps the prompt positional even when the PR text starts with a flag.
     return [claude_bin, "-p", "--output-format", "stream-json", "--verbose",
             "--permission-mode", TP.MODE_ENFORCE,
-            "--setting-sources", "user", "--settings", settings_json, "--", prompt]
+            "--setting-sources", "user", "--settings", settings_json,
+            f"--disallowedTools={','.join(DISALLOWED_TOOLS)}", "--", prompt]
 
 
 # 30 minutes: generous for reviewing one PR's diff — a session still running
@@ -1010,6 +1032,41 @@ MAX_SESSION_STDOUT_BYTES = 64 * 1024 * 1024
 # whole message, which is what let the round-4 pattern's `\s*` span a
 # newline and accept `VERDICT:` and `APPROVE` on separate lines.
 _VERDICT_LINE_RE = re.compile(r"^VERDICT: (APPROVE|REQUEST_CHANGES)$")
+
+
+def _final_result_text(stdout: bytes, max_bytes: int) -> "str | None":
+    """The session's own final message — the LAST `type: "result"` event's
+    `result` field in `stdout`'s `stream-json` lines — or `None` when `stdout`
+    exceeds `max_bytes`, carries no parseable terminal `result` event, or that
+    event's `result` is not a string. Factored out of `extract_verdict` (E31
+    S3) so `extract_review_text`, below, reads the SAME terminal event rather
+    than a second parse of `stdout` that could disagree with it on which
+    event is the final one. Makes no claim about the text's own `VERDICT:`
+    line — `extract_verdict` is what decides that."""
+    if len(stdout) > max_bytes:
+        return None
+    result_text = None
+    for raw in stdout.splitlines():
+        try:
+            event = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "result":
+            result_text = event.get("result")
+    return result_text if isinstance(result_text, str) else None
+
+
+def extract_review_text(stdout: bytes, *, max_bytes: int = MAX_SESSION_STDOUT_BYTES) -> "str | None":
+    """The session's full final message (E31 S3) — the review text this run's
+    Library record stores as `prose` — read through the SAME terminal
+    `type: "result"` event `extract_verdict` reads (`_final_result_text`),
+    never a second parse of `stdout`. Returns the WHOLE text, not just its
+    final line, and makes no claim about whether that text's own `VERDICT:`
+    line is well-formed: a session whose verdict `extract_verdict` refuses
+    (a quoted or duplicated `VERDICT:` line, say) still produced a real
+    review, and `main` is what decides whether a `None` verdict here means
+    there is nothing left worth storing."""
+    return _final_result_text(stdout, max_bytes)
 
 
 def extract_verdict(stdout: bytes, *, max_bytes: int = MAX_SESSION_STDOUT_BYTES) -> "str | None":
@@ -1052,17 +1109,8 @@ def extract_verdict(stdout: bytes, *, max_bytes: int = MAX_SESSION_STDOUT_BYTES)
     that disagrees with the final one: None, the same answer a crashed or
     steered session has always gotten — `main` already refuses to post
     anything when this returns None, and still does."""
-    if len(stdout) > max_bytes:
-        return None
-    result_text = None
-    for raw in stdout.splitlines():
-        try:
-            event = json.loads(raw)
-        except ValueError:
-            continue
-        if isinstance(event, dict) and event.get("type") == "result":
-            result_text = event.get("result")
-    if not isinstance(result_text, str):
+    result_text = _final_result_text(stdout, max_bytes)
+    if result_text is None:
         return None
 
     lines = result_text.splitlines()
@@ -1090,7 +1138,9 @@ def extract_verdict(stdout: bytes, *, max_bytes: int = MAX_SESSION_STDOUT_BYTES)
 
 
 def render_comment(*, repo: str, pr: int, role: str, run_id: str, head_sha: str,
-                   base_at_fetch: str, base_at_post: str, verdict: "str | None") -> str:
+                   base_at_fetch: str, base_at_post: str, verdict: "str | None",
+                   review_round: "int | None" = None, record_id: "str | None" = None,
+                   record_url_template: "str | None" = None) -> str:
     """The PR comment the launcher posts alongside the check. The GitHub check
     `post_check` posts is what GitHub's required-status-check rule reads
     (platform/decisions/0090, "review-status becomes a reader") — this
@@ -1128,16 +1178,23 @@ def render_comment(*, repo: str, pr: int, role: str, run_id: str, head_sha: str,
     and `stamp.verdict` by name rather than enumerating `ReviewStamp`'s
     fields, so `reviewed_base` (purely additive, defaulting to `""`) is inert
     for it — functionally fine, but the PR body's "only two callers" claim
-    about this module was wrong and is corrected there too."""
+    about this module was wrong and is corrected there too.
+
+    `review_round`/`record_id`/`record_url_template` are E31 S3's addition:
+    `main` passes the round `_post_round` counted and the id the Library's
+    `POST /review-records` returned (`None` for either when there is nothing
+    reliable to show — a failed stamp read, or a verdict this run never
+    wrote a record for). Left at their `None` default, as every call site
+    before S3 leaves them, this renders exactly as it always has."""
     verdict_line = verdict or "NO VERDICT (the session ended without a parseable verdict)"
     header = RP.render_header(
         pr=str(pr), repo=repo, reviewed_commit=head_sha, verdict=verdict or "NONE",
         agent=role, run_id=run_id, reviewed_base=base_at_post)
     # E31 S1: the same summary line `agentctl review-post` adds, under both
-    # comment-mode settings. `review_round`/`record_id` are always `None`
-    # here (rendered `?`): this launcher counts no round, and writes no
-    # Library review record at all, so it has neither to show.
-    summary_line = RP.render_summary_line(verdict=verdict or "NONE", reviewed_commit=head_sha)
+    # comment-mode settings.
+    summary_line = RP.render_summary_line(verdict=verdict or "NONE", reviewed_commit=head_sha,
+                                          review_round=review_round, record_id=record_id,
+                                          record_url_template=record_url_template)
     comment = (f"{header}\n\n{summary_line}\n**{role}** (`{run_id}`): {verdict_line} at "
               f"`{head_sha[:9]}` (base `{base_at_post}`, base at fetch `{base_at_fetch}`)")
     # `full` mode additionally includes the review body — but this launcher
@@ -1225,6 +1282,19 @@ class ProductionGate:
         with self.opener(req, timeout=30) as resp:
             return resp.read().decode("utf-8", "replace")
 
+    def fetch_comments(self, repo: str, pr: int, token: str) -> "list[dict]":
+        """The PR's issue comments (E31 S3) — `review_round`'s own source for
+        the prior stamps `kb_merge.round_from_stamps` counts. A
+        SEPARATE call from `fetch_pr` (never folded into `PRRecord.comments`,
+        which stays unpopulated): this is read fresh at POST time, with the
+        write token `main` already holds open then, not at the earlier fetch
+        the session's own prompt is built from."""
+        code, payload = GA.request("GET", f"{GA.API}/repos/{repo}/issues/{pr}/comments",
+                                   token, None, opener=self.opener)
+        if code != 200:
+            raise GA.Unreadable(f"PR #{pr} comments could not be read ({code})")
+        return payload if isinstance(payload, list) else []
+
     def post_comment(self, repo: str, pr: int, token: str, body: str) -> None:
         code, payload = GA.request("POST", f"{GA.API}/repos/{repo}/issues/{pr}/comments",
                                    token, {"body": body}, opener=self.opener)
@@ -1250,21 +1320,156 @@ class ProductionGate:
         GA.revoke_installation_token(token, opener=self.opener)
 
 
+def _post_round(gate, *, repo: str, pr: int, token: str, role: str, run_id: str) -> "int | None":
+    """The round THIS post is about (E31 S3): `role`'s prior round count among
+    the PR's comments, read through `gate.fetch_comments` with the token
+    `main` already holds open — never a fresh mint of its own — and counted
+    through `kb_merge.round_from_stamps`, the SAME `kb_merge.
+    rounds_by_role` arithmetic `agentctl review-post`'s `_review_post_round`
+    applies to its own stamps.
+
+    Comments are parsed with `review_protocol.parse` exactly as GitHub stored
+    them, with no further ARCH-193 run-record authentication
+    (`review_protocol.authenticate`): a review-launch run's own directory
+    lives outside `RUNS_ROOT`, the one place that authentication reads from,
+    so there is no run record here to authenticate against — every
+    PARSEABLE stamp for `role` is the same set `render_comment`'s own stamp
+    already belongs to.
+
+    `render_comment`'s summary line renders `?` on a `None` return — the
+    round is display only and gates nothing, so a failed read, a malformed
+    stamp, or any other exception here must never block the post itself.
+    `run_id` excludes THIS SAME run's own earlier stamp, if any (mirrors
+    `_review_post_round`'s own handling), so a repost of the same review
+    shows the same round as the first post rather than counting itself as a
+    new one.
+
+    `kb_merge` is imported here, not at module level: `bin/agentctl` imports
+    `review_launch` at its own top level (`import review_launch as RL`), and
+    `kb_merge`'s own module-level `import agent_policy` pulls in `knowledge`
+    — a module a copied worktree, the shared deploy area, or a no-venv path
+    does not carry, exactly the fleet-wide availability gap a hard import
+    here would reopen for this module (see `bin/agentctl`'s own lazy
+    `import kb_merge as KM` inside `_review_post_round`, which this mirrors) —
+    so the import sits inside the `try` below: a failure to import is
+    display-only like any other failure here, not a reason to escape it."""
+    try:
+        import kb_merge as KM  # noqa: PLC0415 — lazy, like bin/agentctl's own import
+        comments = gate.fetch_comments(repo, pr, token)
+        stamps = [s for s in (RP.parse(c.get("body", "")) for c in comments) if s is not None]
+        return KM.round_from_stamps(stamps, role=role, run_id=run_id)
+    except Exception:  # noqa: BLE001 — display only; a failed read renders `?`
+        return None
+
+
+def _private_review_record_token_path(private_review_token_dir: "Path | None",
+                                      product: str) -> "Path | None":
+    """The one `review_record_writer` token for PRODUCT's private crew (CQ·557/
+    library#323), rooted at `private_review_token_dir` — never `run_verdict.
+    private_review_token_path`'s `Path.home()`-rooted directory, which under
+    THIS (root) process's own `HOME` (`/var/root`, `bin/review-launch`'s
+    `_ROOT_ENV`) is never where an install places it, the same argument
+    `RL.main`'s `registry_token_path` already makes for the registry-reader
+    credential (CQ·665 follow-up). `None` when the caller passed no
+    directory at all — `main` then has no path to even try."""
+    if private_review_token_dir is None:
+        return None
+    return private_review_token_dir / f"review-record-writer-{product}-token"
+
+
+def _post_review_record(*, repo: str, pr: int, role: str, verdict: str,
+                        reviewed_commit: str, run_id: str, review_text: str,
+                        review_record_token_path: "Path | None",
+                        private_review_token_dir: "Path | None") -> "tuple[str | None, str | None]":
+    """Writes this review to the Library (E31 S3), before `main` ever calls
+    `post_check` or `post_comment` — through the SAME `POST /review-records`
+    contract `agentctl review-post`'s `cmd_review_post` uses
+    (`issue_client.post_review_record`), never a second client.
+
+    Returns `(record_id, None)` for a write that landed, or `(None, reason)`
+    for one that did not — `main` posts NOTHING to the PR either way a
+    `reason` comes back non-`None`, the same rule `cmd_review_post` follows:
+    a review with no durable Library record must never reach the PR.
+    `record_id` is always `None` for a private crew's own record (CQ·557/
+    library#323, PR #1275 round 1): that record's id is never shown or
+    linked on a public PR.
+
+    `repo` ALONE decides privacy (`projects.dispatch_is_private`, repo-only
+    half): review-launch resolves its reviewer session from the fixed
+    personas in `_PERSONAS`, never from a caller-supplied agent file, so
+    there is no second signal — an `--agents-dir`-resolved agent's own
+    `source` — the way `agentctl`'s own `_review_post_privacy` has to check
+    too. `repo`'s BARE name feeds both the privacy check and
+    `projects.project_for_repo`, the same owner-stripped form `cmd_review_
+    post` passes to each (its own `repo_stamp`)."""
+    bare_repo = repo.rsplit("/", 1)[-1]
+    try:
+        is_private = projects.dispatch_is_private(bare_repo)
+    except Exception as e:  # noqa: BLE001 — fail closed, mirrors `_review_post_privacy`
+        return None, f"cannot tell whether {bare_repo!r} is a black-box crew's repo: {e}"
+
+    fields = {"repo_identity": f"github:{repo}", "reviewed_ref": reviewed_commit,
+             "role": role, "verdict": verdict, "pr": int(pr)}
+    if not is_private:
+        fields.update({"prose": review_text, "paths": [], "doc_ids": [], "item_ids": []})
+    if run_id:
+        fields["run_id"] = run_id
+
+    if is_private:
+        product = projects.project_for_repo(bare_repo)
+        if not product:
+            return None, f"no registered product resolves {bare_repo!r}"
+        token_path = _private_review_record_token_path(private_review_token_dir, product)
+    else:
+        token_path = review_record_token_path
+    if token_path is None:
+        return None, "no review-record credential is configured for this launch"
+    try:
+        tok = token_path.read_text().strip() or None
+    except OSError as e:
+        return None, f"the review-record credential at {token_path} could not be read: {e}"
+    if not tok:
+        return None, f"the review-record credential at {token_path} is empty"
+
+    lib_result = IC.post_review_record(fields, tok=tok)
+    if lib_result.get("status") != "ok":
+        return None, (f"the Library review-record write was REFUSED "
+                      f"({lib_result.get('status')}: {lib_result.get('error')})")
+    return (None if is_private else (lib_result.get("record") or {}).get("id")), None
+
+
 def main(argv: "list[str]", *, gate, session_factory, run_dir_for, caller_account: str,
         install_json_path: Path, registry_token_path: Path, main_branch: str = "main",
+        review_record_token_path: "Path | None" = None,
+        private_review_token_dir: "Path | None" = None,
         stderr=sys.stderr) -> int:
     """The launcher's steps (platform/specs/builder-runs-as-two-accounts, "How
     a review is requested and run"; CQ·665 inserts the entity-scoped account
-    resolution between the registry read and the first key mint). `gate` and
-    `session_factory` are injected so every test fakes GitHub and the
-    reviewer subprocess; `bin/review-launch` supplies the real
-    `ProductionGate` and a real `claude -p` runner.
+    resolution between the registry read and the first key mint; E31 S3
+    inserts the Library review-record write between the session ending and
+    the first write-scoped GitHub call). `gate` and `session_factory` are
+    injected so every test fakes GitHub and the reviewer subprocess;
+    `bin/review-launch` supplies the real `ProductionGate` and a real
+    `claude -p` runner.
 
     `gate` needs: `mint_read_token(repo)`, `mint_write_token(repo)`,
     `fetch_pr(repo, pr, token) -> PRRecord`, `fetch_diff(repo, token, *,
-    base_ref, head_sha)`, `post_comment(repo, pr, token, body)`,
-    `post_check(repo, token, *, head_sha, role, run_id, conclusion,
+    base_ref, head_sha)`, `fetch_comments(repo, pr, token) -> list[dict]`
+    (E31 S3, the round count's own read), `post_comment(repo, pr, token,
+    body)`, `post_check(repo, token, *, head_sha, role, run_id, conclusion,
     summary)`, `revoke(token)`.
+
+    `review_record_token_path`/`private_review_token_dir` (E31 S3) are the
+    Library review-record credentials for a public and a private-crew
+    review respectively — `/opt/builder/etc/review-record-token` and
+    `/opt/builder/etc/private-review-tokens/` in production, passed in the
+    same root-owned-fixed-path way `registry_token_path` already is (CQ·665
+    follow-up): this (root) process's own `HOME` is never where an install
+    places either credential. `None` (every call site predating S3) means
+    "not configured" — `main` then refuses to post a record at all, naming
+    that, for any review whose verdict would otherwise need one; a refusal
+    at that point still posts no comment or check either, the same rule a
+    refused or unreachable write itself follows.
 
     `caller_account` is the sudo caller's OWN account name — `bin/review-
     launch` resolves this from `SUDO_UID`, captured before `os.environ.clear()`
@@ -1315,18 +1520,24 @@ def main(argv: "list[str]", *, gate, session_factory, run_dir_for, caller_accoun
     below, round 2 of #925), `run(cmd, env, cwd) -> (exit_code, verdict)`
     (round 4 of #732, finding 2 — the subprocess's exit code AND its own
     verdict, read from its stdout by `extract_verdict`, never a file under
-    `run_dir`), `home()` to place the session's files, and `owner() -> (uid,
-    gid)` for `prepare_run_dir` to chown the run's fixed children to. For
-    `main`'s purposes a `verdict` is trusted only when `session.run` also
-    returned exit code 0 — the real one runs `claude -p`; a test's fake
-    returns `(0, "APPROVE")` (or similar) directly.
+    `run_dir`), `last_review_text() -> str | None` (E31 S3 — the SAME
+    stdout's full final message, read by `extract_review_text`; the
+    Library review record's `prose`), `home()` to place the session's
+    files, and `owner() -> (uid, gid)` for `prepare_run_dir` to chown the
+    run's fixed children to. For `main`'s purposes a `verdict` is trusted
+    only when `session.run` also returned exit code 0 — the real one runs
+    `claude -p`; a test's fake returns `(0, "APPROVE")` (or similar)
+    directly.
 
     Returns 0 for an APPROVE, 1 for anything else (REQUEST_CHANGES, a
-    session that exited non-zero, no verdict written, or a refusal after the
-    key was already read — a closed/merged PR included); 2 for a malformed
-    invocation, an unresolvable entity/account pair or caller mismatch
-    (CQ·665), a `--run-id` whose run directory already exists, or an
-    unreadable registry (CQ·563), all refused before the key is read at all.
+    session that exited non-zero, no verdict written, a refused or
+    unreachable Library review-record write (E31 S3 — POSTS NOTHING when
+    this happens, the same rule `cmd_review_post` follows), or a refusal
+    after the key was already read — a closed/merged PR included); 2 for a
+    malformed invocation, an unresolvable entity/account pair or caller
+    mismatch (CQ·665), a `--run-id` whose run directory already exists, or
+    an unreadable registry (CQ·563), all refused before the key is read at
+    all.
     """
     try:
         parsed = parse_args(argv)
@@ -1470,6 +1681,30 @@ def main(argv: "list[str]", *, gate, session_factory, run_dir_for, caller_accoun
     if exit_code != 0:
         verdict = None
 
+    # E31 S3: THE LIBRARY REVIEW RECORD IS WRITTEN FIRST, AND THE PR SEES
+    # NOTHING UNTIL IT LANDS — the same rule `agentctl review-post`'s
+    # `cmd_review_post` follows (issue_01M3830J6EKZ394Q8AVYRQGN40, ARCH-193
+    # phase 2 continued): a review that never reaches the Library must never
+    # reach the PR either. Needs no `gate` token at all, so it runs before
+    # `gate.mint_write_token` — a refusal here costs the approver key
+    # nothing. Skipped outright for a verdict outside `VERDICTS` (a crashed
+    # or steered session): there is no verdict to record, and `main`'s
+    # existing "NO VERDICT" comment/no-check behaviour for that case is
+    # unchanged.
+    record_id = None
+    if verdict in VERDICTS:
+        record_id, record_refusal = _post_review_record(
+            repo=parsed.repo, pr=parsed.pr, role=parsed.role, verdict=verdict,
+            reviewed_commit=record.head_sha, run_id=parsed.run_id,
+            review_text=session.last_review_text() or "",
+            review_record_token_path=review_record_token_path,
+            private_review_token_dir=private_review_token_dir)
+        if record_refusal is not None:
+            print(f"review-launch: {record_refusal} — POSTING NOTHING to PR "
+                  f"#{parsed.pr}: a review with no durable Library record must "
+                  f"not reach it.", file=stderr)
+            return 1
+
     try:
         write_token = gate.mint_write_token(parsed.repo)
     except GA.Unreadable as e:
@@ -1478,10 +1713,20 @@ def main(argv: "list[str]", *, gate, session_factory, run_dir_for, caller_accoun
     try:
         current = gate.fetch_pr(parsed.repo, parsed.pr, write_token)
         base_at_post = current.base_ref
+        # E31 S3: the round this post is about, read with the SAME write
+        # token (`_post_round`'s own docstring explains why this launcher's
+        # stamps carry no ARCH-193 run-record authentication). Only computed
+        # alongside a real verdict — there is no round to count for a
+        # crashed session's "NO VERDICT" post.
+        review_round = (_post_round(gate, repo=parsed.repo, pr=parsed.pr, token=write_token,
+                                    role=parsed.role, run_id=parsed.run_id)
+                        if verdict in VERDICTS else None)
         comment = render_comment(repo=parsed.repo, pr=parsed.pr, role=parsed.role,
                                  run_id=parsed.run_id, head_sha=record.head_sha,
                                  base_at_fetch=base_at_fetch, base_at_post=base_at_post,
-                                 verdict=verdict)
+                                 verdict=verdict, review_round=review_round,
+                                 record_id=record_id,
+                                 record_url_template=projects.review_record_url_template())
         gate.post_comment(parsed.repo, parsed.pr, write_token, comment)
         if verdict in VERDICTS:
             conclusion = check_conclusion(verdict=verdict, base_at_fetch=base_at_fetch,

@@ -2444,6 +2444,487 @@ def test_import_private_objects_leaves_an_already_present_object_untouched(tmp_p
     assert existing_path.read_bytes() == before
 
 
+def test_import_private_objects_refuses_a_symlinked_private_dir(tmp_path, capsys):
+    """A dispatched run can write its own private-store entry (`run_private_objects_dir`'s
+    whole point), so without this guard a run that replaced that entry with a symlink to
+    another repository's objects directory would have this function point
+    `GIT_OBJECT_DIRECTORY` at it and copy that repository's objects into the shared store
+    (security review round 1). A real store beside the symlinked one still imports."""
+    primary = tmp_path / "primary"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(primary)], check=True)
+    subprocess.run(["git", "-C", str(primary), "-c", "user.name=t", "-c", "user.email=t@t",
+                    "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+    common = RS.git_common_dir(primary)
+
+    # A foreign repository this run has no business reading, holding one distinctive
+    # object.
+    foreign = tmp_path / "foreign-repo"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(foreign)], check=True)
+    foreign_objects = foreign / ".git" / "objects"
+    foreign_oid = _hash_object(foreign_objects, "foreign secret content\n")
+
+    subprocess.run(["git", "-C", str(primary), "worktree", "add", "-q", "-b",
+                    "agent/attacker", str(tmp_path / "attacker")], check=True)
+    attacker_wt = tmp_path / "attacker"
+    attacker_private = RS.run_private_objects_dir(attacker_wt, common)
+    # The attack this guards against: planting a symlink at the private-store path
+    # instead of a real directory.
+    attacker_private.symlink_to(foreign_objects, target_is_directory=True)
+
+    subprocess.run(["git", "-C", str(primary), "worktree", "add", "-q", "-b",
+                    "agent/legit", str(tmp_path / "legit")], check=True)
+    legit_wt = tmp_path / "legit"
+    legit_private = RS.run_private_objects_dir(legit_wt, common)
+    legit_private.mkdir()
+    env = {**os.environ, "GIT_OBJECT_DIRECTORY": str(legit_private),
+          "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(common / "objects")}
+    subprocess.run(["git", "-C", str(legit_wt), "-c", "user.name=t", "-c", "user.email=t@t",
+                    "commit", "-q", "--allow-empty", "-m", "private, unimported (legit)"],
+                   env=env, check=True)
+    legit_head = subprocess.run(["git", "-C", str(legit_wt), "rev-parse", "HEAD"],
+                                capture_output=True, text=True, check=True).stdout.strip()
+
+    capsys.readouterr()
+    RS.import_live_private_objects(common)
+    captured = capsys.readouterr()
+
+    err_lines = [line for line in captured.err.splitlines() if line.strip()]
+    assert len(err_lines) == 1, captured.err
+    assert str(attacker_private) in err_lines[0]
+
+    shared_env = {**os.environ, "GIT_DIR": str(common)}
+    shared_env.pop("GIT_ALTERNATE_OBJECT_DIRECTORIES", None)
+    foreign_present = subprocess.run(["git", "cat-file", "-e", foreign_oid],
+                                     env=shared_env, capture_output=True).returncode
+    assert foreign_present != 0, \
+        "the foreign repository's object must never reach the shared store"
+
+    legit_present = subprocess.run(["git", "cat-file", "-e", f"{legit_head}^{{commit}}"],
+                                   env=shared_env, capture_output=True).returncode
+    assert legit_present == 0, "a real store beside the symlinked one must still import"
+
+
+# --- security review round 2 of issue_01M8GJ5DC267GQC4EW75NJ948K: round 1's fix checked
+# `private_dir` once and then handed that same path STRING to several git subprocesses
+# afterward, each one its own fresh, independent lookup a live run could win a race
+# against by swapping the entry (or an entry INSIDE it, never checked at all under round
+# 1) for a symlink between the check and git's own open. `import_private_objects` now
+# snapshots every object through fd-relative, O_NOFOLLOW opens FIRST, so no git
+# subprocess it spawns ever looks `private_dir` up by name again. ------------------------
+
+
+def test_import_private_objects_refuses_a_symlink_planted_inside_an_otherwise_real_store(
+        tmp_path, capsys):
+    """Round 2's secondary finding: round 1's own check looked only at `private_dir`
+    itself, never at what was INSIDE it — a symlink planted at a fanout directory's
+    own name (`objects/<xx>`, the exact shape a real loose-object fanout directory
+    always has) was never checked at all, and git followed it exactly like the
+    root-level symlink round 1 already refuses. A real object in a DIFFERENT fanout
+    directory, beside the symlinked one, still imports."""
+    wt = _linked_checkout(tmp_path)
+    common = RS.git_common_dir(wt)
+    private_dir = RS.run_private_objects_dir(wt, common)
+    private_dir.mkdir()
+
+    real_oid = _hash_object(private_dir, "legit content, beside the symlink\n")
+
+    foreign = tmp_path / "foreign-repo"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(foreign)], check=True)
+    foreign_objects = foreign / ".git" / "objects"
+    foreign_oid = _hash_object(foreign_objects, "foreign secret content\n")
+
+    # A fanout prefix distinct from the real object's own, so swapping it cannot also
+    # remove the real object.
+    foreign_fanout = "ff" if real_oid[:2] != "ff" else "fe"
+    swapped = private_dir / foreign_fanout
+    swapped.symlink_to(foreign_objects / foreign_oid[:2], target_is_directory=True)
+
+    capsys.readouterr()
+    RS.import_private_objects(common, private_dir)
+    captured = capsys.readouterr()
+
+    err_lines = [line for line in captured.err.splitlines() if line.strip()]
+    assert len(err_lines) == 1, captured.err
+    assert str(swapped) in err_lines[0]
+
+    shared_env = {**os.environ, "GIT_DIR": str(common)}
+    shared_env.pop("GIT_ALTERNATE_OBJECT_DIRECTORIES", None)
+    foreign_present = subprocess.run(["git", "cat-file", "-e", foreign_oid], env=shared_env,
+                                     capture_output=True).returncode
+    assert foreign_present != 0, \
+        "the foreign repository's object must never reach the shared store"
+
+    real_present = subprocess.run(["git", "cat-file", "-e", real_oid], env=shared_env,
+                                  capture_output=True).returncode
+    assert real_present == 0, "the real object beside the symlink must still import"
+
+
+def test_import_private_objects_skips_a_non_regular_entry_inside_a_fanout_directory(
+        tmp_path, capsys):
+    """A non-regular entry at a loose-object-shaped name (here, a directory where a
+    file belongs — the same shape a FIFO or device node planted at that name would
+    have) is skipped, named on one stderr line, never copied; a real object in the
+    same fanout directory still imports."""
+    wt = _linked_checkout(tmp_path)
+    common = RS.git_common_dir(wt)
+    private_dir = RS.run_private_objects_dir(wt, common)
+    private_dir.mkdir()
+
+    real_oid = _hash_object(private_dir, "legit content, beside the bogus entry\n")
+    fanout_dir = private_dir / real_oid[:2]
+    # A 38-hex name — the exact shape `_LOOSE_OBJECT_NAME_RE` matches — but a
+    # directory rather than a regular file.
+    rest = real_oid[2:]
+    bogus_name = ("0" * 38) if rest != "0" * 38 else ("1" * 38)
+    bogus_path = fanout_dir / bogus_name
+    bogus_path.mkdir()
+
+    capsys.readouterr()
+    RS.import_private_objects(common, private_dir)
+    captured = capsys.readouterr()
+
+    err_lines = [line for line in captured.err.splitlines() if line.strip()]
+    assert len(err_lines) == 1, captured.err
+    assert str(bogus_path) in err_lines[0]
+    assert "not a regular file" in err_lines[0]
+
+    shared_env = {**os.environ, "GIT_DIR": str(common)}
+    shared_env.pop("GIT_ALTERNATE_OBJECT_DIRECTORIES", None)
+    real_present = subprocess.run(["git", "cat-file", "-e", real_oid], env=shared_env,
+                                  capture_output=True).returncode
+    assert real_present == 0, "the real object beside the bogus entry must still import"
+
+
+def test_import_private_objects_never_hands_a_git_subprocess_the_private_dir_path(
+        tmp_path, monkeypatch):
+    """The structural fix for round 2's primary finding: every git subprocess this
+    function spawns reads `GIT_OBJECT_DIRECTORY` from a dispatcher-owned SNAPSHOT
+    copy, never from `private_dir` itself — the run-writable path round 1's fix kept
+    handing to git by name, after its own check, for a race to win against. Asserted
+    by recording every subprocess call's own `GIT_OBJECT_DIRECTORY` and confirming
+    none of them is `private_dir`, and that each one instead names a fresh directory
+    under the system temp root, carrying `_snapshot_private_objects`'s own prefix."""
+    wt = _linked_checkout(tmp_path)
+    common = RS.git_common_dir(wt)
+    private_dir = RS.run_private_objects_dir(wt, common)
+    private_dir.mkdir()
+    env = {**os.environ, "GIT_OBJECT_DIRECTORY": str(private_dir),
+          "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(common / "objects")}
+    subprocess.run(["git", "-C", str(wt), "-c", "user.name=t", "-c", "user.email=t@t",
+                    "commit", "-q", "--allow-empty", "-m", "private-store commit"],
+                   env=env, check=True)
+
+    seen_object_dirs = []
+    real_run = subprocess.run
+
+    def spy(cmd, *args, **kwargs):
+        object_dir = (kwargs.get("env") or {}).get("GIT_OBJECT_DIRECTORY")
+        if object_dir is not None:
+            seen_object_dirs.append(object_dir)
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(RS.subprocess, "run", spy)
+    RS.import_private_objects(common, private_dir)
+
+    assert seen_object_dirs, "expected at least one git call with GIT_OBJECT_DIRECTORY set"
+    tmp_root = os.path.realpath(tempfile.gettempdir())
+    for object_dir in seen_object_dirs:
+        assert object_dir != str(private_dir), \
+            "a git subprocess must never receive the run-writable private_dir path"
+        assert object_dir.startswith(tmp_root), \
+            f"expected a snapshot under {tmp_root}, got {object_dir}"
+        assert RS.PRIVATE_OBJECTS_SNAPSHOT_PREFIX in os.path.basename(object_dir)
+
+
+def test_import_private_objects_refuses_a_path_that_is_not_the_exact_private_objects_shape(
+        tmp_path, capsys):
+    """Round 2's secondary note on the bound itself: round 1's check accepted any
+    path that merely RESOLVED under `git_dir`, not only the exact shape
+    `private_objects_dir` ever builds. A directory elsewhere under `git_dir`, even
+    one holding a real object, is refused rather than imported."""
+    wt = _linked_checkout(tmp_path)
+    common = RS.git_common_dir(wt)
+    decoy = common / "not-the-private-objects-dir"
+    decoy.mkdir()
+    _hash_object(decoy, "a real object under the wrong name\n")
+
+    capsys.readouterr()
+    RS.import_private_objects(common, decoy)
+    captured = capsys.readouterr()
+
+    err_lines = [line for line in captured.err.splitlines() if line.strip()]
+    assert len(err_lines) == 1, captured.err
+    assert str(decoy) in err_lines[0]
+    assert decoy.exists(), "a refused path is never removed"
+
+
+# --- security review round 3 of issue_01M8GJ5DC267GQC4EW75NJ948K: round 2's own fix opened
+# `private_dir` with a single multi-component `os.open(str(private_dir), ... O_NOFOLLOW)`,
+# which refuses a symlink only at the LAST component — a linked worktree's own
+# `<git_dir>/worktrees/<name>` directory, the intermediate component for every `private_dir`
+# built from a linked worktree, IS run-writable (`settings()`: `allow_write.append(linked)`)
+# and exempt wholesale from `_protect_rest_of_git_dir`'s deny walk. `_snapshot_private_objects`
+# now walks every component, `<name>` included, `O_NOFOLLOW`-relative-to-its-own-parent
+# (`_open_dir_chain`). ---------------------------------------------------------------------
+
+
+def test_import_private_objects_refuses_a_private_dir_reached_through_a_symlinked_worktree_entry(
+        tmp_path, capsys):
+    """A run fully controls its own linked worktree's `<git_dir>/worktrees/<name>`
+    directory entry, so it could `rm` it and replace it with a symlink to a directory
+    of its own choosing, pre-populated with a REAL `agentctl-private-objects`
+    directory holding crafted content — the old single-open-on-the-path-string form
+    followed it there undetected, because the LAST component genuinely is not a
+    symlink. The attacker-controlled content must never reach the shared store."""
+    wt = _linked_checkout(tmp_path)
+    common = RS.git_common_dir(wt)
+    linked = RS._linked_gitdir(wt)
+    name = linked.name
+
+    # A real loose object, written the only way `_hash_object` can (into a real
+    # repository's own objects directory), then placed into the attacker's own
+    # private-objects-shaped directory — standing in for a run pre-populating the
+    # directory it will swap `linked` for.
+    foreign = tmp_path / "foreign-repo"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(foreign)], check=True)
+    foreign_objects = foreign / ".git" / "objects"
+    foreign_oid = _hash_object(foreign_objects, "content reached only via the symlinked "
+                                                "worktree entry\n")
+
+    attacker_scratch = tmp_path / "attacker-scratch"
+    attacker_store = attacker_scratch / RS.PRIVATE_OBJECTS_DIRNAME
+    dest_fanout = attacker_store / foreign_oid[:2]
+    dest_fanout.mkdir(parents=True)
+    shutil.copy2(foreign_objects / foreign_oid[:2] / foreign_oid[2:],
+                dest_fanout / foreign_oid[2:])
+
+    # The attack: `linked` itself — a run-writable directory entry — replaced with a
+    # symlink to a directory the run fully controls.
+    shutil.rmtree(linked)
+    linked.symlink_to(attacker_scratch, target_is_directory=True)
+
+    private_dir = common / "worktrees" / name / RS.PRIVATE_OBJECTS_DIRNAME
+
+    capsys.readouterr()
+    RS.import_private_objects(common, private_dir)
+    captured = capsys.readouterr()
+
+    err_lines = [line for line in captured.err.splitlines() if line.strip()]
+    assert len(err_lines) == 1, captured.err
+    assert str(private_dir) in err_lines[0]
+
+    shared_env = {**os.environ, "GIT_DIR": str(common)}
+    shared_env.pop("GIT_ALTERNATE_OBJECT_DIRECTORIES", None)
+    foreign_present = subprocess.run(["git", "cat-file", "-e", foreign_oid], env=shared_env,
+                                     capture_output=True).returncode
+    assert foreign_present != 0, \
+        "content reached only through a symlinked worktree entry must never reach the shared store"
+
+
+def test_import_private_objects_refuses_a_hard_linked_object_file(tmp_path, capsys):
+    """`_copy_regular_file` checked `O_NOFOLLOW` and `S_ISREG` but never `st_nlink` — a
+    hard link IS a regular file by both of those checks. `private_dir` is
+    run-writable, so a run can `ln` a file it can only NAME (here, another
+    repository's own loose object, standing in for anything the run cannot itself
+    read) at a shape-matching name inside its own store, and have the IMPORTING
+    process — not the sandboxed one — read it with whatever permission IT holds. The
+    same gap `bin/agentctl`'s `cmd_pr_open` already closed for its own worktree-root
+    file (`st_nlink != 1`, security review round 2 of PR #1263). A real object beside
+    the hard link still imports."""
+    wt = _linked_checkout(tmp_path)
+    common = RS.git_common_dir(wt)
+    private_dir = RS.run_private_objects_dir(wt, common)
+    private_dir.mkdir()
+
+    real_oid = _hash_object(private_dir, "legit content, beside the hard link\n")
+
+    foreign = tmp_path / "foreign-repo"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(foreign)], check=True)
+    foreign_objects = foreign / ".git" / "objects"
+    foreign_oid = _hash_object(foreign_objects, "content reachable only via a hard link\n")
+    foreign_file = foreign_objects / foreign_oid[:2] / foreign_oid[2:]
+
+    # A fanout prefix distinct from the real object's own, so the hard link lands in
+    # its own fanout directory rather than beside the real object.
+    hardlink_fanout = "ff" if real_oid[:2] != "ff" else "fe"
+    fanout_dir = private_dir / hardlink_fanout
+    fanout_dir.mkdir()
+    hardlink_path = fanout_dir / ("0" * 38)
+    os.link(foreign_file, hardlink_path)
+    assert os.stat(hardlink_path).st_nlink > 1
+
+    capsys.readouterr()
+    RS.import_private_objects(common, private_dir)
+    captured = capsys.readouterr()
+
+    err_lines = [line for line in captured.err.splitlines() if line.strip()]
+    assert len(err_lines) == 1, captured.err
+    assert str(hardlink_path) in err_lines[0]
+    assert "link" in err_lines[0]
+
+    shared_env = {**os.environ, "GIT_DIR": str(common)}
+    shared_env.pop("GIT_ALTERNATE_OBJECT_DIRECTORIES", None)
+    foreign_present = subprocess.run(["git", "cat-file", "-e", foreign_oid], env=shared_env,
+                                     capture_output=True).returncode
+    assert foreign_present != 0, \
+        "content reached only through a hard link must never reach the shared store"
+
+    real_present = subprocess.run(["git", "cat-file", "-e", real_oid], env=shared_env,
+                                  capture_output=True).returncode
+    assert real_present == 0, "the real object beside the hard link must still import"
+
+
+# --- security review round 5 of issue_01M8GJ5DC267GQC4EW75NJ948K: `_copy_regular_file`
+# copied every loose-object- or pack-shaped entry with no byte limit, and `private_dir` is
+# run-writable for the run's whole life — a run can put a file of any size there with a
+# plain write, and `import_live_private_objects` re-copies the live store every 20 seconds,
+# on the host every run shares. `_MAX_PRIVATE_OBJECT_FILE_BYTES` caps a single entry; both
+# tests monkeypatch it small rather than writing gigabytes. ------------------------------
+
+
+def test_import_private_objects_refuses_an_entry_whose_fstat_size_is_over_the_cap(
+        tmp_path, monkeypatch, capsys):
+    """An entry whose `fstat`-reported size already exceeds `_MAX_PRIVATE_OBJECT_FILE_BYTES`
+    is refused before any byte of it is copied, named on one stderr line with its size; a
+    real object beside it still imports."""
+    wt = _linked_checkout(tmp_path)
+    common = RS.git_common_dir(wt)
+    private_dir = RS.run_private_objects_dir(wt, common)
+    private_dir.mkdir()
+
+    real_oid = _hash_object(private_dir, "legit content, beside the oversized entry\n")
+
+    monkeypatch.setattr(RS, "_MAX_PRIVATE_OBJECT_FILE_BYTES", 64)
+
+    # A 38-hex name — the exact shape `_LOOSE_OBJECT_NAME_RE` matches — holding more
+    # bytes than the (monkeypatched) cap allows.
+    oversized_fanout = "ee" if real_oid[:2] != "ee" else "ed"
+    fanout_dir = private_dir / oversized_fanout
+    fanout_dir.mkdir()
+    oversized_name = "0" * 38
+    oversized_path = fanout_dir / oversized_name
+    oversized_path.write_bytes(b"x" * 128)
+
+    capsys.readouterr()
+    RS.import_private_objects(common, private_dir)
+    captured = capsys.readouterr()
+
+    err_lines = [line for line in captured.err.splitlines() if line.strip()]
+    assert len(err_lines) == 1, captured.err
+    assert str(oversized_path) in err_lines[0]
+    assert "128" in err_lines[0]
+    assert "cap" in err_lines[0]
+
+    shared_env = {**os.environ, "GIT_DIR": str(common)}
+    shared_env.pop("GIT_ALTERNATE_OBJECT_DIRECTORIES", None)
+    real_present = subprocess.run(["git", "cat-file", "-e", real_oid], env=shared_env,
+                                  capture_output=True).returncode
+    assert real_present == 0, "the real object beside the oversized entry must still import"
+
+
+def test_copy_regular_file_refuses_an_entry_that_grows_past_the_cap_mid_copy(
+        tmp_path, monkeypatch):
+    """`_copy_regular_file` checks the cap once against the `fstat` it already takes, then
+    copies in chunks, counting as it goes — `private_dir` stays run-writable for the whole
+    import, so a run can extend a file after that one `fstat` and before the copy loop that
+    follows it finishes reading. Standing in for that race: the file's on-disk size at open
+    time is within the (monkeypatched) cap, and a write lands between the open and the copy
+    loop completing, growing it past the cap — reproduced deterministically by growing the
+    file from inside a wrapped `os.fdopen`, the call `_copy_regular_file` makes immediately
+    after its own `fstat`. The refused entry leaves no partial file in the snapshot; a real
+    object beside it still copies."""
+    wt = _linked_checkout(tmp_path)
+    common = RS.git_common_dir(wt)
+    private_dir = RS.run_private_objects_dir(wt, common)
+    private_dir.mkdir()
+
+    real_oid = _hash_object(private_dir, "legit content, beside the growing entry\n")
+
+    monkeypatch.setattr(RS, "_MAX_PRIVATE_OBJECT_FILE_BYTES", 64)
+
+    growing_fanout = "ee" if real_oid[:2] != "ee" else "ed"
+    fanout_dir = private_dir / growing_fanout
+    fanout_dir.mkdir()
+    growing_name = "0" * 38
+    growing_path = fanout_dir / growing_name
+    growing_path.write_bytes(b"x" * 8)  # within the cap at open/fstat time
+
+    tracked_fd = {}
+    real_open = os.open
+
+    def open_and_track(name, *args, **kwargs):
+        fd = real_open(name, *args, **kwargs)
+        if name == growing_name:
+            tracked_fd["fd"] = fd
+        return fd
+
+    real_fdopen = os.fdopen
+
+    def fdopen_after_growing(fd, *args, **kwargs):
+        if fd == tracked_fd.get("fd"):
+            # The run extending the file after `_copy_regular_file`'s own `fstat`,
+            # before the copy loop that follows it finishes reading — through a
+            # second, independent fd opened by path, since the one being copied is
+            # read-only.
+            with open(growing_path, "r+b") as grower:
+                grower.seek(8)
+                grower.write(b"y" * 128)
+        return real_fdopen(fd, *args, **kwargs)
+
+    monkeypatch.setattr(RS.os, "open", open_and_track)
+    monkeypatch.setattr(RS.os, "fdopen", fdopen_after_growing)
+
+    snapshot = RS._snapshot_private_objects(common, private_dir)
+    try:
+        assert snapshot is not None
+        assert not (snapshot / growing_fanout / growing_name).exists(), \
+            "a copy refused for growing past the cap must leave no partial file"
+        real_fanout, real_name = real_oid[:2], real_oid[2:]
+        assert (snapshot / real_fanout / real_name).exists(), \
+            "the real object beside the growing entry must still be copied"
+    finally:
+        if snapshot is not None:
+            shutil.rmtree(snapshot, ignore_errors=True)
+
+
+def test_snapshot_private_objects_removes_its_own_directory_when_the_copy_raises(
+        tmp_path, monkeypatch):
+    """`_copy_private_object_store`'s own per-entry opens are wrapped in `try/except
+    OSError`, but the actual data-moving calls inside `_copy_regular_file`
+    (`os.fdopen`, the destination `open`, each chunk's `write`) are not — a failure
+    during the copy itself (`ENOSPC` being the realistic case) used to propagate all
+    the way out of `_snapshot_private_objects`, whose own `finally` only closed
+    `root_fd`, leaving the already-created `mkdtemp` snapshot directory on disk
+    forever (reviewer finding, round 3). `_snapshot_private_objects` now removes its
+    own snapshot directory before re-raising."""
+    wt = _linked_checkout(tmp_path)
+    common = RS.git_common_dir(wt)
+    private_dir = RS.run_private_objects_dir(wt, common)
+    private_dir.mkdir()
+    _hash_object(private_dir, "content whose copy never finishes\n")
+
+    real_open = open
+
+    def boom_open(path, mode="r", *args, **kwargs):
+        if mode == "wb":
+            raise OSError("synthetic disk-full for this test")
+        return real_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(RS, "open", boom_open, raising=False)
+
+    tmp_root = os.path.realpath(tempfile.gettempdir())
+    before = {p for p in os.listdir(tmp_root)
+             if p.startswith(RS.PRIVATE_OBJECTS_SNAPSHOT_PREFIX)}
+
+    with pytest.raises(OSError):
+        RS._snapshot_private_objects(common, private_dir)
+
+    after = {p for p in os.listdir(tmp_root)
+            if p.startswith(RS.PRIVATE_OBJECTS_SNAPSHOT_PREFIX)}
+    assert after == before, \
+        f"a snapshot directory was left behind by a failed copy: {after - before}"
+
+
 # --- import_private_objects(remove=False): catching a LIVE run's objects up into the
 # shared store periodically, WITHOUT deleting the private store a still-running run
 # could still write into (the successor to knowledge#793's own window) ------------------
@@ -2569,6 +3050,171 @@ def test_import_private_objects_remove_true_still_cleans_up_after_a_remove_false
     assert private_dir.exists()
     RS.import_private_objects(common, private_dir)
     assert not private_dir.exists()
+
+
+# --- import_live_private_objects: every live run's own store, not just one caller's,
+# folded into the shared store before a fetch that shares this repository's objects
+# (issue_01M8GJ5DC267GQC4EW75NJ948K) --------------------------------------------------
+
+
+def test_import_live_private_objects_imports_every_live_stores_commit(tmp_path):
+    """Two linked worktrees, each with a "run" that committed into its OWN private
+    store and never imported — one call folds both into the shared store, and plain
+    git (no override) can read either commit afterward."""
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main", str(primary)], check=True)
+    subprocess.run(["git", "-C", str(primary), "-c", "user.name=t", "-c", "user.email=t@t",
+                    "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+    common = RS.git_common_dir(primary)
+
+    heads = []
+    for name in ("agent/one", "agent/two"):
+        wt = tmp_path / name.replace("/", "-")
+        subprocess.run(["git", "-C", str(primary), "worktree", "add", "-q", "-b", name,
+                        str(wt)], check=True)
+        private_dir = RS.run_private_objects_dir(wt, common)
+        private_dir.mkdir()
+        env = {**os.environ, "GIT_OBJECT_DIRECTORY": str(private_dir),
+              "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(common / "objects")}
+        subprocess.run(["git", "-C", str(wt), "-c", "user.name=t", "-c", "user.email=t@t",
+                        "commit", "-q", "--allow-empty", "-m", f"private, unimported ({name})"],
+                       env=env, check=True)
+        head = subprocess.run(["git", "-C", str(wt), "rev-parse", "HEAD"],
+                              capture_output=True, text=True, check=True).stdout.strip()
+        heads.append((head, private_dir))
+
+    RS.import_live_private_objects(common)
+
+    shared_env = {**os.environ, "GIT_DIR": str(common)}
+    shared_env.pop("GIT_ALTERNATE_OBJECT_DIRECTORIES", None)
+    for head, private_dir in heads:
+        present = subprocess.run(["git", "cat-file", "-e", f"{head}^{{commit}}"],
+                                 env=shared_env, capture_output=True).returncode
+        assert present == 0, f"{head} not readable from the shared store after import"
+        # remove=False: a live run could still write into its own store.
+        assert private_dir.exists()
+
+
+def test_import_live_private_objects_logs_and_continues_past_an_unreadable_store(
+        tmp_path, capsys):
+    """An unreadable private store (occurrence: a permission error racing a
+    concurrent end-of-run `remove=True` import, or any other OSError/
+    CalledProcessError reading one store) must not stop the OTHER live store from
+    being imported, and must not raise — it is logged, once, by name, and skipped."""
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main", str(primary)], check=True)
+    subprocess.run(["git", "-C", str(primary), "-c", "user.name=t", "-c", "user.email=t@t",
+                    "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+    common = RS.git_common_dir(primary)
+
+    subprocess.run(["git", "-C", str(primary), "worktree", "add", "-q", "-b", "agent/good",
+                    str(tmp_path / "good")], check=True)
+    good_wt = tmp_path / "good"
+    good_private = RS.run_private_objects_dir(good_wt, common)
+    good_private.mkdir()
+    env = {**os.environ, "GIT_OBJECT_DIRECTORY": str(good_private),
+          "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(common / "objects")}
+    subprocess.run(["git", "-C", str(good_wt), "-c", "user.name=t", "-c", "user.email=t@t",
+                    "commit", "-q", "--allow-empty", "-m", "private, unimported (good)"],
+                   env=env, check=True)
+    good_head = subprocess.run(["git", "-C", str(good_wt), "rev-parse", "HEAD"],
+                               capture_output=True, text=True, check=True).stdout.strip()
+
+    subprocess.run(["git", "-C", str(primary), "worktree", "add", "-q", "-b", "agent/bad",
+                    str(tmp_path / "bad")], check=True)
+    bad_wt = tmp_path / "bad"
+    bad_private = RS.run_private_objects_dir(bad_wt, common)
+    bad_private.mkdir()
+    os.chmod(bad_private, 0o000)
+    try:
+        capsys.readouterr()
+        RS.import_live_private_objects(common)
+        captured = capsys.readouterr()
+    finally:
+        os.chmod(bad_private, 0o700)
+
+    err_lines = [line for line in captured.err.splitlines() if line.strip()]
+    assert len(err_lines) == 1, captured.err
+    assert str(bad_private) in err_lines[0]
+
+    shared_env = {**os.environ, "GIT_DIR": str(common)}
+    shared_env.pop("GIT_ALTERNATE_OBJECT_DIRECTORIES", None)
+    present = subprocess.run(["git", "cat-file", "-e", f"{good_head}^{{commit}}"],
+                             env=shared_env, capture_output=True).returncode
+    assert present == 0, "the good store's commit must still be imported"
+
+
+def test_import_live_private_objects_logs_and_continues_past_a_corrupt_store(
+        tmp_path, capsys):
+    """An unreadable DIRECTORY (the chmod case above) is one way a store can break
+    mid-import; a corrupt OBJECT inside an otherwise-readable store is another
+    (occurrence: this PR's own round-1 security review) — synthetic bytes under a
+    valid-looking `objects/xx/` path (a real git-written object, truncated in
+    place, never a permission error) make `git pack-objects` raise
+    `CalledProcessError` while packing it for the shared store. That must not stop
+    the OTHER live store from being imported, must not raise past this function,
+    and must not stop the fetch this function exists to precede from being
+    attempted."""
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "trunk", str(origin)], check=True)
+    primary = tmp_path / "primary"
+    subprocess.run(["git", "init", "-q", "-b", "trunk", str(primary)], check=True)
+    subprocess.run(["git", "-C", str(primary), "-c", "user.name=t", "-c", "user.email=t@t",
+                    "commit", "-q", "--allow-empty", "-m", "base"], check=True)
+    subprocess.run(["git", "-C", str(primary), "remote", "add", "origin", str(origin)],
+                   check=True)
+    subprocess.run(["git", "-C", str(primary), "push", "-q", "origin", "trunk"], check=True)
+    common = RS.git_common_dir(primary)
+
+    subprocess.run(["git", "-C", str(primary), "worktree", "add", "-q", "-b", "agent/good",
+                    str(tmp_path / "good")], check=True)
+    good_wt = tmp_path / "good"
+    good_private = RS.run_private_objects_dir(good_wt, common)
+    good_private.mkdir()
+    env = {**os.environ, "GIT_OBJECT_DIRECTORY": str(good_private),
+          "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(common / "objects")}
+    subprocess.run(["git", "-C", str(good_wt), "-c", "user.name=t", "-c", "user.email=t@t",
+                    "commit", "-q", "--allow-empty", "-m", "private, unimported (good)"],
+                   env=env, check=True)
+    good_head = subprocess.run(["git", "-C", str(good_wt), "rev-parse", "HEAD"],
+                               capture_output=True, text=True, check=True).stdout.strip()
+
+    subprocess.run(["git", "-C", str(primary), "worktree", "add", "-q", "-b", "agent/bad",
+                    str(tmp_path / "bad")], check=True)
+    bad_wt = tmp_path / "bad"
+    bad_private = RS.run_private_objects_dir(bad_wt, common)
+    bad_private.mkdir(parents=True)
+    bad_oid = _hash_object(bad_private, "corrupt me\n")
+    bad_path = _loose_object_path(bad_private, bad_oid)
+    full = bad_path.read_bytes()
+    bad_path.unlink()
+    bad_path.write_bytes(full[: len(full) // 2])
+
+    capsys.readouterr()
+    RS.import_live_private_objects(common)
+    captured = capsys.readouterr()
+
+    err_lines = [line for line in captured.err.splitlines() if line.strip()]
+    assert len(err_lines) == 1, captured.err
+    assert str(bad_private) in err_lines[0]
+    # A raise mid-import must not have deleted anything: remove=False throughout.
+    assert bad_path.is_file()
+
+    shared_env = {**os.environ, "GIT_DIR": str(common)}
+    shared_env.pop("GIT_ALTERNATE_OBJECT_DIRECTORIES", None)
+    present = subprocess.run(["git", "cat-file", "-e", f"{good_head}^{{commit}}"],
+                             env=shared_env, capture_output=True).returncode
+    assert present == 0, "the good store's commit must still be imported"
+
+    # The fetch this import precedes is still attempted, and succeeds: `primary`
+    # already carries `origin`'s only branch, so this is the ordinary quiet-no-op
+    # fetch a real caller (`_github_fetch`, `cmd_publish`) makes every time — proof
+    # the corrupt store never aborted the caller's own control flow before reaching it.
+    fetch = subprocess.run(["git", "-C", str(primary), "fetch", "origin"],
+                           capture_output=True, text=True)
+    assert fetch.returncode == 0, fetch.stderr
 
 
 def test_a_revise_round_on_the_same_worktree_reads_the_first_rounds_commit(tmp_path):

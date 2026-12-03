@@ -4,17 +4,18 @@ import Foundation
 /// fixed set of routes, and nothing else... It is a list in the
 /// Individuator's code, so adding a route is a reviewed code change.").
 ///
-/// E12·2 slice S5c: every entry below but one is a Library protocol route a
+/// E12·2 slice S5c: every entry below but two is a Library protocol route a
 /// client on a sessions-only host actually calls through `vault_plane`'s
 /// `url()` / `library_url()` / `fixed_library_url()`, enumerated from those
 /// clients' own call sites (file and line listed in the slice's pull
-/// request body), destined `.library`. The one exception is `POST
-/// /merge-reports` (E5·2, issue_01M174AX9K2H8QDSYD3A8STB2A), destined
-/// `.bosun`: the first Deck-to-Bosun verb on this wire, called by Deck
-/// (never by a Python client in this repo, so it is absent from
-/// `KNOWN_LIBRARY_ROUTES`/`CALL_SITE_ROUTES` and carries its own
-/// hand-maintained `KNOWN_BOSUN_ROUTES` entry in that test file instead) —
-/// see "What is NOT here" below for why no other `.bosun` entry exists.
+/// request body), destined `.library`. The two exceptions are `POST
+/// /merge-reports` (E5·2, issue_01M174AX9K2H8QDSYD3A8STB2A) and `POST
+/// /merge-advice` (E5·1, issue_01M174ASV34JDW20XB01QN2CAG), both destined
+/// `.bosun`: Deck-to-Bosun verbs on this wire, called by Deck (never by a
+/// Python client in this repo, so both are absent from `KNOWN_LIBRARY_
+/// ROUTES`/`CALL_SITE_ROUTES` and carry their own hand-maintained `KNOWN_
+/// BOSUN_ROUTES` entries in that test file instead) — see "What is NOT
+/// here" below for why no OTHER `.bosun` entry exists.
 ///
 /// Round 2 widened the search beyond the files round 1's hand audit named
 /// — `tests/test_forwarding_allowlist_routes.py`'s own AST walk, built the
@@ -53,8 +54,8 @@ import Foundation
 /// together. And no OTHER route destined `.bosun`: 0092's and 0099's
 /// "Bosun's run-register and session-view paths" describe a route surface
 /// `bosun_registration.py` does not yet serve beyond `POST /sessions`,
-/// `/authorize` and now `/merge-reports`, and no client in this repo calls
-/// one of those remaining routes. Adding a
+/// `/authorize`, `/merge-reports` and now `/merge-advice`, and no client in
+/// this repo calls one of those remaining routes. Adding a
 /// `.bosun` entry for a route nothing serves would claim coverage this
 /// slice cannot verify. Nor is `GET /machine-certificates/{fingerprint}`:
 /// `lib/agent-platform/bosun_registration.py`'s `library_machine_verify`
@@ -181,5 +182,12 @@ public enum ForwardingAllowlist {
         // `_RegistrationHandler.do_POST` on the same mTLS listener
         // `/sessions`/`/authorize` already answer. --------------------------
         ForwardingRouteEntry(route: ForwardingRoute(method: "POST", path: "/merge-reports"), destination: .bosun),
+
+        // --- the Bosun (E5·1, issue_01M174ASV34JDW20XB01QN2CAG): Deck's
+        // pre-merge advice ask, read-only (confirms the PR's current head
+        // and the linked work item's state on GitHub/the Library; writes
+        // nothing either way) before Deck's own Merge press. Served by the
+        // same `_RegistrationHandler.do_POST` as `/merge-reports` above. ----
+        ForwardingRouteEntry(route: ForwardingRoute(method: "POST", path: "/merge-advice"), destination: .bosun),
     ]
 }

@@ -88,6 +88,19 @@ import private_crew as PC  # noqa: E402
 import individuator_client as IC  # noqa: E402
 import model_providers as MP  # noqa: E402
 
+# Same deploy hazard as the fail-soft block below (new lib module, farm-linker
+# has not necessarily relinked it yet on every machine this runs on): an
+# unlinked model_switch must not crash every spawn. The fail-closed direction
+# for model-switch specifically is to refuse a model-changing override rather
+# than silently skip the checks it used to run inline — see
+# `_spawn_override_preflight`'s own `MS is None` branch.
+try:
+    import model_switch as MS  # noqa: E402
+except ImportError as _e:  # pragma: no cover — deploy-window only
+    MS = None
+    print(f"agentctl: model_switch unavailable ({_e}); a model-changing --model "
+          f"override will be refused until install.sh links it.", file=sys.stderr)
+
 # A NEW lib module is a deploy hazard, and the obvious guard is worse than the hazard.
 #
 # `~/.local/lib/agent-platform` is a directory of PER-FILE symlinks into the repo, so the
@@ -583,9 +596,11 @@ def resolve_agent(name: str, repo: str | None = None, agents_dir: str | None = N
 
     Resolution order (ARCH-177, E9·5):
       1. `--agents-dir` override → read `<agents_dir>/<name>.md` off disk.
-      2. repo-local → if `repo` is a `_local_agent_repos()` internal app, read
-         `<root>/<repo>/.claude/agents/<name>.md`. Returns BEFORE any
-         Library call, so an internal app's spawn never reaches the Library.
+      2. repo-local → if `repo` is a `_local_agent_repos()` internal app,
+         resolve its primary checkout with `worktrees._primary_for`
+         (depth-1 or nested below the root) and read
+         `<primary>/.claude/agents/<name>.md`. Returns BEFORE any Library
+         call, so an internal app's spawn never reaches the Library.
       3. the Library's served definition (`GET /reference/documents`). Nothing
          is read from the knowledge index or the checkout. An unreachable
          Library, or an agent it does not hold, refuses the dispatch
@@ -608,7 +623,15 @@ def resolve_agent(name: str, repo: str | None = None, agents_dir: str | None = N
     if agents_dir:
         local_dir = Path(agents_dir).expanduser()
     elif repo in _local_agent_repos():
-        local_dir = _root() / repo / ".claude" / "agents"
+        try:
+            local_dir = W._primary_for(repo) / ".claude" / "agents"
+        except (ValueError, OSError):
+            # ValueError: `repo` names no known primary. OSError: `_primary_for`'s
+            # own unknown-repo message lists every discovered primary
+            # (`discover_primaries`), which can itself raise OSError reading the
+            # root — refuse the same way either way, naming the directory it tried.
+            raise SystemExit(
+                f"agent {name!r} not found in {_root() / repo / '.claude' / 'agents'}")
     if local_dir is not None:
         source_path = local_dir / f"{name}.md"
         if not source_path.is_file():
@@ -986,7 +1009,7 @@ def _checkout_item_grant(issue_id: str, *, owner: str | None, run_id: str | None
 
 
 def _release_item_grant(issue_id: str, *, owner: str | None,
-                        credential: Path | None = None) -> None:
+                        credential: Path | None = None) -> bool:
     """Best-effort `POST /items/{id}/release` on the Library's fixed address.
 
     Never raises: a release that fails — the credential is unreadable, or the
@@ -996,6 +1019,14 @@ def _release_item_grant(issue_id: str, *, owner: str | None,
     call slip's own grant) rather than masking whatever
     `resolve_agent_from_grant` is already returning or raising from the `try`
     this runs in `finally` for.
+
+    Returns whether the lease is known to be clear: `True` for a 200, or a
+    404 — nothing to release is fine and silent, printing nothing — `False`
+    for every other failure, including the Library being unreachable.
+    `_checkout_and_redeem_card`'s own unreachable-checkout case
+    (issue_01M8JG6AV9HYS5CYGF3H1TD165) reads this to decide whether its
+    refusal must name the lease it could not confirm was cleared; every
+    other caller here still discards it, as it always has.
 
     `credential`, passed through to `_library_post`: `resolve_agent_from_grant`
     passes the crew file it resolved for the same checkout, never `None`,
@@ -1014,12 +1045,16 @@ def _release_item_grant(issue_id: str, *, owner: str | None,
     except SystemExit as e:
         print(f"  grant materialization: could not release the checkout lease on "
               f"{issue_id!r} ({e}); it will lapse on its own TTL", file=sys.stderr)
-        return
+        return False
+    if status == 404:
+        return True
     if status != 200:
         reason = parsed.get("reason") or parsed.get("error") or "unknown"
         print(f"  grant materialization: the Library refused to release the checkout "
               f"lease on {issue_id!r} (HTTP {status} {reason}); it will lapse on its "
               f"own TTL", file=sys.stderr)
+        return False
+    return True
 
 
 def _verify_grant_document(doc_id: str, expected_sha256: str, issue_id: str) -> dict:
@@ -1599,7 +1634,14 @@ def worktree_directive(worktree: Path, repo: str) -> str:
     measured leaks had no brief path to correct, so wording alone cannot reach
     the ambient floor, and a guard alone only reports damage already done.
     """
-    primary = _root() / repo
+    try:
+        primary = W._primary_for(repo)
+    except (ValueError, OSError):
+        # ValueError: `repo` names no known primary. OSError: `_primary_for`'s own
+        # unknown-repo message lists every discovered primary (`discover_primaries`),
+        # which can itself raise OSError reading the root — fail-soft to the plain
+        # join either way, the same posture the `resolve()` calls below already take.
+        primary = _root() / repo
     # A repo-local or private-crew dispatch legitimately RUNS IN the primary
     # (`keeps_primary` in `_spawn_dispatch`); every other dispatch has a worktree. Telling such a run "the primary is not
     # yours" would be false, self-contradictory (both paths are the same), and
@@ -1625,6 +1667,14 @@ def worktree_directive(worktree: Path, repo: str) -> str:
         f"- If a path you are about to write starts with `{primary}`, stop: you have "
         f"the wrong root. Translate it to your worktree and continue.\n"
     )
+
+
+# The address credited to gateway and Codex models in a `Co-Authored-By:`
+# trailer. `.invalid` is a reserved top-level domain (RFC 2606) that no
+# organisation can register, so an adopter's commit history never carries
+# another organisation's domain. The model's name in the trailer is the
+# attribution that matters; the address only has to be well-formed.
+NON_ANTHROPIC_COAUTHOR_EMAIL = "noreply@models.invalid"
 
 
 def attribution_directive(model: str, agent_name: str) -> str:
@@ -1659,7 +1709,7 @@ def attribution_directive(model: str, agent_name: str) -> str:
         f"`**Comment by {name} ({agent_name}):**` — substitute `{name}` wherever "
         f'the prompt above tells you to write "Claude".\n'
         f"- **Git commit trailers:** end commit messages with "
-        f"`Co-Authored-By: {name} <noreply@convivy.com>`, replacing any "
+        f"`Co-Authored-By: {name} <{NON_ANTHROPIC_COAUTHOR_EMAIL}>`, replacing any "
         f"`Co-Authored-By: Claude ...` line you would otherwise add.\n"
         f"This keeps the git history and PR audit trail honest about which model "
         f"actually produced the work."
@@ -1835,8 +1885,8 @@ def kb_coauthor_trailer() -> str:
     `AGENTCTL_RUN_ID` resolves, by meta.json's `model`. That field, not
     `model_resolved`, because `_respawn_in_place` rewrites `model` on fail-over
     while `model_resolved` keeps naming what the roster asked for (ARCH-378).
-    Address follows `attribution_directive`: convivy.com for gateway models,
-    anthropic.com otherwise.
+    A gateway or Codex model is credited at the reserved `.invalid` address,
+    an Anthropic-direct model at anthropic.com.
 
     Anything else (an interactive co session, an editor, no run id, an
     unreadable run dir) gets no line: no variable names the model an interactive
@@ -1861,8 +1911,10 @@ def kb_coauthor_trailer() -> str:
         return ""
     if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9._/:-]+", model):
         return ""
-    domain = "convivy.com" if is_gateway_model(model) else "anthropic.com"
-    return f"\nCo-Authored-By: {model_display_name(model)} <noreply@{domain}>"
+    address = (NON_ANTHROPIC_COAUTHOR_EMAIL
+               if (is_gateway_model(model) or is_codex_model(model))
+               else "noreply@anthropic.com")
+    return f"\nCo-Authored-By: {model_display_name(model)} <{address}>"
 
 
 def fallback_model_for(model: str) -> str | None:
@@ -2674,21 +2726,28 @@ def _spawn_override_preflight(*, model: str, parent: str | None,
     can still name a model this platform does not serve, cannot reach, or
     whose provider is disabled. Nothing on the CLI sets it: the only caller
     that passes it is `_spawn_dispatch`, from a record it just parsed.
+
+    Conditions 1-4 are `model_switch.refusal` (E27 slice 1, CQ·764): the same
+    function `cmd_switch_model` calls, so a dispatch override and a running
+    run's model switch refuse on the same condition. `MS is None` (the
+    module not yet linked by install.sh on this machine) fails closed —
+    refusing the override — rather than silently skipping checks dispatch
+    used to run inline.
     """
-    if not _model_known(model):
-        # `model` can now arrive off a work item (slice 2), a store this process
-        # does not control, so it is sanitised where it is echoed.
-        return f"resolves to {SC.sanitise(model, max_len=80)!r}, which this platform does not serve"
-    _provider_block = _provider_refusal_for(model)
-    if _provider_block is not None:
-        return _provider_block
-    if is_gateway_model(model):
-        try:
-            _gateway_virtual_key()
-        except SpawnPreflightError:
-            return "no credential covers it"
-        if not _gateway_reachable():
-            return f"its provider ({_gateway_url()}) is unreachable"
+    if MS is None:
+        return "model_switch is not linked, so the override cannot be checked; run install.sh"
+    _refusal = MS.refusal(
+        model,
+        model_known=_model_known,
+        is_gateway_model=is_gateway_model,
+        provider_refusal_for=_provider_refusal_for,
+        gateway_virtual_key=_gateway_virtual_key,
+        gateway_reachable=_gateway_reachable,
+        gateway_url=_gateway_url,
+        credential_error=SpawnPreflightError,
+    )
+    if _refusal is not None:
+        return _refusal[1]
     if origin_exempt:
         return None
     return _model_override_refusal(parent)
@@ -4290,7 +4349,23 @@ def _checkout_and_redeem_card(issue_id: str, run_id: str, *, repo: str | None,
     (an "already claimed" 409 included), caught here and re-raised as
     `_CardRefused` so the card step below never has a third exception type
     to handle — no lease was taken in that case, so there is nothing to
-    release. Called ONLY from `_run_session`'s own card step, after this
+    release.
+
+    The checkout can also raise `_LibraryUnreachable` (a `SystemExit`
+    subclass, caught ahead of the bare case above): the Library's own
+    `_do_checkout` takes the epic's lease and mints the slip before it
+    answers, so a timeout or connection error on the way back can still
+    leave that lease live under THIS run's own id with no slip ever
+    reaching this process to redeem or release later
+    (issue_01M8JG6AV9HYS5CYGF3H1TD165 — run-c7b9b06a's checkout ended
+    `card_refused` this way and fenced its epic's whole subtree for four
+    hours behind a run that never started). This case releases that lease,
+    under the same `owner=run_id` the checkout presented, before raising
+    `_CardRefused`; the checkout is never retried. A release that finds no
+    lease (the checkout in fact never reached the Library) is silent. A
+    release that itself fails leaves the refusal naming the lease so a
+    person reads it rather than a later 409 with no cause attached.
+    Called ONLY from `_run_session`'s own card step, after this
     run's capacity slot is already reserved and before its child is
     launched; every raise here is caught there.
 
@@ -4324,6 +4399,14 @@ def _checkout_and_redeem_card(issue_id: str, run_id: str, *, repo: str | None,
         response = _checkout_item_grant(issue_id, owner=run_id, run_id=run_id,
                                         persona=agent_name, profile=profile,
                                         credential=credential)
+    except _LibraryUnreachable as e:
+        released = _release_item_grant(issue_id, owner=run_id, credential=credential)
+        reason = str(e)
+        if not released:
+            reason += (f"; the lease this checkout may have taken under run "
+                       f"{run_id!r} on {issue_id!r} could not be released either "
+                       f"and is still live")
+        raise _CardRefused(reason) from e
     except SystemExit as e:
         raise _CardRefused(str(e)) from e
     if response.get("claimed") is False:
@@ -5011,7 +5094,8 @@ def _review_launcher_for(agent_name: str, pr) -> "Path | None":
 
 
 def _write_policy(run_dir: Path, policy, *, agent_name: str, denials_applied: bool = True,
-                  agent: dict | None = None) -> None:
+                  agent: dict | None = None,
+                  launcher_denied: "tuple[str, ...] | None" = None) -> None:
     """Record the run's effective tool policy. Best-effort: a telemetry write must
     never take down a run.
 
@@ -5021,9 +5105,23 @@ def _write_policy(run_dir: Path, policy, *, agent_name: str, denials_applied: bo
     `Policy` gains. Narrow it and the next non-serializable field kills every spawn at
     01:00, with the noqa comment sitting there implying it was already handled.
 
-    `denials_applied` is False when this path passes no `--disallowedTools` (a
-    review-class run routed through review-launch), so the denials listed here were
-    resolved but not applied by agentctl.
+    `denials_applied` is False when this path passes no `--disallowedTools` at all —
+    the denials listed here were resolved but not applied by anyone.
+
+    `launcher_denied`, when not None, names the exact tools a review-class run's own
+    launcher (`review_launch.session_command`, `RL.DISALLOWED_TOOLS` — the single
+    definition both this module and that one read, so the record of what the launcher
+    denies can never drift from the literal flag it actually passes) applies to
+    `--disallowedTools` itself, before its session starts — agentctl never passes
+    `--disallowedTools` on this path, but the launcher does, so the record says the
+    denial IS applied, in a `launcher_denied` field naming exactly the tools the
+    launcher's own flag denies. `denied`, read from `policy.as_dict()` below, is left
+    untouched: it stays the FULL resolved deny list, the same shape on every other
+    path, because `bosun_authz.permissions_from_policy_record` reads only `denied` to
+    rebuild the permission set `agentctl authz replay` replays tool calls against, and
+    its `--all-since` sweep includes review-class runs — narrowing `denied` itself to
+    only the launcher-applied tools would make that sweep under-count what a
+    review-class run was actually resolved to deny.
 
     `agent` is passed through to `_enforcement_active` so a local persona's own
     declared `tools:` grant (issue_01M6D5D0B434781TXDPMWMB2PY) records the truth —
@@ -5034,12 +5132,22 @@ def _write_policy(run_dir: Path, policy, *, agent_name: str, denials_applied: bo
     try:
         rec = policy.as_dict()
         rec["enforcement_active"] = _enforcement_active(agent_name, policy, agent)
-        rec["disallowed_tools_applied"] = denials_applied
-        if not denials_applied:
+        if launcher_denied is not None:
+            rec["launcher_denied"] = list(launcher_denied)
+            rec["disallowed_tools_applied"] = True
             rec["disallowed_tools_note"] = (
-                "review-class run routed through review-launch: agentctl passed no "
-                "--disallowedTools on this path, so the denials listed above were not "
-                "applied by agentctl.")
+                "review-class run routed through review-launch: agentctl passes no "
+                "--disallowedTools on this path, but review-launch's own "
+                "session_command applies --disallowedTools for exactly the tools "
+                "named in launcher_denied, before its session starts. denied above "
+                "is the full resolved deny list, not narrowed to launcher_denied.")
+        else:
+            rec["disallowed_tools_applied"] = denials_applied
+            if not denials_applied:
+                rec["disallowed_tools_note"] = (
+                    "review-class run routed through review-launch: agentctl passed no "
+                    "--disallowedTools on this path, so the denials listed above were not "
+                    "applied by agentctl.")
         # WAS THE LIBRARY ACTUALLY ASKED? Without this a reader of policy.json
         # cannot tell "no operator denials existed" from "the Library could not
         # be reached" — the same two-states-one-value confusion this change
@@ -9190,8 +9298,9 @@ def _run_session(*, args: argparse.Namespace, agent: dict, run_id: str,
     # resolves its own policy again (`_spawn_claude`), so a fail-over is recorded too.
     policy = _resolve_run_policy(args.agent, repo, agent, model_resolved,
                                  eval_mode=getattr(args, "eval_mode", False))
-    _write_policy(run_dir, policy, agent_name=args.agent,
-                  denials_applied=_review_launcher_for(args.agent, pr) is None, agent=agent)
+    _write_policy(run_dir, policy, agent_name=args.agent, agent=agent,
+                  launcher_denied=(RL.DISALLOWED_TOOLS
+                                   if _review_launcher_for(args.agent, pr) is not None else None))
 
     # Round 6 (knowledge#793): this run's own private object store, computed once here so
     # both the claude launch below and the post-exit import (right before _finalize_run)
@@ -9420,8 +9529,9 @@ def _run_session(*, args: argparse.Namespace, agent: dict, run_id: str,
                     if policy is not None:
                         policy.notes.append(branch_write_note)
                     _log_stream_note(run_dir, f"agentctl: {branch_write_note}\n")
-            _write_policy(run_dir, policy, agent_name=args.agent, denials_applied=_launcher is None,
-                          agent=agent)
+            _write_policy(run_dir, policy, agent_name=args.agent, agent=agent,
+                          launcher_denied=(RL.DISALLOWED_TOOLS
+                                           if _launcher is not None else None))
             if _launcher is not None:
                 cmd = _review_launch_cmd(_launcher, repo=repo, pr=pr,
                                          role=args.agent, run_id=run_id)
@@ -16384,6 +16494,82 @@ def cmd_status(args) -> int:
     return 0
 
 
+def cmd_switch_model(args: argparse.Namespace) -> int:
+    """`agentctl switch-model <run-id> --model M --reason R` (E27 slice 1,
+    CQ·764): checks whether `run_id` can be switched onto `M` and, when it
+    can, records the switch — it does not stop or restart the run; a later
+    slice reads the `switch-request.json` this writes.
+
+    Refuses on the same conditions `_spawn_override_preflight` checks for a
+    dispatch override, through the shared `model_switch.refusal`, plus here
+    a Codex target's own credential check (`is_codex_model`/
+    `codex_dispatch_refusal`, which `_spawn_override_preflight` does not
+    pass — see that function's own docstring for why), plus a run that has
+    already ended: `_resolve_run_dir_for_diagnostic` deliberately finds a
+    historical run too, and a request against one nothing will ever read
+    is refused. That last check runs inside `MS.record`'s own locked read
+    of meta.json, not here beforehand — see its docstring and
+    `MS.SwitchRefused` — so a run ending in the gap between this function's
+    other checks and that lock is refused just as a run already ended when
+    this function started is, with nothing recorded or written either
+    way."""
+    if not (args.reason and args.reason.strip()):
+        print("error: switch-model requires --reason to explain why.", file=sys.stderr)
+        return 2
+    if MS is None:
+        print("error: model_switch is not linked, so the switch cannot be checked; "
+              "run install.sh", file=sys.stderr)
+        return 2
+    target_model = model_id(args.model)
+    _refusal = MS.refusal(
+        target_model,
+        model_known=_model_known,
+        is_gateway_model=is_gateway_model,
+        provider_refusal_for=_provider_refusal_for,
+        gateway_virtual_key=_gateway_virtual_key,
+        gateway_reachable=_gateway_reachable,
+        gateway_url=_gateway_url,
+        credential_error=SpawnPreflightError,
+        is_codex_model=is_codex_model,
+        codex_dispatch_refusal=codex_dispatch_refusal,
+    )
+    if _refusal is not None:
+        condition, message = _refusal
+        print(f"error: {condition}: {message}", file=sys.stderr)
+        return 2
+    run_dir, err = _resolve_run_dir_for_diagnostic(args.run_id)
+    if run_dir is None:
+        return err
+    # `from_model` and the ended_at refusal are both read from meta.json
+    # INSIDE `MS.record`'s own locked update, not here beforehand: a read
+    # made here, before that lock is held, can race the dispatcher's own
+    # ARCH-131 fail-over rewriting `model` while the run is live, and would
+    # record a stale `from` — or miss that the run ended in the gap —
+    # against the two writes `record()` makes (security-reviewer, PR #1295
+    # round 4).
+    try:
+        entry = MS.record(
+            target="run",
+            id=args.run_id,
+            to_model=target_model,
+            reason=args.reason,
+            is_gateway_model=is_gateway_model,
+            is_codex_model=is_codex_model,
+            runs_root=RUNS_ROOT,
+            run_meta_dir=run_dir,
+        )
+    except MS.SwitchRefused as exc:
+        print(f"error: run {args.run_id} already ended at {exc.ended_at}; "
+              f"refusing to switch its model", file=sys.stderr)
+        return 2
+    # `run_dir` is denied for writing by the sandboxed run itself (the same
+    # deny rule `meta.json` relies on — see `_record_tool_session_marker`'s
+    # docstring), so this file is a request the run cannot forge or erase.
+    T.write_owner_only(run_dir / "switch-request.json", json.dumps(entry, indent=2) + "\n")
+    print(f"switch recorded: {entry['from']} -> {entry['to']}")
+    return 0
+
+
 # `result` exit codes. Distinct from `wait`'s 2/3/4 so a caller chaining the two can
 # tell which command spoke. 1 (no such run) matches `status` and `wait`.
 EXIT_RESULT_UNKNOWN_RUN = 1
@@ -20601,6 +20787,63 @@ def _kb_merge_admission_poll_sleep(seconds: float) -> None:
     time.sleep(seconds)
 
 
+def _merge_admission_gate(label: str, repo: str, number: int, head_sha: str, *,
+                          requester: str,
+                          check_wait: float = 0.0) -> int | None:
+    """Ask the Library's `POST /merge/admission` whether an agent merge of
+    `repo#number` at exactly `head_sha` may proceed — its own gate on every
+    agent-merge path (CQ·534, its epic E39; library-protocol §6.7).
+
+    Returns `None` when the merge is admitted. Otherwise returns the exit
+    code the caller must return instead of merging: 2 when the Library
+    cannot be asked at all (a transport failure, a non-200, or a malformed
+    answer), 1 when it answers with a refusal. There is no path here that
+    reads an unaskable Library as permission: a caller that merged on its
+    own gate alone would reopen exactly the gap this route closes.
+
+    `label` is the calling command's name, which every message is prefixed
+    with. `requester` is that command's own name, sent so the Library's
+    admission record names which command asked: one shared name would leave
+    a `docs merge` and a `kb merge` indistinguishable in that record.
+
+    A refusal whose `missing` entries are all `retryable: true` means the
+    Library's own check has not caught up to this exact head yet, so this
+    re-asks at the same head until `check_wait` elapses (knowledge#1132).
+    Any non-retryable entry, an empty or absent `missing`, or an exhausted
+    wait refuses.
+    """
+    import issue_client as IC  # noqa: PLC0415 — lazy, like the other kb helpers
+    admission_deadline = time.monotonic() + check_wait
+    while True:
+        try:
+            admission = IC.check_merge_admission(repo, number, head_sha, requester)
+        except IC.MergeAdmissionError as e:
+            print(f"{label}: refused — could not ask the Library for merge admission "
+                  f"on {repo}#{number} at {head_sha[:12]}: {e}", file=sys.stderr)
+            return 2
+        if not admission.get("enforced", True):
+            print(f"{label}: {repo}#{number} — the Library reports merge admission "
+                  f"enforcement off")
+        if admission.get("approved") is True:
+            return None
+        missing = admission.get("missing") or []
+        all_retryable = bool(missing) and all(m.get("retryable") is True for m in missing)
+        if all_retryable and time.monotonic() < admission_deadline:
+            _kb_merge_admission_poll_sleep(KB_MERGE_ADMISSION_POLL_SECS)
+            continue
+        print(f"{label}: refused — the Library did not admit {repo}#{number} at "
+              f"{head_sha[:12]}: {admission.get('reason', '')}", file=sys.stderr)
+        for m in missing:
+            named = m.get("role") or m.get("workflow")
+            detail = f": {m['detail']}" if m.get("detail") else ""
+            print(f"  - {m.get('kind')}" + (f" ({named})" if named else "") + detail,
+                  file=sys.stderr)
+        if all_retryable:
+            print(f"{label}: {repo}#{number}'s head at {head_sha[:12]} may still "
+                  f"finish reporting; re-run {label}.", file=sys.stderr)
+        return 1
+
+
 def cmd_kb_merge(args) -> int:
     """Merge a knowledge PR the Library opened, once its review cycle passed
     (platform/decisions/0078): once an earlier APPROVE carries to its
@@ -20794,37 +21037,11 @@ def cmd_kb_merge(args) -> int:
     # `facts.head_sha` until approved or `--check-wait` elapses. Any entry that
     # isn't retryable, or an empty/absent `missing`, refuses immediately exactly
     # as before; an exhausted wait refuses too, naming the last answer.
-    import issue_client as IC  # noqa: PLC0415 — lazy, like the other kb helpers
-    admission_deadline = time.monotonic() + args.check_wait
-    while True:
-        try:
-            admission = IC.check_merge_admission(repo, facts.number, facts.head_sha,
-                                                 "agentctl kb merge")
-        except IC.MergeAdmissionError as e:
-            print(f"kb merge: refused — could not ask the Library for merge admission "
-                  f"on {repo}#{pr} at {facts.head_sha[:12]}: {e}", file=sys.stderr)
-            return 2
-        if not admission.get("enforced", True):
-            print(f"kb merge: {repo}#{pr} — the Library reports merge admission "
-                  f"enforcement off")
-        if admission.get("approved") is True:
-            break
-        missing = admission.get("missing") or []
-        all_retryable = bool(missing) and all(m.get("retryable") is True for m in missing)
-        if all_retryable and time.monotonic() < admission_deadline:
-            _kb_merge_admission_poll_sleep(KB_MERGE_ADMISSION_POLL_SECS)
-            continue
-        print(f"kb merge: refused — the Library did not admit {repo}#{pr} at "
-              f"{facts.head_sha[:12]}: {admission.get('reason', '')}", file=sys.stderr)
-        for m in missing:
-            named = m.get("role") or m.get("workflow")
-            detail = f": {m['detail']}" if m.get("detail") else ""
-            print(f"  - {m.get('kind')}" + (f" ({named})" if named else "") + detail,
-                  file=sys.stderr)
-        if all_retryable:
-            print(f"kb merge: {repo}#{pr}'s head at {facts.head_sha[:12]} may still "
-                  f"finish reporting; re-run kb merge.", file=sys.stderr)
-        return 1
+    admission_rc = _merge_admission_gate("kb merge", repo, facts.number,
+                                         facts.head_sha, requester="agentctl kb merge",
+                                         check_wait=args.check_wait)
+    if admission_rc is not None:
+        return admission_rc
 
     # Minted fresh here, every time, whatever waited above: the rebuild's own
     # token (when one ran) was already spent on that push, and either the
@@ -20854,6 +21071,12 @@ def cmd_docs_merge(args) -> int:
     decision computed in-process via `_review_status_decision` — never by
     running `review-status` as a subprocess and parsing its output.
     `--dry-run` decides and reports without merging.
+
+    Once every condition holds, this asks the Library's own
+    `POST /merge/admission` (CQ·534, its epic E39) whether the merge may
+    proceed, naming the exact head it is about to merge, and obeys the
+    answer: a refusal, or a Library this cannot reach, refuses the merge
+    rather than falling back to this command's own gate alone.
     """
     import docs_merge as DM  # noqa: PLC0415 — lazy, like the other kb helpers
     import kb_merge as KM  # noqa: PLC0415
@@ -20958,6 +21181,15 @@ def _docs_merge_decide(args, DM, KM, repo, pr, number, config, config_error,
         print(f"docs merge: {repo}#{pr} at {head[:12]} — every condition holds. "
               f"--dry-run, so nothing was merged.")
         return 0
+
+    # The Library's own gate on this agent-merge path (CQ·534, its epic E39),
+    # asked once every condition above holds and with the exact head the merge
+    # below is pinned to. Before the merge token is minted, as `kb merge`
+    # orders it, so a refusal acquires no merge credential.
+    admission_rc = _merge_admission_gate("docs merge", repo, number, head,
+                                         requester="agentctl docs merge")
+    if admission_rc is not None:
+        return admission_rc
 
     problem = DM.key_problem(config.key_path)
     if problem:
@@ -22479,6 +22711,22 @@ def _publish_repo_name(wt: Path) -> str:
     return wt.name.split(".", 1)[0]
 
 
+def _import_live_objects_before_fetch(wt: Path) -> None:
+    """Fold every live run's own private object store into `wt`'s shared one
+    (`RS.import_live_private_objects`, issue_01M8GJ5DC267GQC4EW75NJ948K) — narrows,
+    never closes, the window in which a live run's branch ref has moved in the
+    shared ref store before its own commit is imported, breaking a fetch that
+    shares `wt`'s objects with "bad object". The helper for every fetch in
+    `cmd_publish` and `cmd_pr_open` that is NOT a `publish_scan.
+    refresh_remote_tracking_refs` call — that function folds every live store in
+    for itself, so a call site that goes through it must not call this too, or
+    the same live stores are imported twice back to back for no reason. A no-op
+    when `wt` is not a git checkout at all."""
+    git_dir = RS.git_common_dir(wt)
+    if git_dir is not None:
+        RS.import_live_private_objects(git_dir)
+
+
 def cmd_publish(args) -> int:
     """Push a worktree's current branch to origin and verify origin == local HEAD.
 
@@ -22716,7 +22964,14 @@ def cmd_publish(args) -> int:
     # another worktree sharing this repo's ref store; hit for real on
     # 2026-10-23, a pre-push refresh failing with "bad object
     # refs/heads/<branch>" while another worktree's coder was committing) —
-    # still refuses below.
+    # still refuses below. `publish_scan.refresh_remote_tracking_refs` itself folds
+    # every live run's own private store into the shared one before its own fetch
+    # (issue_01M8GJ5DC267GQC4EW75NJ948K), narrowing — never closing — that exact
+    # window rather than only tolerating its failure: a run can still commit in the
+    # gap between that import and the fetch it precedes. Not reimplemented at this
+    # call site (nor at the push's own refresh, below) — only the post-push
+    # verification fetch further down is a plain `git fetch`, outside that helper,
+    # and imports for itself.
     #
     # When `origin` IS a github.com remote, this fetches over https with a
     # minted convivy-bosun READ token (E10 S10a, platform/specs/github-
@@ -22828,10 +23083,13 @@ def cmd_publish(args) -> int:
             # push itself either, E10 S2, and may not even be reachable). A failed
             # fetch refuses exactly like a failed mint: nothing pushed, printed
             # why, fail closed. Shared with `_content_scan_gate`'s other two
-            # call sites (`publish_scan.refresh_remote_tracking_refs`) rather
-            # than reimplemented here; skipped only when `PS` itself is
-            # unlinked (the one case `_content_scan_gate`, called right below
-            # regardless, already refuses cleanly on its own).
+            # call sites (`publish_scan.refresh_remote_tracking_refs`, which
+            # also folds every live run's own private store into the shared one
+            # before its own fetch — issue_01M8GJ5DC267GQC4EW75NJ948K — so this
+            # call site does not import again on top of it) rather than
+            # reimplemented here; skipped only when `PS` itself is unlinked (the
+            # one case `_content_scan_gate`, called right below regardless,
+            # already refuses cleanly on its own).
             if PS is not None:
                 refresh = PS.refresh_remote_tracking_refs(wt, push_url, "origin", env=push_git_env)
                 if refresh.returncode != 0:
@@ -22867,6 +23125,13 @@ def cmd_publish(args) -> int:
                 # does not update any local remote-tracking ref on its own, so the
                 # verification below reads a fetch run over the SAME url and token,
                 # into the exact ref the old `origin`-push left git to update for us.
+                # `_import_live_objects_before_fetch` here: unlike the two refreshes
+                # above, this is a plain `git fetch`, not a `publish_scan.
+                # refresh_remote_tracking_refs` call, so nothing else imports for it
+                # first — and it shares `wt`'s objects exactly like those two, with a
+                # live sibling run able to have advanced a ref in the moment since
+                # the push.
+                _import_live_objects_before_fetch(wt)
                 subprocess.run(
                     ["git", "-C", str(wt), "fetch", push_url,
                      f"+refs/heads/{branch}:refs/remotes/origin/{branch}"],
@@ -23368,6 +23633,13 @@ def _pr_open_write_pr(args, git, branch: str, head: str, base: str, wt: Path,
     # failed mint fetches nothing, named on stderr, and the ARCH-055 check
     # right below is what catches a ref a skipped fetch left stale, exactly
     # as it already catches a ref a failed ambient fetch left stale.
+    #
+    # `_import_live_objects_before_fetch` here, before either branch: this fetch
+    # shares `wt`'s objects with every other checkout of the same repository, so a
+    # live sibling run's own unimported commit can break it the same way it breaks
+    # `cmd_publish`'s own fetches (issue_01M8GJ5DC267GQC4EW75NJ948K). Narrows the
+    # window; does not close it.
+    _import_live_objects_before_fetch(wt)
     fetch_slug = _pr_open_repo_slug(wt)
     if fetch_slug is None:
         git("fetch", "origin", branch)
@@ -24226,7 +24498,9 @@ def _skipped_checks(rollup: list, path_map: dict | None = None) -> list:
 
     The caller decides what to do with these: a DRAFT is blocked anyway and its
     skips are expected, but a READY pr with a skipped required check has not been
-    tested and must not pass.
+    tested and must not pass. `_skip_exempt_from_base_workflow`, called at the
+    review-status call site below, drops a name from this list only when the
+    job that produced it is itself gated off pull_request events.
     """
     out = []
     for c in _latest_per_check(rollup, path_map):
@@ -24293,6 +24567,318 @@ def _workflow_path_map(repo: str, sha: str, env: dict | None = None) -> dict[int
         return None
 
 
+# The literal `if:` conditions (either quoting) that exempt a job from the
+# untested-skip refusal when it is the WHOLE condition — see
+# `_skip_exempt_from_base_workflow` for why only these two, and only whole,
+# qualify.
+_PULL_REQUEST_EXEMPT_IF_CONDITIONS = frozenset({
+    "github.event_name != 'pull_request'",
+    'github.event_name != "pull_request"',
+})
+
+_WRAPPED_EXPR_RE = re.compile(r'^\$\{\{\s*(.*?)\s*\}\}$', re.DOTALL)
+
+
+def _is_pull_request_only_condition(raw_if: str | None) -> bool:
+    """True iff `raw_if` (a job's `if:` value, as literal text) is exactly
+    `github.event_name != 'pull_request'` — either quoting of the string
+    literal, with or without the `${{ }}` wrapper — and nothing else. Any
+    other condition, including one that merely includes this as a clause
+    (`... && github.event_name != 'pull_request'`), does not match: this
+    answers "is the job exempt", not "does it ever check the event name"."""
+    s = (raw_if or "").strip()
+    m = _WRAPPED_EXPR_RE.match(s)
+    if m:
+        s = m.group(1)
+    return s in _PULL_REQUEST_EXEMPT_IF_CONDITIONS
+
+
+def _parse_workflow_jobs(text: str) -> dict:
+    """{job_id: {"name": str | None, "if": str | None}} for every job directly
+    under a GitHub Actions workflow's top-level `jobs:` key.
+
+    Deliberately NOT a YAML parser — it locates the `jobs:` key at column 0,
+    then reads each job's own key (by indentation matching the first job key
+    found) and, within a job, its own `name:`/`if:` scalar (by indentation
+    matching the first scalar found directly under that job). Anything
+    nested deeper — steps, strategy.matrix, a step's own `if:` — sits at a
+    greater indentation and is skipped. Anchors, flow mappings, and
+    multi-line scalar values are out of scope; a job that uses one of those
+    for `if:` or `name:` is read as having neither, which
+    `_skip_exempt_from_base_workflow` already treats as un-exempt.
+
+    Returns `{}` when `jobs:` is absent at column 0 or the text is empty —
+    never raises on malformed input."""
+    jobs: dict = {}
+    lines = text.splitlines()
+    n = len(lines)
+    i = 0
+    while i < n and not re.match(r'^jobs:\s*(#.*)?$', lines[i]):
+        i += 1
+    i += 1
+    job_indent = None
+    cur_job = None
+    body_indent = None
+    key_re = re.compile(r'^([A-Za-z_][A-Za-z0-9_.-]*):\s*(.*)$')
+    while i < n:
+        raw_line = lines[i]
+        i += 1
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith('#'):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(' '))
+        m = key_re.match(stripped)
+        if job_indent is None:
+            if not m:
+                continue
+            job_indent = indent
+        if indent < job_indent:
+            break
+        if indent == job_indent:
+            if not m:
+                continue
+            cur_job = m.group(1)
+            jobs[cur_job] = {"name": None, "if": None}
+            body_indent = None
+            continue
+        if cur_job is None or not m:
+            continue
+        if body_indent is None:
+            body_indent = indent
+        if indent != body_indent:
+            continue
+        key, value = m.group(1), m.group(2).strip()
+        if key == "name":
+            jobs[cur_job]["name"] = value
+        elif key == "if":
+            jobs[cur_job]["if"] = value
+    return jobs
+
+
+def _unique_job_rendering(jobs: dict, name: str) -> tuple[str, dict] | None:
+    """`(job_id, info)` for the single job in `jobs` whose rendered name —
+    its own `name:`, or its job id when it declares none — equals `name`;
+    None when zero or more than one job renders that name.
+
+    A second job with the same rendered name makes "the job behind this
+    check" ambiguous, which `_skip_exempt_from_base_workflow` must not
+    resolve by guessing the first match: the same "stays un-counted rather
+    than guessed" rule it already applies to every other unresolvable case."""
+    matches = [(jid, info) for jid, info in jobs.items()
+              if (info.get("name") or jid) == name]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _pr_base_sha(repo: str, pr: str, env: dict | None = None) -> str | None:
+    """The PR's base commit SHA. `gh pr view --json` has no `baseRefOid`
+    field, so this reads the REST pulls endpoint instead. None on any read
+    or parse failure, never a guess — a caller resolving a workflow file
+    must know it is reading the BASE commit, not some other one."""
+    payload = _gh_api_json(f"repos/{repo}/pulls/{pr}", env=env)
+    if not isinstance(payload, dict):
+        return None
+    base = payload.get("base")
+    sha = base.get("sha") if isinstance(base, dict) else None
+    return sha if isinstance(sha, str) and sha else None
+
+
+def _read_text_file_at_ref(repo: str, ref: str, path: str,
+                           env: dict | None = None) -> str | None:
+    """The text of `path` in `repo` at git ref `ref`, via the contents API's
+    base64-encoded response. None on any read, decode, or missing-file
+    failure — including a `path` that does not exist at `ref` at all.
+    `_skip_exempt_from_base_workflow` calls this once for the PR's BASE
+    commit and once for its HEAD, for every workflow path a skipped check
+    resolves to — an exemption must agree at both."""
+    payload = _gh_api_json(f"repos/{repo}/contents/{path}?ref={ref}", env=env)
+    if not isinstance(payload, dict) or payload.get("encoding") != "base64":
+        return None
+    content = payload.get("content")
+    if not isinstance(content, str):
+        return None
+    try:
+        return base64.b64decode(content).decode("utf-8", errors="replace")
+    except (ValueError, TypeError):
+        return None
+
+
+def _check_workflow_key(c: dict, path_map: dict | None) -> tuple[str, str] | None:
+    """The (workflow path, name) KEY `_latest_per_check` would use for check
+    `c`, or None when it cannot be resolved (no `path_map`, no parseable run
+    id, or the run id is absent from the map). A key that cannot be resolved
+    never matches any exemption — the same "stays counted rather than
+    guessed" rule `_skip_exempt_from_base_workflow` already applies."""
+    if path_map is None:
+        return None
+    run_id = _run_id_from_details_url(c.get("detailsUrl") or "")
+    if run_id is None:
+        return None
+    wf_path = path_map.get(run_id)
+    if not wf_path:
+        return None
+    return (wf_path, c.get("name") or c.get("context") or "?")
+
+
+def _skipped_check_keys(rollup: list, path_map: dict | None) -> list:
+    """`[(key, name), ...]` for every skipped check, pairing each with the
+    same (workflow path, name) KEY `_latest_per_check` uses (via
+    `_check_workflow_key`; None when unresolvable). Paired with
+    `_skipped_checks`, which returns the bare names alone: matching an
+    exemption against a bare name lets a same-named skip from a DIFFERENT,
+    non-exempt workflow get dropped alongside the real exempt one (the
+    shadow-workflow concern from PR #182, reapplied here — a head-side
+    workflow can add its own job also named `build` that also skips)."""
+    return [(_check_workflow_key(c, path_map), c.get("name") or c.get("context") or "?")
+            for c in _latest_per_check(rollup, path_map)
+            if (c.get("conclusion") or "").upper() == "SKIPPED"]
+
+
+def _skip_exempt_from_base_workflow(repo: str, pr: str, rollup: list, skipped: list,
+                                    path_map: dict | None, head_sha: str,
+                                    env: dict | None = None) -> tuple:
+    """`(exempt_keys, base_sha)`. `exempt_keys` is a set of (workflow path,
+    name) KEYS — never bare names — identifying the checks from `skipped`
+    whose GitHub Actions job is gated off pull_request events by the
+    repository's OWN workflow, on BOTH the PR's base and its head. The false
+    pass `_skipped_checks` exists to stop is a job that never ran at all, and
+    a job a repo's own workflow deliberately excludes from pull_request
+    events (`if: github.event_name != 'pull_request'`) was never going to run
+    on this PR either way. On convivy/www's `build-deploy.yml`, `build` and
+    `deploy` carry exactly that condition and only `preview` runs on a PR;
+    every www PR read FAIL forever (www#16 2026-09-12, www#24 2026-11-28)
+    with no push or re-run able to clear it.
+
+    The key is (workflow path, name), not the bare name, for the same reason
+    `_latest_per_check` keys that way (PR #182): a head-side workflow can add
+    a SECOND job also named `build` that also skips, and matching on the
+    bare name would exempt it too, laundering out a skip whose own workflow
+    is not actually gated. `_check_workflow_key`/`_skipped_check_keys` carry
+    that key through to the caller's filtering step.
+
+    BOTH the base commit's workflow file and the HEAD commit's are read and
+    must agree — GitHub runs the job definitions on the HEAD, never the
+    base's, so a base-only check answers the wrong question. Round 1 read
+    only the base and resolved the job by name alone: a head could rename
+    an untested, always-run job (say `tests`) to the exempt job's rendered
+    name (`build`) and set its own `if:` to `false`, and the base-side
+    lookup would then find base's real `build` (gated, exempt) under that
+    name and drop the renamed `tests` from the skip list, even though the
+    job GitHub actually ran under that name on the head was never the exempt
+    one. `base_sha` is returned alongside `exempt_keys` so the caller can
+    reuse this same base commit elsewhere (checking that the SUCCESS which
+    permits an exemption itself comes from a workflow present at the base)
+    without a second API call.
+
+    A key is exempt only when ALL of: it resolves via `_check_workflow_key`;
+    the workflow file at that path is readable at BOTH the base and the head
+    commit; `_unique_job_rendering` finds exactly one job rendering the
+    check's name in EACH of the two files; those two are the SAME job id;
+    and that job's `if:` is `_is_pull_request_only_condition` in BOTH files.
+    Any other outcome — an unreadable base or head file, a name rendered by
+    zero or more than one job in either file, a job id that differs between
+    the two, or a condition that fails to match in either — leaves that key
+    un-exempt. The skip stays counted rather than guessed past.
+
+    The caller — the gate itself, not this function — decides whether an
+    exempt key is actually DROPPED from the skip list: only when at least
+    one other check on the head completed with conclusion SUCCESS from a
+    workflow present at the base, so a PR where everything skipped (even an
+    exempt everything) still fails, and a PR cannot buy the exemption with a
+    trivial always-green workflow of its own."""
+    if not skipped or path_map is None:
+        return set(), None
+    base_sha = _pr_base_sha(repo, pr, env=env)
+    if not base_sha:
+        return set(), None
+    workflow_cache: dict = {}
+    exempt: set = set()
+    for c in _latest_per_check(rollup, path_map):
+        name = c.get("name") or c.get("context") or "?"
+        if name not in skipped:
+            continue
+        key = _check_workflow_key(c, path_map)
+        if key is None:
+            continue
+        wf_path, _ = key
+        if wf_path not in workflow_cache:
+            base_text = _read_text_file_at_ref(repo, base_sha, wf_path, env=env)
+            head_text = _read_text_file_at_ref(repo, head_sha, wf_path, env=env)
+            workflow_cache[wf_path] = (
+                _parse_workflow_jobs(base_text) if base_text is not None else None,
+                _parse_workflow_jobs(head_text) if head_text is not None else None,
+            )
+        base_jobs, head_jobs = workflow_cache[wf_path]
+        if not base_jobs or not head_jobs:
+            continue
+        base_job = _unique_job_rendering(base_jobs, name)
+        head_job = _unique_job_rendering(head_jobs, name)
+        if base_job is None or head_job is None:
+            continue
+        base_jid, base_info = base_job
+        head_jid, head_info = head_job
+        if base_jid != head_jid:
+            continue
+        if (_is_pull_request_only_condition(base_info.get("if")) and
+                _is_pull_request_only_condition(head_info.get("if"))):
+            exempt.add(key)
+    return exempt, base_sha
+
+
+def _success_from_base_workflow(repo: str, rollup: list, path_map: dict | None,
+                                base_sha: str | None, head_sha: str,
+                                env: dict | None = None) -> bool:
+    """True iff some check on the head completed with conclusion SUCCESS AND
+    the job behind it passes the same identity test `_skip_exempt_from_base_
+    workflow` applies on the skip side, via `_unique_job_rendering`: exactly
+    one job renders that check's name in the workflow file at `base_sha` and
+    exactly one in the file at `head_sha`, those two are the SAME job id,
+    and that job's `if:` text is identical in both files.
+
+    This exists because the success that permits an exemption must itself
+    come from a job the base commit actually runs, unchanged on the head.
+    Checking only that the workflow FILE is readable at the base (round 2)
+    still let a PR add one unconditional no-op job to any workflow file that
+    already exists at base — the job itself need not have existed there —
+    and turn an all-skipped head into PASS on a repository whose real jobs
+    are all gated off pull_request events: the convivy-deck#1 false pass
+    this whole gate exists to catch, reached from the other side. A job new
+    at head, renamed, or whose condition changed between base and head does
+    not count, the same "stays un-counted rather than guessed" rule the skip
+    side applies — and `_unique_job_rendering` is reused rather than a second
+    matcher."""
+    if path_map is None or not base_sha:
+        return False
+    workflow_cache: dict = {}
+    for c in _latest_per_check(rollup, path_map):
+        if (c.get("conclusion") or "").upper() != "SUCCESS":
+            continue
+        key = _check_workflow_key(c, path_map)
+        if key is None:
+            continue
+        wf_path, name = key
+        if wf_path not in workflow_cache:
+            base_text = _read_text_file_at_ref(repo, base_sha, wf_path, env=env)
+            head_text = _read_text_file_at_ref(repo, head_sha, wf_path, env=env)
+            workflow_cache[wf_path] = (
+                _parse_workflow_jobs(base_text) if base_text is not None else None,
+                _parse_workflow_jobs(head_text) if head_text is not None else None,
+            )
+        base_jobs, head_jobs = workflow_cache[wf_path]
+        if not base_jobs or not head_jobs:
+            continue
+        base_job = _unique_job_rendering(base_jobs, name)
+        head_job = _unique_job_rendering(head_jobs, name)
+        if base_job is None or head_job is None:
+            continue
+        base_jid, base_info = base_job
+        head_jid, head_info = head_job
+        if base_jid != head_jid:
+            continue
+        if base_info.get("if") == head_info.get("if"):
+            return True
+    return False
+
+
 def _unresolved_run_ids(rollup: list, path_map: dict | None) -> set[int]:
     """Run IDs from rollup detailsUrls that are absent from path_map.
 
@@ -24345,6 +24931,23 @@ def _latest_per_check(rollup: list, path_map: dict | None = None) -> list:
     ways: a stale SKIPPED made the skip-gate refuse a PR whose suite HAD run
     (caught on this PR against live data), and a stale FAILURE keeps `_ci_is_green`
     red for a check that has since gone green.
+
+    THE LATEST RUN IS THE ONE THAT STARTED LAST, WHATEVER ITS STATUS (builder-
+    merge-rehearsal #22, 2026-11-28). The winner used to be ordered by
+    `completedAt or startedAt`, which is not one clock: a completed run's
+    `completedAt` is later than its own `startedAt`, so an earlier, slow run
+    could outrank a later run of the same check that had not finished. On that
+    PR's head a SUCCESS started 02:23:55Z, a re-run started 02:34:57Z was
+    IN_PROGRESS, the gate judged the finished success and read PASS, and every
+    merge gate built on it (kb merge, jcard-merge, docs merge) would have let a
+    PR through on a CI result a newer run may yet contradict. Runs are now
+    ordered by `startedAt` — the way `gh pr checks` reports the latest — so a
+    queued or in-progress run is the one judged, and its emptiness blocks the
+    gate (`_ci_is_green`) and is named in the refused reason
+    (`_pending_checks`). A run that has not started yet (queued) carries no
+    `startedAt`, so it supersedes any attempt that has one; two entries that
+    both lack one fall back to run id, and a legacy StatusContext, which
+    carries neither, keeps the rollup-order fallback.
 
     WHY THE KEY IS (WORKFLOW_PATH, NAME) AND NOT (WORKFLOW_NAME, NAME). Keying by
     name alone is a merge-gate bypass a PR branch can weaponize (found in security
@@ -24413,15 +25016,13 @@ def _latest_per_check(rollup: list, path_map: dict | None = None) -> list:
         # workflowName when the map is absent (API failure, legacy StatusContext,
         # or detailsUrl that doesn't carry a known run-id).
         key_source = wf
-        if path_map is not None:
-            details_url = c.get("detailsUrl") or ""
-            run_id = _run_id_from_details_url(details_url)
-            if run_id is not None:
-                path = path_map.get(run_id)
-                if path is not None:
-                    key_source = path
+        details_url = c.get("detailsUrl") or ""
+        run_id = _run_id_from_details_url(details_url)
+        if path_map is not None and run_id is not None:
+            path = path_map.get(run_id)
+            if path is not None:
+                key_source = path
         key = (key_source, name)
-        when = c.get("completedAt") or c.get("startedAt") or ""
         # "Real" means "not a skip" — it deliberately includes an IN-FLIGHT entry
         # (conclusion None), which therefore outranks a SKIPPED on the same key.
         # That is correct and not a hole: `_ci_is_green` refuses an empty
@@ -24430,11 +25031,45 @@ def _latest_per_check(rollup: list, path_map: dict | None = None) -> list:
         # not as "completed with a meaningful outcome".
         real = (c.get("conclusion") or "").upper() != "SKIPPED"
         prev = latest.get(key)
-        # `real` leads the sort key, so any real result outranks every skip on the
-        # key; among entries of equal realness, newest still wins.
-        if prev is None or (real, when, i) >= (prev[0], prev[1], prev[2]):
-            latest[key] = (real, when, i, c)
-    return [v[3] for v in latest.values()]
+        # `real` leads the comparison, so any real result outranks every skip on
+        # the key; among entries of equal realness, the latest run wins.
+        if prev is None or (real and not prev[0]) or (
+                real == prev[0] and _run_started_after(c, i, prev[1], prev[2])):
+            latest[key] = (real, c, i)
+    return [v[1] for v in latest.values()]
+
+
+def _run_started_after(c: dict, i: int, prev: dict, prev_i: int) -> bool:
+    """True iff rollup entry `c` supersedes `prev`; both are for the same check.
+
+    `startedAt` is the clock when both entries carry one; `completedAt` is
+    never used — an earlier, slow run's completion is later than its own start,
+    and ordering by it let that run outrank a LATER run that was still going
+    (builder-merge-rehearsal #22, 2026-11-28: a SUCCESS started 02:23:55Z, a
+    re-run started 02:34:57Z still IN_PROGRESS, and the gate judged the
+    finished one and read PASS).
+
+    AN ATTEMPT WITH NO `startedAt` SUPERSEDES ANY ATTEMPT THAT HAS ONE. A
+    check-run without one has not started: it is queued, so it holds no result
+    and is the attempt the gate must judge. Run id does not order the pair,
+    because `gh run rerun` re-runs a workflow run in place and keeps its id
+    (`cmd_run_rerun`), leaving a queued re-run with the same id as the success
+    it replaced. Two entries that both lack `startedAt` fall back to run id,
+    which GitHub assigns at creation, with rollup order breaking a tie; two
+    that both carry one compare on it, rollup order breaking a tie there too.
+    """
+    started = c.get("startedAt") or ""
+    prev_started = prev.get("startedAt") or ""
+    if started and prev_started:
+        return (started, i) >= (prev_started, prev_i)
+    if not started and not prev_started:
+        run_id = _run_id_from_details_url(c.get("detailsUrl") or "")
+        prev_run_id = _run_id_from_details_url(prev.get("detailsUrl") or "")
+        if run_id is not None and prev_run_id is not None:
+            return (run_id, i) >= (prev_run_id, prev_i)
+        return i >= prev_i
+    # Exactly one carries a start time, and the other is queued.
+    return not started
 
 
 def _ci_is_green(rollup: list, path_map: dict | None = None) -> bool:
@@ -24459,6 +25094,26 @@ def _ci_is_green(rollup: list, path_map: dict | None = None) -> bool:
         else:                           # in-flight CheckRun: status set, conclusion not
             return False
     return True
+
+
+def _pending_checks(rollup: list, path_map: dict | None = None) -> list:
+    """Names of checks whose latest run at the head has not finished yet.
+
+    The same collapse `_ci_is_green` uses (`_latest_per_check`), so this names
+    exactly the checks that made it refuse for want of a result: a CheckRun with
+    no conclusion yet (queued or in progress), or a legacy StatusContext still
+    PENDING or EXPECTED. A check that has genuinely failed is not pending and is
+    not listed here — the two refusals mean different things, and the caller
+    says which one happened rather than reporting both as "not green".
+    """
+    out = []
+    for c in _latest_per_check(rollup, path_map):
+        if (c.get("conclusion") or ""):
+            continue                    # completed: a result (pass or fail) exists
+        state = (c.get("state") or "").upper()
+        if not state or state in ("PENDING", "EXPECTED"):
+            out.append(c.get("name") or c.get("context") or "?")
+    return out
 
 
 CI_BLOCK_RED = 3        # the reviewed commit's CI is genuinely not green
@@ -25077,15 +25732,20 @@ def _review_post_round(pr: str, repo_full: str, repo_stamp: str, role: str,
     rest of this call, which is scoped to posting, not to reading the PR
     back. `echo=False` on the stamp read: a dropped unauthenticated stamp
     here is this helper's own business, not something review-post's stdout
-    needs to narrate a second time."""
-    import kb_merge as KM  # noqa: PLC0415 — lazy, like the other kb helpers
+    needs to narrate a second time.
+
+    The round arithmetic itself is `kb_merge.round_from_stamps` (E31 S3
+    factors it out of this function so `review_launch`'s own round count,
+    which reads its stamps through a different channel entirely, can share
+    it rather than keep a second copy); this function's own job is reading
+    and authenticating the stamps that function counts."""
     try:
+        import kb_merge as KM  # noqa: PLC0415 — lazy, like the other kb helpers
         with _gh_run_env(repo_full, "read") as env:
             view = _gh_pr_json(pr, ["headRefOid", "comments"], repo=repo_full, env=env)
             stamps = _authenticated_stamps(view, allow_unverified=False, echo=False,
                                            repo=repo_stamp, pr=pr, env=env)
-        prior_stamps = [s for s in stamps if not (run_id and s.run_id == run_id)]
-        return KM.rounds_by_role(prior_stamps, roles=(role,)).get(role, 0) + 1
+        return KM.round_from_stamps(stamps, role=role, run_id=run_id)
     except Exception:  # noqa: BLE001 — display only; a failed read renders `?`
         return None
 
@@ -26621,13 +27281,31 @@ def cmd_git(args) -> int:
     child runs, so a trace setting in this process's own environment cannot
     print that header, token included, to the child's stderr or a trace file.
 
-    Does not parse the git command: GitHub refuses a write on a read token, and
-    refusing commands by their text would rebuild the string match the ruling
-    this closes replaces. Same `-R` validation and the same refusal shape as
-    `cmd_gh`, via the shared `_run_minted_read_cmd`."""
+    Does not parse the git command to decide whether to RUN it: GitHub refuses a
+    write on a read token, and refusing commands by their text would rebuild the
+    string match the ruling this closes replaces. Same `-R` validation and the
+    same refusal shape as `cmd_gh`, via the shared `_run_minted_read_cmd`.
+
+    Before a `fetch`/`pull` subcommand, folds every live run's own private object
+    store into this checkout's shared one (`RS.import_live_private_objects`,
+    issue_01M8GJ5DC267GQC4EW75NJ948K): a live run's branch ref can move in the
+    shared ref store before its own commit is imported, and a fetch against that
+    ref dies with "bad object" — hit for real by `bin/agent-platform-autopull`'s
+    own `agentctl git -R <slug> fetch origin` call (2026-10-07). Reading
+    `args.git_args[0]` here only decides whether to run that side-effect-free
+    import first, never whether to run or refuse the command itself, so it is not
+    the text-matching refusal the paragraph above rules out. Resolved against this
+    process's own cwd — the checkout the caller already `cd`ed into, since this
+    command takes no `-C` of its own (`fetch_shipwright`'s own docstring, below in
+    `bin/agent-platform-autopull`, is why)."""
     repo = args.repo
     if _refuse_malformed_gh_cmd_repo("git", repo):
         return 2
+
+    if args.git_args and args.git_args[0] in ("fetch", "pull"):
+        git_dir = RS.git_common_dir(Path.cwd())
+        if git_dir is not None:
+            RS.import_live_private_objects(git_dir)
 
     def _env_for(env: dict, token: str) -> dict:
         start = int(env.get("GIT_CONFIG_COUNT") or 0)
@@ -26923,7 +27601,10 @@ class ReviewStatusResult(NamedTuple):
     `ok`/`reasons`/`head`/`stamps` are the full decision: `reasons` is empty
     iff `ok`, and `stamps` are the authenticated review stamps this decision
     read, so a caller that also needs them (rounds-per-role) does not
-    re-authenticate.
+    re-authenticate. `exempted` names the checks `_skip_exempt_from_base_workflow`
+    found gated off pull_request events in the base workflow AND actually
+    dropped from the skip list (only `_review_status_decision` sets it;
+    `_review_status_from_checks` leaves it at the default `()`).
 
     A NamedTuple, not a dataclass: `bin/agentctl` is loaded by the test suite
     as a module never registered in `sys.modules` (`tests/conftest.py`'s
@@ -26937,6 +27618,7 @@ class ReviewStatusResult(NamedTuple):
     read_error: str | None = None
     terminal: str | None = None
     merged_at: str | None = None
+    exempted: tuple = ()
 
 
 def _review_status_decision(pr, repo, required, *, allow_unverified=False,
@@ -27074,6 +27756,10 @@ def _review_status_decision(pr, repo, required, *, allow_unverified=False,
                       file=sys.stderr)
 
     ci_green = True if ignore_ci else _ci_is_green(rollup, path_map)
+    # Which checks made it not green, and whether they are still running rather
+    # than failed — `_pending_checks` collapses the rollup exactly as
+    # `_ci_is_green` does, so this names the checks behind that False.
+    pending_ci = [] if (ignore_ci or ci_green) else _pending_checks(rollup, path_map)
     result = RP.evaluate_gate(head=head, stamps=stamps, required_agents=required,
                              ci_green=ci_green)
 
@@ -27092,6 +27778,37 @@ def _review_status_decision(pr, repo, required, *, allow_unverified=False,
     # its own, so the stale skip would otherwise satisfy this gate and assert a
     # suite that never executed. Push a commit or re-run the workflow.
     skipped = [] if (ignore_ci or draft_block) else _skipped_checks(rollup, path_map)
+
+    # A skipped check whose own job the repo's BASE workflow gates off
+    # pull_request events was never going to run on this PR — the opposite of
+    # the untested-skip false pass above, and the one that left every PR on
+    # convivy/www reading FAIL forever (www#16 2026-09-12, www#24 2026-11-28):
+    # `build-deploy.yml` gates `build`/`deploy` with
+    # `if: github.event_name != 'pull_request'`, only `preview` runs on a PR,
+    # and no push or re-run could ever clear the stale "skipped" reasons for
+    # jobs the workflow itself never schedules there. Dropped from `skipped`
+    # only when something else on this head genuinely completed — a PR where
+    # EVERY check skipped, exempt ones included, is still untested and must
+    # still fail (the convivy-deck#1 case `_skipped_checks` exists to catch).
+    exempted: list = []
+    if skipped:
+        exempt_keys, base_sha = _skip_exempt_from_base_workflow(
+            repo, pr, rollup, skipped, path_map, head, env=env)
+        if exempt_keys:
+            # The success must itself come from a workflow present at the base
+            # commit — otherwise a PR could add its own always-green workflow
+            # and turn an all-skipped head into PASS (convivy-deck#1 again,
+            # from the other side; see `_success_from_base_workflow`).
+            other_ran = _success_from_base_workflow(repo, rollup, path_map,
+                                                     base_sha=base_sha, head_sha=head,
+                                                     env=env)
+            if other_ran:
+                # Filter by (workflow path, name) KEY, not bare name: a skip
+                # whose own key is not itself exempt stays counted even when
+                # another workflow's same-named job is exempt.
+                keyed_skips = _skipped_check_keys(rollup, path_map)
+                skipped = [name for key, name in keyed_skips if key not in exempt_keys]
+                exempted = sorted({name for key, name in keyed_skips if key in exempt_keys})
 
     # THE EMPTY-ROLLUP TWIN. Zero checks is treated as vacuously green, which is
     # right for a repo with no CI and wrong for one whose suite simply never
@@ -27116,6 +27833,20 @@ def _review_status_decision(pr, repo, required, *, allow_unverified=False,
     merge_pending = (mergeable == "UNKNOWN" and not merge_conflict)
 
     reasons = list(result.reasons)
+    if pending_ci:
+        # A suite still running is not a suite that failed, and `evaluate_gate`
+        # answers both with the one line it can ("required CI is not green"). No
+        # check has failed when `_split_rollup` reports no red, so replace that
+        # line with the checks whose latest run has not finished: the gate is
+        # refusing for want of a result, and the reason should say so.
+        red_ci, _ = _split_rollup(rollup, path_map)
+        if not red_ci:
+            reasons = [r for r in reasons if r != "required CI is not green"]
+        reasons.append(
+            f"required CI is still running: {', '.join(sorted(pending_ci))}. The latest "
+            f"run of {'this check has' if len(pending_ci) == 1 else 'these checks have'} "
+            f"not finished at this head, so there is no result to judge yet. Re-check "
+            f"once it completes. (`--ignore-ci` overrides.)")
     if base_ref_changes is None:
         reasons.append(
             f"could not read PR #{pr}'s base-branch-change history (gh timeline read "
@@ -27167,7 +27898,8 @@ def _review_status_decision(pr, repo, required, *, allow_unverified=False,
                        f"recent push to {base}). Re-run once GitHub settles — a PASS while "
                        f"mergeability is unknown would silently allow a conflicting branch.")
 
-    return ReviewStatusResult(ok=not reasons, head=head, reasons=reasons, stamps=stamps)
+    return ReviewStatusResult(ok=not reasons, head=head, reasons=reasons, stamps=stamps,
+                              exempted=tuple(exempted))
 
 
 def _review_status_from_checks(pr, repo, required, env=None) -> "ReviewStatusResult":
@@ -27312,6 +28044,9 @@ def cmd_review_status(args) -> int:
             # say it plainly rather than let "CI ignored" read as "CI fine".
             print("  ! CI was NOT checked (--ignore-ci). This verdict says nothing "
                   "about whether the suite ran or passed.")
+        if decision.exempted:
+            print(f"  skipped but exempt (the base workflow gates them off pull_request "
+                  f"events, and another check on this head ran): {', '.join(decision.exempted)}.")
     else:
         for reason in decision.reasons:
             print(f"  - {reason}")
@@ -27361,7 +28096,13 @@ def cmd_jcard_merge(args: argparse.Namespace) -> int:
        decision's own authenticated stamps, already authenticated by
        `_review_status_decision` — is past the plain cap of 7.
 
-    Only once all three hold does this mint the `jcard-merge` verb's own
+    Only once all three hold does this ask the Library's own
+    `POST /merge/admission` (CQ·534, its epic E39) whether the merge may
+    proceed, naming the exact head the PASS was read at, and obey that
+    answer: a refusal, or a Library this cannot reach, refuses the merge
+    rather than falling back to this command's own gate alone.
+
+    Only once that admits does this mint the `jcard-merge` verb's own
     token, from the separate jcard merge App's key (`GA.jcard_merge_key_path()`)
     and App id (this install's `jcard_merge_app_id` operator config), and
     `PUT` the merge with `sha` set to the head the PASS was read at, so a
@@ -27413,6 +28154,15 @@ def cmd_jcard_merge(args: argparse.Namespace) -> int:
                            for role, n in over_cap)
         print(f"jcard-merge: refused — {detail}.", file=sys.stderr)
         return 1
+
+    # The Library's own gate on this agent-merge path (CQ·534, its epic E39),
+    # asked once every condition above holds and with the exact head the PUT
+    # below is pinned to. Before the merge token is minted, as `kb merge`
+    # orders it, so a refusal acquires no merge credential.
+    admission_rc = _merge_admission_gate("jcard-merge", repo, args.pr, decision.head,
+                                         requester="agentctl jcard-merge")
+    if admission_rc is not None:
+        return admission_rc
 
     try:
         app_id = operator_config.get("jcard_merge_app_id")
@@ -27705,6 +28455,16 @@ def main(argv=None) -> int:
     sp_status = sp.add_parser("status", help="show details of one run")
     sp_status.add_argument("run_id")
     sp_status.set_defaults(func=cmd_status)
+
+    sp_switch_model = sp.add_parser(
+        "switch-model",
+        help="check whether a run can switch to another model, and record the switch")
+    sp_switch_model.add_argument("run_id")
+    sp_switch_model.add_argument("--model", required=True,
+                                 help="the model to switch to (an alias or a resolved id)")
+    sp_switch_model.add_argument("--reason", default=None,
+                                 help="required — why this run is switching models")
+    sp_switch_model.set_defaults(func=cmd_switch_model)
 
     sp_result = sp.add_parser(
         "result", help="print a finished run's final text (stdout, undecorated)",

@@ -96,6 +96,7 @@ from urllib.parse import unquote
 
 import github_app as GA
 import operator_config as OC
+import run_sandbox as RS
 
 # argparse's own message when a positional's `choices=` rejects a value,
 # e.g. "argument name: invalid choice: 'acme-web' (choose from 'agent-platform',
@@ -454,7 +455,20 @@ def refresh_remote_tracking_refs(
     environment — correct for `bin/push-content-gate`'s pre-push hook, already
     running mid-`git push` under whatever credentials authorize `url` already.
     Either way, `no_replace_env` is layered on top, for the same reason every
-    other git call in this module carries it."""
+    other git call in this module carries it.
+
+    Before the fetch, folds every live run's own private object store into `wt`'s
+    shared one (`RS.import_live_private_objects`, issue_01M8GJ5DC267GQC4EW75NJ948K):
+    a live run's branch ref can move in the shared ref store before its own commit
+    is imported, and this fetch shares those same objects, so it can die on "bad
+    object" exactly like the three incidents that function's own docstring names.
+    Narrows that window; does not close it — a run can still commit in the gap
+    between this call and the fetch below. Covers both of `cmd_publish`'s own
+    calls into this function and `bin/push-content-gate`'s, since all three share
+    this one primitive rather than each importing at its own call site."""
+    git_dir = RS.git_common_dir(wt)
+    if git_dir is not None:
+        RS.import_live_private_objects(git_dir)
     return subprocess.run(
         ["git", "-C", str(wt), "fetch", "--prune", url,
          f"+refs/heads/*:refs/remotes/{remote_name}/*"],

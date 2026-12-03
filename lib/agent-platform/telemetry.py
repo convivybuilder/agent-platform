@@ -9,6 +9,7 @@ Used by `agentctl` (3.3) and any downstream tool that needs to read run data
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -20,7 +21,7 @@ import tempfile
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, IO, Iterable
+from typing import Any, Callable, IO, Iterable
 
 import builder_root as BR
 RUNS_ROOT = BR.runs_root()
@@ -725,6 +726,100 @@ def write_meta(d: Path, **fields: Any) -> None:
     write_owner_only(d / "meta.json", json.dumps(payload, indent=2) + "\n")
 
 
+META_LOCK_FILENAME = "meta.json.lock"
+
+
+def _update_meta_locked(d: Path, mutate: Callable[[dict], dict]) -> None:
+    """Hold an exclusive `fcntl.flock` on a sidecar lock file beside
+    meta.json across a read-modify-write, and replace meta.json atomically
+    (same-directory temp file plus `os.replace`), so two callers updating
+    the same run's meta.json — the dispatcher process writing its own
+    bookkeeping (the retry/fail-over fields, the live cost-ledger
+    checkpoint) and `switch-model` acting on that same live run from a
+    second process — serialise instead of one silently losing the other's
+    update, and so a reader never observes a truncated file mid-write. A
+    write or `os.replace` failure unlinks the temp file before re-raising,
+    so meta.json is left exactly as it was and no temp file is stranded
+    beside it.
+
+    `mutate` receives the parsed current dict and returns the dict to
+    write; every validation and field-freeze `update_meta` enforces runs
+    inside it, under the lock, so a raised `ValueError` leaves meta.json
+    untouched and the lock released. Same sidecar-flock-plus-atomic-replace
+    pattern `claude_trust.pre_trust_created_directory` uses for
+    `~/.claude.json`, scoped here to the one writer this module controls:
+    every `update_meta` call in this codebase goes through this function.
+    """
+    path = d / "meta.json"
+    lock_path = d / META_LOCK_FILENAME
+    lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(lock_fd, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        try:
+            cur = json.loads(path.read_text())
+            payload = mutate(cur)
+            tmp_path = d / f".meta.json.tmp.{os.getpid()}.{threading.get_ident()}"
+            tmp_fd = os.open(str(tmp_path),
+                             os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            try:
+                try:
+                    os.fchmod(tmp_fd, 0o600)
+                    os.write(tmp_fd, (json.dumps(payload, indent=2) + "\n").encode())
+                finally:
+                    os.close(tmp_fd)
+                os.replace(str(tmp_path), str(path))
+            except BaseException:
+                # A write or replace failure must not leave meta.json's temp
+                # file behind beside it — same reasoning, and the same gap
+                # closed on the same pattern, as write_cost_partial's own
+                # unlink-before-raise.
+                tmp_path.unlink(missing_ok=True)
+                raise
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    finally:
+        os.close(lock_fd)
+
+
+def update_meta_with(d: Path, fn: Callable[[dict], dict]) -> None:
+    """Read-modify-write of meta.json where the update depends on the
+    CURRENT contents — the general form `update_meta` is the common case of.
+
+    `fn` receives the parsed current dict and returns the `updates` mapping
+    `update_meta` would otherwise take as `**updates`; this function applies
+    the same write-once field freeze and `model_choice`/`cost_cap_source`
+    validation `update_meta` documents, then merges `updates` into `cur`,
+    ALL under `_update_meta_locked`'s one sidecar lock. A caller whose update
+    is built FROM a value read off meta.json (model_switch.record appending
+    to the current `model_history` list, say) must build it inside `fn`,
+    under this lock, rather than reading separately beforehand: a read
+    outside the lock can race a concurrent writer's update between that read
+    and this write, and the stale value `fn` closed over would overwrite —
+    not merge with — the concurrent write (security-reviewer, PR #1295 round
+    3: two `switch-model` calls on one run, or a `switch-model` racing the
+    dispatcher's own bookkeeping, could each drop the other's
+    `model_history` entry built this way).
+    """
+    def _mutate(cur: dict) -> dict:
+        updates = fn(cur)
+        for frozen in ("origin", "review_sha", "model_resolved"):
+            if frozen in updates and updates[frozen] != cur.get(frozen):
+                raise ValueError(
+                    f"{frozen} is immutable: cannot change "
+                    f"{cur.get(frozen)!r} to {updates[frozen]!r}"
+                )
+        if updates.get("model_choice") is not None and updates["model_choice"] not in VALID_MODEL_CHOICES:
+            raise ValueError(f"invalid model_choice: {updates['model_choice']}")
+        if (updates.get("cost_cap_source") is not None
+                and updates["cost_cap_source"] not in VALID_COST_CAP_SOURCES):
+            raise ValueError(f"invalid cost_cap_source: {updates['cost_cap_source']}")
+        cur.update(updates)
+        return cur
+
+    _update_meta_locked(d, _mutate)
+
+
 def update_meta(d: Path, **updates: Any) -> None:
     """Read-modify-write of meta.json. Used at run end to fill in `ended_at`, etc.
 
@@ -750,22 +845,12 @@ def update_meta(d: Path, **updates: Any) -> None:
     hardcoded valid literal only by convention. Extending the same field
     discipline here closes that gap before a future caller can silently write
     garbage into a field the model-lane epic's Archives record now depends on.
+
+    The read, the validation and the write all happen under
+    `_update_meta_locked`'s sidecar lock, via `update_meta_with` — see that
+    function and `_update_meta_locked` for why.
     """
-    path = d / "meta.json"
-    cur = json.loads(path.read_text())
-    for frozen in ("origin", "review_sha", "model_resolved"):
-        if frozen in updates and updates[frozen] != cur.get(frozen):
-            raise ValueError(
-                f"{frozen} is immutable: cannot change "
-                f"{cur.get(frozen)!r} to {updates[frozen]!r}"
-            )
-    if updates.get("model_choice") is not None and updates["model_choice"] not in VALID_MODEL_CHOICES:
-        raise ValueError(f"invalid model_choice: {updates['model_choice']}")
-    if (updates.get("cost_cap_source") is not None
-            and updates["cost_cap_source"] not in VALID_COST_CAP_SOURCES):
-        raise ValueError(f"invalid cost_cap_source: {updates['cost_cap_source']}")
-    cur.update(updates)
-    write_owner_only(path, json.dumps(cur, indent=2) + "\n")
+    update_meta_with(d, lambda cur: dict(updates))
 
 
 def write_prompt(d: Path, *, system: str, user: str) -> None:

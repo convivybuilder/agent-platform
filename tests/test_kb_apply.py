@@ -211,7 +211,7 @@ def test_a_write_from_a_run_names_the_model_that_ran(cage, agentctl, monkeypatch
     monkeypatch.setenv("AGENTCTL_RUN_ID", "run-abcd1234")
     msg = _apply_and_read_message(cage, agentctl)
     name = agentctl.model_display_name("deepseek/deepseek-v4-flash")
-    assert msg.rstrip().endswith(f"Co-Authored-By: {name} <noreply@convivy.com>")
+    assert msg.rstrip().endswith(f"Co-Authored-By: {name} <noreply@models.invalid>")
     assert "Opus" not in msg
 
 

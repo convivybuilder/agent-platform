@@ -186,6 +186,23 @@ INSTALL_JSON_PATH = Path("/opt/builder/install.json")
 # its one `projects.raw_document()` call — see that function's own docstring.
 REGISTRY_TOKEN_PATH = Path("/opt/builder/etc/registry-reader-token")
 
+# E31 S3: the Library review-record credentials this (root) process writes a
+# review's record with, before it ever posts the PR comment or check — same
+# root-owned-fixed-path reasoning as `REGISTRY_TOKEN_PATH` just above: this
+# process's own `HOME` (`/var/root`) is never where an install places either
+# one. `REVIEW_RECORD_TOKEN_PATH` is the general, prose-capable credential
+# (`cmd_review_post`'s own `signal_client.TOKEN_FILE`, rooted here instead of
+# under `Path.home()`); `PRIVATE_REVIEW_TOKEN_DIR` holds one verdict-only
+# `review-record-writer-<product>-token` file per private crew (CQ·557/
+# library#323), mirroring `run_verdict.PRIVATE_REVIEW_TOKEN_DIR`'s own naming
+# convention, also rooted here instead. Passed into `RL.main` as
+# `review_record_token_path`/`private_review_token_dir`; see
+# `RL._post_review_record`'s own docstring for how each is used. The
+# installer delivers these files separately; these constants do not create
+# them.
+REVIEW_RECORD_TOKEN_PATH = Path("/opt/builder/etc/review-record-token")
+PRIVATE_REVIEW_TOKEN_DIR = Path("/opt/builder/etc/private-review-tokens")
+
 # The account a reviewer session runs as when `RL.resolve_accounts` falls
 # back to the pre-CQ·665, one-entity shape (platform/decisions/0090's second
 # account; `RL._SINGLE_ENTITY_REVIEWERS_ACCOUNT` carries the same literal).
@@ -511,9 +528,21 @@ class ClaudeSession:
         # see `run`'s own docstring and `tests/test_review_launch_bin.py`.
         self._after_popen = after_popen
         self._before_group_kill = before_group_kill
+        # E31 S3: the session's full final message, set by `run` — `None`
+        # before any call, and after a timed-out or oversized run, which
+        # leaves nothing trustworthy to store as a Library record's prose.
+        self._last_review_text: "str | None" = None
 
     def home(self) -> Path:
         return Path(self._pwent.pw_dir)
+
+    def last_review_text(self) -> "str | None":
+        """The session's full final message (E31 S3), as `RL.extract_review_
+        text` parsed it from THIS run's own stdout — the SAME terminal
+        `result` event `run` already reads for the verdict, never a second
+        read of the child's stdout (which `run` does not keep around once
+        `proc.stdout.close()` runs)."""
+        return self._last_review_text
 
     def owner(self) -> "tuple[int, int]":
         """`(uid, gid)` for `self._account` — what `review_launch.main`
@@ -697,10 +726,14 @@ class ClaudeSession:
             proc.stdout.close()
 
         if timed_out:
+            self._last_review_text = None
             return 124, None
         if overflowed:
+            self._last_review_text = None
             return 125, None
-        return proc.returncode, RL.extract_verdict(b"".join(chunks), max_bytes=max_bytes)
+        full = b"".join(chunks)
+        self._last_review_text = RL.extract_review_text(full, max_bytes=max_bytes)
+        return proc.returncode, RL.extract_verdict(full, max_bytes=max_bytes)
 
 
 def _build_gate() -> "RL.ProductionGate":
@@ -785,7 +818,9 @@ def main(argv=None) -> int:
         return RL.main(argv, gate=gate, session_factory=session_factory,
                        run_dir_for=run_dir_for, caller_account=caller_account,
                        install_json_path=INSTALL_JSON_PATH,
-                       registry_token_path=REGISTRY_TOKEN_PATH)
+                       registry_token_path=REGISTRY_TOKEN_PATH,
+                       review_record_token_path=REVIEW_RECORD_TOKEN_PATH,
+                       private_review_token_dir=PRIVATE_REVIEW_TOKEN_DIR)
     except _Terminated as e:
         # The process-group kill and any token revocation already ran, via
         # the `finally` blocks the exception unwound through on its way

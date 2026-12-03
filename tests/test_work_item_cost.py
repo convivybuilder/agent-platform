@@ -505,7 +505,10 @@ def test_the_outcomes_cli_json_mode_prints_the_full_structure(
                   "lanes": {"subscription_credit": {
                       "runs": 1, "usd": 2.0, "unpriced_models": [], "cost_missing_runs": 0,
                       "fixed_items": 1, "median_fixed_item_usd": 2.0,
-                      "abandoned_items": 0, "abandoned_usd": 0.0}}}],
+                      "abandoned_items": 0, "abandoned_usd": 0.0}},
+                  "items": ["issue_A"], "reviewed_items": 1, "passed_items": 1,
+                  "review_pass_share": 1.0, "median_rounds_to_pass": 2,
+                  "median_duration_s": 120.0}],
         "coverage": {"by_agent": {"coder": {"runs_with_work_item": 1,
                                             "runs_without_work_item": 0}},
                     "by_model": {"claude-sonnet-4-6": {"runs_with_work_item": 1,
@@ -524,6 +527,87 @@ def test_the_outcomes_cli_json_mode_prints_the_full_structure(
     assert work_item_cost.main(["--outcomes", "--json", "--days", "14"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload == {**outcome, "no_work_item": no_work_item}
+
+
+def test_trial_only_applies_with_outcomes_and_refuses_otherwise(work_item_cost, capsys):
+    assert work_item_cost.main(["--trial", "model-fit-corrections"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "--trial" in captured.err and "no report written" in captured.err
+
+
+def test_trial_filters_the_outcome_table_to_that_trial_arm(
+        work_item_cost, monkeypatch, tmp_path, capsys):
+    """--trial threads a node_filter into build_outcome_table that drops every
+    run not dispatched for that trial arm (meta.trial) — what the model-fit
+    trial's own arm comparison needs."""
+    runs = tmp_path / "agent-runs"
+    runs.mkdir()
+    monkeypatch.setattr(cj, "RUNS_ROOT", runs)
+
+    def _mk_run(run_id, trial):
+        d = runs / "2026-06-10" / run_id
+        d.mkdir(parents=True)
+        meta = {"run_id": run_id, "agent": "coder", "model": "claude-sonnet-4-6",
+                "repo": "widget", "task": "", "parent_run": None, "profile": "",
+                "started_at": "2026-06-10T08:00:00Z", "billing_source": "subscription_credit",
+                "issue": "issue_A"}
+        if trial is not None:
+            meta["trial"] = trial
+        (d / "meta.json").write_text(json.dumps(meta))
+        (d / "cost.json").write_text(json.dumps(
+            {"usd": 1.0, "by_model": {"claude-sonnet-4-6": {"usd": 1.0}}}))
+        (d / "outcome.json").write_text(json.dumps({"exit_status": "completed"}))
+
+    _mk_run("run-in", "model-fit-corrections")
+    _mk_run("run-out", None)
+
+    monkeypatch.setattr(IC, "list_issues_by_state",
+                        lambda state, *a, **k: [_item("issue_A")] if state == "open" else [])
+    monkeypatch.setattr(IC, "list_corrections_queues", lambda *a, **k: [])
+
+    assert work_item_cost.main(
+        ["--outcomes", "--trial", "model-fit-corrections", "--json", "--days", "9999"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    [row] = payload["rows"]
+    assert row["runs"] == 1
+    assert row["lanes"]["subscription_credit"]["usd"] == 1.0
+
+
+def test_trial_filters_the_no_work_item_table_too(
+        work_item_cost, monkeypatch, tmp_path, capsys):
+    """--trial's docstring says it limits both tables; an unattributed run
+    dispatched for another trial arm (or no trial at all) must be left out
+    of `no_work_item` the same way a producer run is left out of `rows`."""
+    runs = tmp_path / "agent-runs"
+    runs.mkdir()
+    monkeypatch.setattr(cj, "RUNS_ROOT", runs)
+
+    def _mk_unlinked_run(run_id, trial):
+        d = runs / "2026-06-10" / run_id
+        d.mkdir(parents=True)
+        meta = {"run_id": run_id, "agent": "explainer", "model": "claude-sonnet-4-6",
+                "repo": "widget", "task": "", "parent_run": None, "profile": "",
+                "started_at": "2026-06-10T08:00:00Z", "billing_source": "subscription_credit"}
+        if trial is not None:
+            meta["trial"] = trial
+        (d / "meta.json").write_text(json.dumps(meta))
+        (d / "cost.json").write_text(json.dumps(
+            {"usd": 1.0, "by_model": {"claude-sonnet-4-6": {"usd": 1.0}}}))
+        (d / "outcome.json").write_text(json.dumps({"exit_status": "completed"}))
+
+    _mk_unlinked_run("run-in", "model-fit-corrections")
+    _mk_unlinked_run("run-out", "another-trial")
+
+    monkeypatch.setattr(IC, "list_issues_by_state", lambda state, *a, **k: [])
+    monkeypatch.setattr(IC, "list_corrections_queues", lambda *a, **k: [])
+
+    assert work_item_cost.main(
+        ["--outcomes", "--trial", "model-fit-corrections", "--json", "--days", "9999"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    [row] = payload["no_work_item"]["rows"]
+    assert row["runs"] == 1
+    assert row["usd"] == 1.0
 
 
 # --- cost_join.build_no_work_item_table, end to end (model-fit plan step 3) --

@@ -264,12 +264,13 @@ def test_main_suite_reset_lands_on_the_remote_tracking_ref(repos):
     assert head != forged
 
 
-def test_velocity_report_counts_against_the_remote_tracking_ref(repos, velocity_report, monkeypatch):
-    forged = _plant_decoys(repos)
-    monkeypatch.setattr(velocity_report, "repo_path", lambda repo: repos.checkout)
-    ref = velocity_report.main_ref("knowledge")
-    assert ref == _real_main(repos)
-    assert ref != forged
+# velocity-report is deliberately absent from this file: since
+# issue_01M8KSK3ZGYVXJR0ZKKNF90D8C (round 2) it never reads any ref from the
+# knowledge crew checkout at all — `main_ref`/`counting_path` always read
+# velocity-report's own owned mirror's `refs/heads/main`, so the checkout's
+# `origin/main` ambiguity this file guards against does not reach it. See
+# tests/test_velocity_report.py's
+# `test_counting_ignores_the_crew_checkouts_origin_remote_entirely`.
 
 
 # --- the real remote-tracking ref is ABSENT -------------------------------------
@@ -369,12 +370,6 @@ def test_the_helper_returns_none_for_an_absent_ref_and_the_sha_for_a_present_one
     assert agentctl._exact_origin_main(repos.checkout) == real
     _absent_ref_with_decoys(repos, agentctl, monkeypatch)
     assert agentctl._exact_origin_main(repos.checkout) is None
-
-
-def test_velocity_report_does_not_count_a_tag_standing_in_for_an_absent_ref(repos, agentctl, velocity_report, monkeypatch):
-    _absent_ref_with_decoys(repos, agentctl, monkeypatch)
-    monkeypatch.setattr(velocity_report, "repo_path", lambda repo: repos.checkout)
-    assert velocity_report.main_ref("knowledge") == "HEAD"
 
 
 # --- the ref vanishes AFTER the cage is built ------------------------------------

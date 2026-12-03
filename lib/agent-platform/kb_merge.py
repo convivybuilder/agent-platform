@@ -288,6 +288,34 @@ def rounds_by_role(stamps, roles=REVIEW_ROLES) -> dict[str, int]:
     return {r: len(v) for r, v in runs.items()}
 
 
+def round_from_stamps(stamps: "list[RP.ReviewStamp]", *, role: str, run_id: str = "") -> int:
+    """The round a new post for `role` is about: `role`'s prior round count among
+    `stamps` (`rounds_by_role`) plus one. Factored out of `bin/agentctl`'s
+    `_review_post_round` (E31 S2) so `review_launch`'s own round count (E31 S3) —
+    which reads its stamps through a different channel, GitHub App tokens rather
+    than `gh`, so it cannot share `_review_post_round` itself — counts through the
+    SAME arithmetic rather than a second copy that could drift from it.
+
+    `run_id`, when given, drops any stamp carrying it first (PR #1275 round 1): a
+    repost by the SAME run must not count its own earlier stamp as a prior round.
+
+    `stamps` must already be whatever authentication the caller's own channel can
+    give it — `rounds_by_role`'s own docstring: a stamp with no run-id
+    raises rather than being silently skipped, since skipping it would undercount.
+    This function does not catch that; `_review_post_round` and `review_launch`'s
+    own caller both wrap their whole read-and-count in one broad `except`, so any
+    failure here renders `?` (display only, gates nothing) rather than blocking
+    the post.
+
+    Lives beside `rounds_by_role` rather than in `review_protocol` (ARCH note,
+    issue_01M8JNSE20X5CTRMRJTTV8YC00): `review_protocol` is in
+    `bin/run-register-api`'s import closure, and a lazy `import kb_merge` inside
+    this function put kb_merge's own seven-module closure in the installer's
+    archive list even though the service never calls this function."""
+    prior = [s for s in stamps if not (run_id and s.run_id == run_id)]
+    return rounds_by_role(prior, roles=(role,)).get(role, 0) + 1
+
+
 def missing_trailers(commits: list[dict]) -> list[str]:
     """The shas of commits whose message carries no `KB-Write:` trailer."""
     rx = trailer_re()

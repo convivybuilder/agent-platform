@@ -151,6 +151,12 @@ class GitHubMergeState:
     merge_commit_sha: str | None = None
     merged_at: str | None = None
     merged_by: str | None = None
+    # The PR's current head commit, read from the same GitHub payload
+    # regardless of `merged` — bosun_merge_advice.py's pre-merge advice route
+    # (E5·1) reads this to tell Deck whether the PR has moved since it was
+    # asked to advise, which is exactly the one field this dataclass lacked
+    # when it was built only for the post-merge confirmation.
+    head_sha: str | None = None
 
 
 def confirm_merge_on_github(repo: str, pr_number: str) -> GitHubMergeState:
@@ -222,8 +228,11 @@ def confirm_merge_on_github(repo: str, pr_number: str) -> GitHubMergeState:
             f"{repo}#{pr_number}: pull request could not be read ({code})")
     if not isinstance(payload, dict):
         raise GitHubConfirmationError(f"{repo}#{pr_number}: pull request response was not an object")
+    head = payload.get("head")
+    head_sha = head.get("sha") if isinstance(head, dict) else None
+    head_sha = head_sha if isinstance(head_sha, str) else None
     if not payload.get("merged"):
-        return GitHubMergeState(merged=False)
+        return GitHubMergeState(merged=False, head_sha=head_sha)
     merge_commit_sha = payload.get("merge_commit_sha")
     merged_at = payload.get("merged_at")
     merged_by = payload.get("merged_by")
@@ -232,7 +241,8 @@ def confirm_merge_on_github(repo: str, pr_number: str) -> GitHubMergeState:
         merged=True,
         merge_commit_sha=merge_commit_sha if isinstance(merge_commit_sha, str) else None,
         merged_at=merged_at if isinstance(merged_at, str) else None,
-        merged_by=merged_by_login if isinstance(merged_by_login, str) else None)
+        merged_by=merged_by_login if isinstance(merged_by_login, str) else None,
+        head_sha=head_sha)
 
 
 def _item_pr_ref(issue: dict[str, Any]) -> tuple[str, str] | None:
@@ -258,7 +268,8 @@ def _item_pr_ref(issue: dict[str, Any]) -> tuple[str, str] | None:
     return None
 
 
-def _find_pr_open_issue(repo: str, pr_number: str, *, tok: str) -> dict[str, Any] | None:
+def _find_pr_open_issue(repo: str, pr_number: str, *, tok: str,
+                        deadline: float | None = None) -> dict[str, Any] | None:
     """The `pr-open` item whose linked pull request is `repo#pr_number`, in
     full (so a caller can read `blocked`/`prerequisites` off it, not just
     its id), or None when no `pr-open` item names it.
@@ -270,11 +281,19 @@ def _find_pr_open_issue(repo: str, pr_number: str, *, tok: str) -> dict[str, Any
     function re-discovering it under a different state and re-asking the
     Library to reconcile it a second time.
 
+    `deadline`, when given, is passed straight through to
+    `issue_client.list_issues_by_state`'s own `deadline` parameter — an
+    absolute `issue_client.deadline_in` timestamp bounding this read tighter
+    than its per-page timeout. Left `None` (every caller before this
+    parameter existed), the underlying call is made exactly as it was: no
+    `deadline` keyword passed at all, unbounded overall.
+
     Raises issue_client.IssueQueueUnavailable, undisturbed, when the
     Library cannot be read — this function does not turn that into None,
     which would read as "no match" rather than "unknown"; its own caller,
     process_merge_report, is the one that converts it into a refusal."""
-    issues = IC.list_issues_by_state("pr-open", tok=tok)
+    kwargs = {"deadline": deadline} if deadline is not None else {}
+    issues = IC.list_issues_by_state("pr-open", tok=tok, **kwargs)
     for issue in issues:
         ref = _item_pr_ref(issue)
         if ref == (repo, pr_number):

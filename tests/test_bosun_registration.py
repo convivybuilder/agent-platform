@@ -1235,6 +1235,83 @@ def test_merge_report_refusal_http_status_table_has_no_gap_against_the_module():
 
 
 # ============================================================================
+# handle_merge_advice (E5·1; POST /merge-advice) — the thin cert-check-then-
+# delegate wrapper, mirroring handle_merge_report's own shape. The business
+# logic (the GitHub read, the Library reads, the lease/blocked checks) is
+# bosun_merge_advice.py's own, tested in tests/test_bosun_merge_advice.py
+# with a fixture GitHub and a fixture Library; these tests cover only this
+# module's wiring: the certificate gate and the delegation.
+# ============================================================================
+
+
+def test_handle_merge_advice_refuses_with_no_certificate_before_touching_the_body(monkeypatch):
+    monkeypatch.setattr(
+        BRG.BMA, "process_merge_advice",
+        lambda body: (_ for _ in ()).throw(AssertionError("process_merge_advice called")))
+    outcome = BRG.handle_merge_advice(None, {"repo": "example-org/example-repo", "pr": "7",
+                                             "head_sha": "a" * 40})
+    assert outcome.ok is False
+    assert outcome.reason == "bad_certificate"
+
+
+def test_handle_merge_advice_delegates_the_body_to_bosun_merge_advice(root, monkeypatch):
+    root_key, root_cert = root
+    _key, machine_cert = make_machine_cert(root_key, root_cert)
+    captured = {}
+
+    def fake_process(body):
+        captured["body"] = body
+        return BRG.BMA.MergeAdviceOutcome(ok=True, clear=True, reason="clear", message="clear to merge")
+
+    monkeypatch.setattr(BRG.BMA, "process_merge_advice", fake_process)
+    advice = {"repo": "example-org/example-repo", "pr": "7", "head_sha": "a" * 40}
+    outcome = BRG.handle_merge_advice(der(machine_cert), advice)
+    assert outcome.ok is True
+    assert outcome.clear is True
+    assert outcome.reason == "clear"
+    assert captured["body"] == advice
+
+
+@pytest.mark.parametrize("reason, expected_status", [
+    ("bad_certificate", 401), ("bad_request", 400), ("credential_missing", 503),
+    ("github_unreachable", 503), ("library_unreachable", 503), ("internal_error", 500),
+])
+def test_merge_advice_refusal_http_status_table_covers_every_named_reason(reason, expected_status):
+    assert BRG._MERGE_ADVICE_REFUSAL_HTTP_STATUS[reason] == expected_status
+
+
+def _merge_advice_reasons_the_module_can_produce() -> set[str]:
+    """The refusal `reason` values `handle_merge_advice` can actually emit,
+    read off `bosun_merge_advice.py`'s own source (every `ok=False`
+    construction site, plus `validate_merge_advice_request`'s return for
+    the one site that forwards its own `err` rather than a literal) and off
+    `handle_merge_advice`'s source for `bad_certificate` — the same
+    mechanical scan `_merge_report_reasons_the_module_can_produce` runs for
+    `/merge-reports`, above, and for the same reason: a reason added there
+    with no matching `_MERGE_ADVICE_REFUSAL_HTTP_STATUS` entry is read here
+    too, instead of only being caught if someone remembers to extend this
+    test by hand."""
+    bma_source = inspect.getsource(BRG.BMA)
+    reasons = set(re.findall(r'ok=False,\s*reason="([a-z_]+)"', bma_source))
+    if re.search(r'ok=False,\s*reason=err\b', bma_source):
+        reasons |= set(re.findall(r'return None, "([a-z_]+)"',
+                                   inspect.getsource(BRG.BMA.validate_merge_advice_request)))
+    reasons |= set(re.findall(r'reason="([a-z_]+)"',
+                              inspect.getsource(BRG.handle_merge_advice)))
+    return reasons
+
+
+def test_merge_advice_refusal_http_status_table_has_no_gap_against_the_module():
+    """Every refusal reason the module can actually produce has an entry in
+    the table — the completeness the test above's hand-written parametrize
+    list cannot itself guarantee, since a reason missing from both the
+    table and that list would pass it silently."""
+    produced = _merge_advice_reasons_the_module_can_produce()
+    assert produced, "the source-scan found no reasons at all — it is reading the wrong source"
+    assert produced <= set(BRG._MERGE_ADVICE_REFUSAL_HTTP_STATUS)
+
+
+# ============================================================================
 # TLS preflight (0092 decision #1; Handoff) — structural properties
 # ============================================================================
 

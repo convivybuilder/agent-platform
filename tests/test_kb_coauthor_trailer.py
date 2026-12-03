@@ -31,12 +31,24 @@ def runs(tmp_path, monkeypatch, agentctl):
     return make
 
 
-def test_a_gateway_run_names_its_model_at_the_convivy_address(agentctl, runs, monkeypatch):
+def test_a_gateway_run_names_its_model_at_the_reserved_address(agentctl, runs, monkeypatch):
     runs("run-aaaa1111", {"model": "deepseek/deepseek-v4-flash", "model_resolved": "deepseek/deepseek-v4-flash"})
     monkeypatch.setenv("AGENTCTL_RUN_ID", "run-aaaa1111")
     assert agentctl.is_gateway_model("deepseek/deepseek-v4-flash"), "fixture model must be a gateway model"
     name = agentctl.model_display_name("deepseek/deepseek-v4-flash")
-    assert agentctl.kb_coauthor_trailer() == f"\nCo-Authored-By: {name} <noreply@convivy.com>"
+    assert agentctl.kb_coauthor_trailer() == f"\nCo-Authored-By: {name} <noreply@models.invalid>"
+
+
+def test_a_codex_run_names_its_model_at_the_reserved_address(agentctl, runs, monkeypatch):
+    """A Codex model is not a gateway model, so selecting the address on
+    `is_gateway_model` alone credited Codex work to Anthropic's address while
+    `attribution_directive` credited the same model at `.invalid`."""
+    runs("run-hhhh8888", {"model": "gpt-6-astra"})
+    monkeypatch.setenv("AGENTCTL_RUN_ID", "run-hhhh8888")
+    assert agentctl.is_codex_model("gpt-6-astra"), "fixture model must be a Codex model"
+    assert not agentctl.is_gateway_model("gpt-6-astra")
+    assert agentctl.kb_coauthor_trailer() == \
+        "\nCo-Authored-By: gpt-6-astra <noreply@models.invalid>"
 
 
 def test_an_anthropic_run_uses_the_anthropic_address(agentctl, runs, monkeypatch):
@@ -54,7 +66,7 @@ def test_a_failed_over_run_names_the_model_that_ran_not_the_rosters(
     runs("run-cccc3333", {"model": "deepseek/deepseek-v4-flash", "model_resolved": "claude-sonnet-5"})
     monkeypatch.setenv("AGENTCTL_RUN_ID", "run-cccc3333")
     out = agentctl.kb_coauthor_trailer()
-    assert "@convivy.com" in out and "anthropic.com" not in out
+    assert "@models.invalid" in out and "anthropic.com" not in out
 
 
 def test_no_run_id_gives_no_trailer(agentctl, runs):

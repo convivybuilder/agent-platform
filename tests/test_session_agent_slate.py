@@ -106,6 +106,48 @@ def test_slate_all_includes_resolved_and_sent(sa, monkeypatch):
     assert resolved_id in {c["id"] for c in env["cards"]}
 
 
+def test_slate_lists_a_trimmed_board(sa, monkeypatch):
+    """Deck reads the board only through `session-agent slate`, so a board the
+    archive trim has shrunk must still list: the archived card is gone from
+    both forms, every card still on the board shows, and `--all` still
+    includes a resolved card that stayed on the board."""
+    S = sa.S
+    oldest = S.post_ask("deck", "x")
+    S.resolve_ask("deck", oldest, "done")
+    kept_id = S.post_ask("deck", "kept resolved")
+    S.resolve_ask("deck", kept_id, "done")
+    open_id = S.post_ask("deck", "still open?")
+    answered_id = S.post_ask("deck", "answered?")
+    S.answer_ask("deck", answered_id, "yes")
+    note_id = S.create_note("deck", "a note")
+
+    board = json.loads(S.board_path("deck").read_text())
+    target = next(c for c in board["cards"] if c["id"] == oldest)
+    base = len((json.dumps(board, indent=2) + "\n").encode("utf-8"))
+    target["question"] = "x" * (S._BOARD_MAX_BYTES - base + len(target["question"]))
+    S.board_path("deck").write_text(json.dumps(board, indent=2) + "\n")
+
+    new_id = S.post_ask("deck", "after the trim")
+    assert not any(c["id"] == oldest for c in S.load("deck")["cards"])
+
+    emitted = _emitted(sa, monkeypatch)
+    rc = _run(sa, monkeypatch, ["slate", "deck"])
+
+    assert rc == 0
+    [env] = emitted
+    assert env["ok"] is True
+    assert {c["id"] for c in env["cards"]} == {open_id, answered_id, note_id, new_id}
+
+    emitted = _emitted(sa, monkeypatch)
+    rc = _run(sa, monkeypatch, ["slate", "deck", "--all"])
+
+    assert rc == 0
+    [env_all] = emitted
+    ids = {c["id"] for c in env_all["cards"]}
+    assert kept_id in ids, "--all still lists a resolved card left on the board"
+    assert oldest not in ids, "the archived card is no longer on the board"
+
+
 def test_slate_on_a_corrupt_board_reports_ok_false(sa, monkeypatch, home):
     sa.S.board_path("deck").parent.mkdir(parents=True)
     sa.S.board_path("deck").write_bytes(b"{ not json")

@@ -127,6 +127,17 @@ for f in "$README" "$CLAUDEMD" "$ADR"; do
     grep -qE 'LOCAL_AGENT_REPOS.*reserved' "$f"
     assert_rc 0 "$?" "$(basename "$f") says LOCAL_AGENT_REPOS is reserved for the privacy crews, not this app"
 
+    # E29 (platform/decisions/0058): every dispatch goes through `agentctl
+    # spawn`, never the Task tool the pinned Claude Code build calls the
+    # Agent tool. A scaffold that still names either instructs a crew to use
+    # a mechanism a later slice denies.
+    grep -q 'Task tool' "$f"
+    assert_rc 1 "$?" "$(basename "$f") no longer tells the crew to dispatch with the Task tool"
+    grep -q 'subagent_type' "$f"
+    assert_rc 1 "$?" "$(basename "$f") no longer names subagent_type"
+    grep -qF 'agentctl spawn' "$f"
+    assert_rc 0 "$?" "$(basename "$f") tells the crew to dispatch with agentctl spawn"
+
     # WHAT THIS CANNOT DO, stated so nobody reads a green run as proof. These are
     # assertions about PROSE, so there is no behaviour to exercise and no
     # behavioural test to write instead. A security reviewer defeated an earlier

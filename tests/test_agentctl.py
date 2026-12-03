@@ -296,7 +296,7 @@ def test_attribution_directive_only_fires_for_gateway(agentctl):
     # model to substitute it wherever the prompt/harness would write "Claude"
     d = agentctl.attribution_directive("deepseek/deepseek-v4-flash", "reviewer")
     assert "Comment by deepseek (reviewer):" in d
-    assert "Co-Authored-By: deepseek <noreply@convivy.com>" in d
+    assert "Co-Authored-By: deepseek <noreply@models.invalid>" in d
     assert "Claude" in d
     # additive: appends cleanly onto agent["body"] with a separating blank line
     assert d.startswith("\n\n")
@@ -317,7 +317,7 @@ def test_attribution_directive_fires_for_codex(agentctl):
         "`**Comment by gpt-5.6-terra (reviewer):**` — substitute `gpt-5.6-terra` wherever "
         'the prompt above tells you to write "Claude".\n'
         "- **Git commit trailers:** end commit messages with "
-        "`Co-Authored-By: gpt-5.6-terra <noreply@convivy.com>`, replacing any "
+        "`Co-Authored-By: gpt-5.6-terra <noreply@models.invalid>`, replacing any "
         "`Co-Authored-By: Claude ...` line you would otherwise add.\n"
         "This keeps the git history and PR audit trail honest about which model "
         "actually produced the work."
@@ -2986,8 +2986,9 @@ def test_a_fail_over_respawn_is_denied_the_model_it_runs_not_the_roster_model(
 
 
 def test_policy_json_says_when_this_path_applied_no_denials(agentctl, tmp_path):
-    """A review-class run routed through review-launch gets no `--disallowedTools` from
-    agentctl, so the denials it resolved must not read as applied. A direct run says so."""
+    """`denials_applied=False` is `_write_policy`'s generic "nobody applied these" flag —
+    exercised directly here, independent of any real call site. A direct run (the
+    default, `denials_applied=True`) says the resolved denials are applied."""
     import json as _json
     import tool_policy as TP
     run_dir = tmp_path / "run-review-route"
@@ -3006,6 +3007,63 @@ def test_policy_json_says_when_this_path_applied_no_denials(agentctl, tmp_path):
     rec = _json.loads((run_dir / "policy.json").read_text())
     assert rec["disallowed_tools_applied"] is True
     assert "disallowed_tools_note" not in rec
+
+
+def test_policy_json_says_the_launcher_applies_the_agent_denial(agentctl, tmp_path):
+    """A review-class run routed through review-launch gets no `--disallowedTools` from
+    agentctl, but `review_launch.session_command` applies one itself (CQ·762) — the
+    record must say the denial IS applied, naming exactly the tools the launcher's own
+    flag denies in their own `launcher_denied` field. `denied` stays the FULL resolved
+    deny list (round 1 review on #1300): `bosun_authz.permissions_from_policy_record`
+    reads only `denied` to rebuild the permission set `agentctl authz replay` replays
+    tool calls against, and its `--all-since` sweep includes review-class runs, so
+    narrowing `denied` itself to only the launcher-applied tools would make that sweep
+    under-count what this run was actually resolved to deny."""
+    import json as _json
+    import tool_policy as TP
+    run_dir = tmp_path / "run-review-route"
+    run_dir.mkdir()
+    policy = TP.resolve("reviewer", TP.AUTONOMOUS, "agent-platform",
+                        denied=["WebFetch", "Agent"])
+    agentctl._write_policy(run_dir, policy, agent_name="reviewer",
+                           launcher_denied=agentctl.RL.DISALLOWED_TOOLS)
+    rec = _json.loads((run_dir / "policy.json").read_text())
+    assert rec["disallowed_tools_applied"] is True
+    assert rec["launcher_denied"] == ["Agent"], (
+        "the field naming the launcher-applied tools matches exactly what "
+        "session_command's own --disallowedTools flag denies")
+    assert rec["denied"] == ["WebFetch", "Agent"], (
+        "denied stays the full resolved deny list, never narrowed to what the "
+        "launcher applied — agentctl authz replay's --all-since sweep reads it")
+    assert "review-launch" in rec["disallowed_tools_note"]
+    assert rec["enforcement_active"] is True
+
+
+def test_the_policy_record_cannot_drift_from_what_session_command_actually_passes(
+        agentctl, tmp_path):
+    """Round 1 review on #1300: before this change, `_write_policy`'s
+    `_REVIEW_LAUNCHER_DISALLOWED_TOOLS` and `review_launch.session_command`'s own
+    `--disallowedTools=Agent` were two independent literals that could drift apart
+    with nothing to catch it. The expected value here is parsed from
+    `session_command`'s OWN built argv, never read from `RL.DISALLOWED_TOOLS` a
+    second time, so an edit to the flag with no matching edit to that single
+    definition fails this test instead of only drifting silently."""
+    import json as _json
+    import review_launch as RL
+    import tool_policy as TP
+    cmd = RL.session_command(prompt="review this", settings_json='{"sandbox":{"enabled":true}}')
+    flag = next(tok for tok in cmd if tok.startswith("--disallowedTools="))
+    applied_by_the_launcher = flag.split("=", 1)[1].split(",")
+    run_dir = tmp_path / "run-review-route"
+    run_dir.mkdir()
+    policy = TP.resolve("reviewer", TP.AUTONOMOUS, "agent-platform",
+                        denied=["WebFetch", *applied_by_the_launcher])
+    agentctl._write_policy(run_dir, policy, agent_name="reviewer",
+                           launcher_denied=RL.DISALLOWED_TOOLS)
+    rec = _json.loads((run_dir / "policy.json").read_text())
+    assert rec["launcher_denied"] == applied_by_the_launcher, (
+        "RL.DISALLOWED_TOOLS, which agentctl's call sites pass, must match what "
+        "session_command actually passed to --disallowedTools")
 
 
 def test_enforcement_active_holds_for_web_researcher_regardless_of_the_switch(
@@ -3029,8 +3087,8 @@ def test_review_launcher_for_answers_the_route_question_for_spawn_and_record(
         agentctl, monkeypatch):
     """`_review_launcher_for` is the one question the spawn route and the policy record
     both ask. Only a review-class agent with a PR is routed, and only when the launcher
-    is installed. That is the case in which the record says the denials were not
-    applied here."""
+    is installed. That is the case in which the record says the launcher, not agentctl,
+    applies the denial."""
     launcher = Path("/nonexistent/review-launch")
     monkeypatch.setattr(agentctl, "_review_launch_path", lambda: launcher)
     assert agentctl._review_launcher_for("reviewer", 784) == launcher
@@ -7263,6 +7321,13 @@ def test_resolve_agent_local_roster_builtins_list_parses(agentctl, tmp_path, mon
     """A local roster file's `builtins:` bracket list reaches `resolve_agent`'s
     returned dict as a list, the shape `_resolved_agent_builtins` requires."""
     monkeypatch.setattr(agentctl, "_root", lambda: tmp_path / "Convivy")
+    # `resolve_agent` resolves the primary through `worktrees._primary_for`
+    # (ARCH-177 follow-up for a nested checkout), which reads `W.CONVIVY_ROOT`/
+    # `projects.ROOT_OVERRIDE` rather than `agentctl._root()` — pointed at the
+    # same tmp root as the line above so a registry-declared home still
+    # resolves there instead of the real machine's.
+    monkeypatch.setattr(agentctl.W, "CONVIVY_ROOT", tmp_path / "Convivy")
+    monkeypatch.setattr(agentctl.projects, "ROOT_OVERRIDE", tmp_path / "Convivy")
     path = tmp_path / "Convivy" / "LEDGER" / ".claude" / "agents" / "ledger-coder.md"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
@@ -7275,6 +7340,13 @@ def test_resolve_agent_local_roster_builtins_list_parses(agentctl, tmp_path, mon
 @pytest.mark.rich_registry
 def test_resolve_agent_local_roster_without_builtins_is_none(agentctl, tmp_path, monkeypatch):
     monkeypatch.setattr(agentctl, "_root", lambda: tmp_path / "Convivy")
+    # `resolve_agent` resolves the primary through `worktrees._primary_for`
+    # (ARCH-177 follow-up for a nested checkout), which reads `W.CONVIVY_ROOT`/
+    # `projects.ROOT_OVERRIDE` rather than `agentctl._root()` — pointed at the
+    # same tmp root as the line above so a registry-declared home still
+    # resolves there instead of the real machine's.
+    monkeypatch.setattr(agentctl.W, "CONVIVY_ROOT", tmp_path / "Convivy")
+    monkeypatch.setattr(agentctl.projects, "ROOT_OVERRIDE", tmp_path / "Convivy")
     path = tmp_path / "Convivy" / "LEDGER" / ".claude" / "agents" / "ledger-reviewer2.md"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("---\nmodel: sonnet\ntools: Read, Bash\n---\nYou are a test agent.\n")
@@ -7825,6 +7897,13 @@ def test_cmd_policy_for_a_local_persona_carries_local_tools(
     allow-list the persona declared, not the build-class default a plain
     roster lookup would answer."""
     monkeypatch.setattr(agentctl, "_root", lambda: tmp_path / "Convivy")
+    # `resolve_agent` resolves the primary through `worktrees._primary_for`
+    # (ARCH-177 follow-up for a nested checkout), which reads `W.CONVIVY_ROOT`/
+    # `projects.ROOT_OVERRIDE` rather than `agentctl._root()` — pointed at the
+    # same tmp root as the line above so a registry-declared home still
+    # resolves there instead of the real machine's.
+    monkeypatch.setattr(agentctl.W, "CONVIVY_ROOT", tmp_path / "Convivy")
+    monkeypatch.setattr(agentctl.projects, "ROOT_OVERRIDE", tmp_path / "Convivy")
     path = tmp_path / "Convivy" / "LEDGER" / ".claude" / "agents" / "ledger-policy-check.md"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("---\nmodel: sonnet\ntools: Read, Glob\n---\nYou are a test agent.\n")
@@ -8024,6 +8103,13 @@ def test_resolve_agent_repo_local_for_a_walled_crew_never_touches_index(agentctl
     rather than a scoping one — the case where touching the index would be a
     disclosure rather than an inefficiency."""
     monkeypatch.setattr(agentctl, "_root", lambda: tmp_path / "Convivy")
+    # `resolve_agent` resolves the primary through `worktrees._primary_for`
+    # (ARCH-177 follow-up for a nested checkout), which reads `W.CONVIVY_ROOT`/
+    # `projects.ROOT_OVERRIDE` rather than `agentctl._root()` — pointed at the
+    # same tmp root as the line above so a registry-declared home still
+    # resolves there instead of the real machine's.
+    monkeypatch.setattr(agentctl.W, "CONVIVY_ROOT", tmp_path / "Convivy")
+    monkeypatch.setattr(agentctl.projects, "ROOT_OVERRIDE", tmp_path / "Convivy")
     _write_agent(tmp_path / "Convivy" / "LEDGER" / ".claude" / "agents" / "ledger-ingest.md")
     monkeypatch.setattr(agentctl.sqlite3, "connect", _boom)
     a = agentctl.resolve_agent("ledger-ingest", repo="LEDGER")
@@ -8087,6 +8173,91 @@ def test_resolve_agent_missing_local_file_errors_loudly(agentctl, tmp_path):
         agentctl.resolve_agent("nope", repo="galley", agents_dir=str(tmp_path))
 
 
+# --- repo-local resolution for a checkout nested below the root (a unit
+# registered one level deeper than the depth-1 layout, e.g.
+# `<root>/area/repo`) --------------------------------------------------------
+
+
+def _local_agents_registry(agentctl, tmp_path, monkeypatch, *, repo, home_dir):
+    """Points `agentctl.projects`/`agentctl.W` at a tmp registry with one unit,
+    "galley-crew", carrying `local_agents: True` and the given `repo`/`home_dir`
+    (the `<root>/...` form `projects.home_path` expands). Caller clears the
+    `_load_raw` cache again on its own way out."""
+    reg = {
+        "galley-crew": {
+            "class": "project", "display": "Galley Crew", "owner": "test-owner",
+            "home_dir": home_dir, "dirs": [], "crew": "galley-crew",
+            "lifecycle": "active", "products": [], "repos": [repo],
+            "aliases": [], "kb": "local", "local_agents": True,
+        },
+    }
+    reg_path = tmp_path / "projects.json"
+    reg_path.write_text(json.dumps(reg), encoding="utf-8")
+    monkeypatch.setattr(agentctl.projects, "PROJECTS_JSON", reg_path)
+    monkeypatch.setattr(agentctl.projects, "ROOT_OVERRIDE", tmp_path)
+    monkeypatch.setattr(agentctl.W, "CONVIVY_ROOT", tmp_path)
+    agentctl.projects._load_raw.cache_clear()
+
+
+def test_resolve_agent_nested_local_agents_unit_resolves_without_agents_dir(
+        agentctl, tmp_path, monkeypatch):
+    """A unit registered one level below the root (the shape
+    `worktrees._registry_primary_for` exists to resolve) still resolves its
+    persona with no `--agents-dir` override — the gap `resolve_agent`'s plain
+    `_root() / repo` join could not see."""
+    repo = "galley-nested-repo"
+    home = tmp_path / "galley-area" / repo
+    try:
+        _local_agents_registry(agentctl, tmp_path, monkeypatch, repo=repo,
+                               home_dir=f"<root>/galley-area/{repo}")
+        home.mkdir(parents=True)
+        _git_ok(home, "init", "-q", "-b", "main")
+        _write_agent(home / ".claude" / "agents" / "galley-coder.md")
+        monkeypatch.setattr(agentctl.sqlite3, "connect", _boom)
+        a = agentctl.resolve_agent("galley-coder", repo=repo)
+    finally:
+        agentctl.projects._load_raw.cache_clear()
+    assert a["local"] is True
+    assert a["source"] == str(home / ".claude" / "agents" / "galley-coder.md")
+
+
+def test_resolve_agent_depth1_local_agents_repo_still_resolves(agentctl, tmp_path, monkeypatch):
+    """The pre-existing depth-1 layout (`<root>/<repo>`), reached here through
+    `_primary_for`'s plain-join fallback rather than a nested registry home (a
+    malformed `home_dir`, matching `test_registry_homes_skips_a_malformed_home_dir_
+    rather_than_raising`'s fixture in tests/test_worktrees.py, makes
+    `_registry_primary_for` answer None for this repo)."""
+    repo = "galley-depth1-repo"
+    home = tmp_path / repo
+    try:
+        _local_agents_registry(agentctl, tmp_path, monkeypatch, repo=repo,
+                               home_dir="/etc/not-root-relative")
+        home.mkdir(parents=True)
+        _git_ok(home, "init", "-q", "-b", "main")
+        _write_agent(home / ".claude" / "agents" / "galley-coder.md")
+        monkeypatch.setattr(agentctl.sqlite3, "connect", _boom)
+        a = agentctl.resolve_agent("galley-coder", repo=repo)
+    finally:
+        agentctl.projects._load_raw.cache_clear()
+    assert a["local"] is True
+    assert a["source"] == str(home / ".claude" / "agents" / "galley-coder.md")
+
+
+def test_resolve_agent_local_agents_repo_with_no_checkout_refuses(agentctl, tmp_path, monkeypatch):
+    """A `local_agents: True` repo whose checkout does not exist anywhere —
+    nested or depth-1 — must refuse with the same "not found" message the
+    missing-file case gives, naming the directory it tried, rather than
+    raising `_primary_for`'s bare `ValueError` out to the caller."""
+    repo = "galley-missing-repo"
+    try:
+        _local_agents_registry(agentctl, tmp_path, monkeypatch, repo=repo,
+                               home_dir=f"<root>/{repo}")
+        with pytest.raises(SystemExit, match="galley-coder.*not found in"):
+            agentctl.resolve_agent("galley-coder", repo=repo)
+    finally:
+        agentctl.projects._load_raw.cache_clear()
+
+
 @pytest.mark.rich_registry
 def test_resolve_agent_local_roster_comma_string_tools_parses_to_rule_list(
         agentctl, tmp_path, monkeypatch):
@@ -8096,6 +8267,13 @@ def test_resolve_agent_local_roster_comma_string_tools_parses_to_rule_list(
     whole rule names, the shape `_resolved_agent_tools` requires, not the
     raw comma string `tuple()` would later explode into single characters."""
     monkeypatch.setattr(agentctl, "_root", lambda: tmp_path / "Convivy")
+    # `resolve_agent` resolves the primary through `worktrees._primary_for`
+    # (ARCH-177 follow-up for a nested checkout), which reads `W.CONVIVY_ROOT`/
+    # `projects.ROOT_OVERRIDE` rather than `agentctl._root()` — pointed at the
+    # same tmp root as the line above so a registry-declared home still
+    # resolves there instead of the real machine's.
+    monkeypatch.setattr(agentctl.W, "CONVIVY_ROOT", tmp_path / "Convivy")
+    monkeypatch.setattr(agentctl.projects, "ROOT_OVERRIDE", tmp_path / "Convivy")
     path = tmp_path / "Convivy" / "LEDGER" / ".claude" / "agents" / "ledger-reviewer.md"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
@@ -8115,6 +8293,13 @@ def test_resolve_agent_local_roster_wrapped_tools_grant_parses_whole_rule_list(
     would be a tuple of single characters from the truncated first-line
     string, with no kb rule present at all."""
     monkeypatch.setattr(agentctl, "_root", lambda: tmp_path / "Convivy")
+    # `resolve_agent` resolves the primary through `worktrees._primary_for`
+    # (ARCH-177 follow-up for a nested checkout), which reads `W.CONVIVY_ROOT`/
+    # `projects.ROOT_OVERRIDE` rather than `agentctl._root()` — pointed at the
+    # same tmp root as the line above so a registry-declared home still
+    # resolves there instead of the real machine's.
+    monkeypatch.setattr(agentctl.W, "CONVIVY_ROOT", tmp_path / "Convivy")
+    monkeypatch.setattr(agentctl.projects, "ROOT_OVERRIDE", tmp_path / "Convivy")
     path = tmp_path / "Convivy" / "SATCHEL" / ".claude" / "agents" / "reviewer.md"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
@@ -8143,6 +8328,13 @@ def test_resolve_agent_local_roster_tools_declared_true_with_a_tools_line(
     issue_01M6D5D0B434781TXDPMWMB2PY needs this to tell "declares itself
     read-only with nothing" apart from "never said anything about tools"."""
     monkeypatch.setattr(agentctl, "_root", lambda: tmp_path / "Convivy")
+    # `resolve_agent` resolves the primary through `worktrees._primary_for`
+    # (ARCH-177 follow-up for a nested checkout), which reads `W.CONVIVY_ROOT`/
+    # `projects.ROOT_OVERRIDE` rather than `agentctl._root()` — pointed at the
+    # same tmp root as the line above so a registry-declared home still
+    # resolves there instead of the real machine's.
+    monkeypatch.setattr(agentctl.W, "CONVIVY_ROOT", tmp_path / "Convivy")
+    monkeypatch.setattr(agentctl.projects, "ROOT_OVERRIDE", tmp_path / "Convivy")
     path = tmp_path / "Convivy" / "LEDGER" / ".claude" / "agents" / "ledger-research.md"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("---\nmodel: sonnet\ntools: Read, Glob\n---\nYou are a test agent.\n")
@@ -8158,6 +8350,13 @@ def test_resolve_agent_local_roster_tools_declared_false_without_a_tools_line(
     `[]` as an explicit `tools: []` would, so `tools_declared` is the only
     signal that tells the two apart."""
     monkeypatch.setattr(agentctl, "_root", lambda: tmp_path / "Convivy")
+    # `resolve_agent` resolves the primary through `worktrees._primary_for`
+    # (ARCH-177 follow-up for a nested checkout), which reads `W.CONVIVY_ROOT`/
+    # `projects.ROOT_OVERRIDE` rather than `agentctl._root()` — pointed at the
+    # same tmp root as the line above so a registry-declared home still
+    # resolves there instead of the real machine's.
+    monkeypatch.setattr(agentctl.W, "CONVIVY_ROOT", tmp_path / "Convivy")
+    monkeypatch.setattr(agentctl.projects, "ROOT_OVERRIDE", tmp_path / "Convivy")
     path = tmp_path / "Convivy" / "LEDGER" / ".claude" / "agents" / "ledger-build.md"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("---\nmodel: sonnet\n---\nYou are a test agent.\n")
@@ -17223,6 +17422,61 @@ def test_publish_imports_a_commit_its_dispatcher_died_before_importing(
     assert shown == "made in the private store, dispatcher died\n"
 
 
+def test_publish_imports_live_private_objects_before_every_fetch(
+        agentctl, tmp_path, monkeypatch, capsys):
+    """Round 1 (reviewer, blocking; issue_01M8GJ5DC267GQC4EW75NJ948K): `cmd_publish`
+    makes three fetches that share this worktree's objects — the pre-sync refresh,
+    the pre-push refresh, and the post-push verification fetch — and the round-1
+    PR only preceded the first. Every one must be preceded by
+    `RS.import_live_private_objects`, not just the first.
+
+    Exactly once per fetch, not twice (round 2, reviewer, non-blocking): the
+    pre-sync and pre-push refreshes both go through `publish_scan.
+    refresh_remote_tracking_refs`, which now folds every live store in for
+    itself, so `cmd_publish` must not ALSO call `_import_live_objects_before_fetch`
+    at those two call sites — only the post-push verification fetch, a plain
+    `git fetch` outside that helper, still calls it directly."""
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+    primary = tmp_path / "primary"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(primary)], check=True)
+
+    def g(*a, cwd=primary, env=None):
+        return subprocess.run(
+            ["git", "-C", str(cwd), "-c", "user.email=t@t", "-c", "user.name=t", *a],
+            check=True, capture_output=True, text=True, env=env)
+
+    g("commit", "-q", "--allow-empty", "-m", "base")
+    g("remote", "add", "origin", str(origin))
+    g("push", "-q", "origin", "main")
+    wt = tmp_path / "wt"
+    g("worktree", "add", "-q", "-b", "agent/import-coverage", str(wt))
+    g("commit", "-q", "--allow-empty", "-m", "work", cwd=wt)
+
+    calls = []
+    real_import = agentctl.RS.import_live_private_objects
+
+    def _spy(git_dir):
+        calls.append(git_dir)
+        return real_import(git_dir)
+    monkeypatch.setattr(agentctl.RS, "import_live_private_objects", _spy)
+
+    monkeypatch.setattr(agentctl, "_ruff_format_gate", lambda _wt: 0)
+    monkeypatch.setattr(agentctl, "_content_scan_gate", lambda *a, **k: 0)
+    _stub_publish_push(agentctl, monkeypatch, origin)
+    rc = agentctl.cmd_publish(_publish_args(wt, dry_run=False))
+    err = capsys.readouterr().err
+    assert rc == 0, err
+    assert "REFUSED" not in err and "FAILED" not in err
+
+    # The round-1 PR called this exactly once per publish (only before the
+    # pre-sync refresh). This publish pushes, so it also makes the pre-push
+    # refresh and the post-push verification fetch — each must have its own
+    # call, not just the first — and exactly three, not more: round 2's
+    # double-import regression would show up here as 4 or 5.
+    assert len(calls) == 3, calls
+
+
 def test_publish_imports_private_objects_only_when_head_is_unreadable(
         agentctl, tmp_path, monkeypatch, capsys):
     """The targeted gate (issue_01M4RP1K026XJE740DMQ7AP31M, round 2 of the
@@ -17286,7 +17540,14 @@ def test_publish_imports_private_objects_only_when_head_is_unreadable(
     assert rc == 0, err
     assert "REFUSED" not in err and "FAILED" not in err
 
-    assert calls == [(git_dir, private_dir, {"remove": False})]
+    # The targeted call this test is about: HEAD is unreadable, so the gate imports
+    # it explicitly, with remove=False. `RS.import_live_private_objects`
+    # (issue_01M8GJ5DC267GQC4EW75NJ948K), called later in the same publish before the
+    # pre-push refresh fetch, also re-enumerates this same worktree's store (and the
+    # primary's own, which is absent here) — both cheap no-ops once this call has
+    # already rejoined the one real commit, and neither ever passes remove=True.
+    assert (git_dir, private_dir, {"remove": False}) in calls
+    assert all(kw == {"remove": False} for (_gd, _pd, kw) in calls)
     shown = subprocess.run(
         ["git", "--git-dir", str(origin), "show", f"{head}:f.py"],
         capture_output=True, text=True, check=True).stdout
@@ -17297,8 +17558,12 @@ def test_publish_does_not_import_when_head_is_already_readable(
         agentctl, tmp_path, monkeypatch, capsys):
     """The other half of the same gate: an ORDINARY push, with no dead run and no
     private store involved at all, must not fork the four git subprocesses
-    `import_private_objects` makes on every single publish — only when HEAD is
-    actually unreadable."""
+    `import_private_objects` makes for a REAL store — only when HEAD is actually
+    unreadable, or (`RS.import_live_private_objects`, called before the pre-push
+    refresh fetch, issue_01M8GJ5DC267GQC4EW75NJ948K) a live private store actually
+    exists. Every call this publish makes names a directory that was never
+    created, so each is the no-op `import_private_objects` itself defines (`if
+    not private_dir.is_dir(): return`) before forking anything."""
     origin = tmp_path / "origin.git"
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
     primary = tmp_path / "primary"
@@ -17321,8 +17586,12 @@ def test_publish_does_not_import_when_head_is_already_readable(
     # HEAD is readable from the shared store straight away — no dead run involved.
 
     calls = []
-    monkeypatch.setattr(agentctl.RS, "import_private_objects",
-                        lambda *a, **k: calls.append((a, k)))
+    real_import = agentctl.RS.import_private_objects
+
+    def _spy(gd, pd, **kw):
+        calls.append((gd, pd, kw, Path(pd).is_dir()))
+        return real_import(gd, pd, **kw)
+    monkeypatch.setattr(agentctl.RS, "import_private_objects", _spy)
     monkeypatch.setattr(agentctl, "_ruff_format_gate", lambda _wt: 0)
     monkeypatch.setattr(agentctl, "_content_scan_gate", lambda *a, **k: 0)
     _stub_publish_push(agentctl, monkeypatch, origin)
@@ -17330,7 +17599,10 @@ def test_publish_does_not_import_when_head_is_already_readable(
     err = capsys.readouterr().err
     assert rc == 0, err
     assert "REFUSED" not in err and "FAILED" not in err
-    assert calls == [], "head was already readable — the import must not be called"
+    assert calls, "no call reached import_private_objects at all"
+    assert all(not existed for (_gd, _pd, _kw, existed) in calls), (
+        "head was already readable, and no run's private store exists here — no "
+        "call should have found a real private store to import")
 
     shown = subprocess.run(
         ["git", "--git-dir", str(origin), "show", f"{head}:f.py"],
@@ -18507,6 +18779,25 @@ def test_pr_open_ready_flag_opts_out_of_draft(agentctl, monkeypatch, tmp_path):
 
     assert rc == 0
     assert "--draft" not in created[0]
+
+
+def test_pr_open_imports_live_private_objects_before_its_fetch(
+        agentctl, monkeypatch, tmp_path):
+    """Round 1 (reviewer, blocking; issue_01M8GJ5DC267GQC4EW75NJ948K): pr-open's own
+    ARCH-055 fetch shares this worktree's objects with every other checkout of the
+    same repository, so it must be preceded by `RS.import_live_private_objects`
+    exactly like `cmd_publish`'s own fetches — and before the fetch, not after."""
+    wt = _pr_open_worktree(tmp_path)
+    created = []
+    calls = []
+    monkeypatch.setattr(agentctl.subprocess, "run", _fake_run_for_pr_open(created))
+    monkeypatch.setattr(agentctl.RS, "import_live_private_objects",
+                        lambda git_dir: calls.append(git_dir))
+
+    rc = agentctl.main(["pr-open", str(wt), "--title", "feat: a thing"])
+
+    assert rc == 0
+    assert calls == [(wt / ".git").resolve()]
 
 
 def _fake_gh_only(created, *, body_contents=None):
@@ -23251,6 +23542,643 @@ def test_ignore_ci_still_overrides_a_skipped_check(agentctl, monkeypatch, capsys
     assert rc == 0
 
 
+# --- a skipped check exempt because the BASE workflow itself excludes it from
+# pull_request events (issue_01M2C22HNM3JHVAMWADBR6R5ZP) -------------------
+
+_EXEMPT_BUILD_DEPLOY_WORKFLOW = """\
+name: build-deploy
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  build:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo build
+  deploy:
+    if: ${{ github.event_name != 'pull_request' }}
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo deploy
+  preview:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo preview
+"""
+
+_NON_EXEMPT_BUILD_DEPLOY_WORKFLOW = """\
+name: build-deploy
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo build
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo deploy
+  preview:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo preview
+"""
+
+_BUILD_RUN_ID, _DEPLOY_RUN_ID, _PREVIEW_RUN_ID = 90001, 90002, 90003
+_BUILD_DEPLOY_PATH_MAP = {_BUILD_RUN_ID: ".github/workflows/build-deploy.yml",
+                         _DEPLOY_RUN_ID: ".github/workflows/build-deploy.yml",
+                         _PREVIEW_RUN_ID: ".github/workflows/build-deploy.yml"}
+
+
+def _build_deploy_rollup(preview_conclusion):
+    return [
+        {"name": "build", "conclusion": "SKIPPED",
+         "detailsUrl": f"https://github.com/o/r/actions/runs/{_BUILD_RUN_ID}/job/1"},
+        {"name": "deploy", "conclusion": "SKIPPED",
+         "detailsUrl": f"https://github.com/o/r/actions/runs/{_DEPLOY_RUN_ID}/job/2"},
+        {"name": "preview", "conclusion": preview_conclusion,
+         "detailsUrl": f"https://github.com/o/r/actions/runs/{_PREVIEW_RUN_ID}/job/3"},
+    ]
+
+
+def _stub_exempt_lookup(agentctl, monkeypatch, *, base_sha, workflow_text,
+                        head_sha=None, head_workflow_text=None):
+    """Stubs the base read at `base_sha` with `workflow_text`, and the head
+    read at `head_sha` with `head_workflow_text` (defaulting to the same
+    text as the base — the agreeing, non-malicious case). A ref outside
+    `{base_sha, head_sha}` fails the test: the exemption must never read any
+    commit other than the PR's own base and head."""
+    monkeypatch.setattr(agentctl, "_workflow_path_map",
+                        lambda repo, sha, env=None: _BUILD_DEPLOY_PATH_MAP)
+    monkeypatch.setattr(agentctl, "_pr_base_sha", lambda repo, pr, env=None: base_sha)
+    texts = {base_sha: workflow_text}
+    if head_sha is not None:
+        texts[head_sha] = (workflow_text if head_workflow_text is None
+                           else head_workflow_text)
+
+    def fake_read(repo, ref, path, env=None):
+        assert ref in texts, f"unexpected ref {ref!r} — only base/head may be read"
+        return texts[ref]
+    monkeypatch.setattr(agentctl, "_read_text_file_at_ref", fake_read)
+
+
+def test_review_status_exempts_a_skip_the_base_workflow_gates_off_pull_request(
+        agentctl, monkeypatch, capsys):
+    """THE WWW FALSE FAIL THIS FIXES. A workflow that gates jobs with
+    `if: github.event_name != 'pull_request'` never schedules them on a PR —
+    reporting that as an untested skip left every PR FAIL forever with no
+    push or re-run able to clear it. `preview`, which does run on a PR,
+    completed — so the gate must PASS."""
+    _trust_all_stamps(agentctl, monkeypatch)
+    head, base_sha = "f" * 40, "b" * 40
+    _stub_exempt_lookup(agentctl, monkeypatch, base_sha=base_sha,
+                        workflow_text=_EXEMPT_BUILD_DEPLOY_WORKFLOW,
+                        head_sha=head)
+    _fake_pr_view(agentctl, monkeypatch, head=head, is_draft=False,
+                  rollup=_build_deploy_rollup("SUCCESS"),
+                  comments=[_stamp_comment(agentctl, "reviewer", head),
+                            _stamp_comment(agentctl, "security-reviewer", head)])
+    rc = agentctl.cmd_review_status(_ns(pr="7", repo="convivy/x", required=None,
+                                        ignore_ci=False, allow_unverified=False))
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert "PASS" in out
+    assert "build" in out and "deploy" in out, "the exempted checks should be named"
+
+
+def test_review_status_still_fails_when_every_check_skipped_even_the_exempt_ones(
+        agentctl, monkeypatch, capsys):
+    """A PR where EVERYTHING skipped — including the exempt jobs — is still
+    untested: nothing on this head is evidence the suite ran at all."""
+    _trust_all_stamps(agentctl, monkeypatch)
+    head, base_sha = "f" * 40, "b" * 40
+    _stub_exempt_lookup(agentctl, monkeypatch, base_sha=base_sha,
+                        workflow_text=_EXEMPT_BUILD_DEPLOY_WORKFLOW,
+                        head_sha=head)
+    _fake_pr_view(agentctl, monkeypatch, head=head, is_draft=False,
+                  rollup=_build_deploy_rollup("SKIPPED"),
+                  comments=[_stamp_comment(agentctl, "reviewer", head),
+                            _stamp_comment(agentctl, "security-reviewer", head)])
+    rc = agentctl.cmd_review_status(_ns(pr="7", repo="convivy/x", required=None,
+                                        ignore_ci=False, allow_unverified=False))
+    out = capsys.readouterr().out
+    assert rc == 1, out
+    assert "FAIL" in out
+
+
+def test_review_status_does_not_exempt_a_different_if_condition(
+        agentctl, monkeypatch, capsys):
+    """The base workflow's `if:` must be the LITERAL exempt condition. A branch
+    check (`github.ref == 'refs/heads/main'`) looks similar in intent but is
+    not one of the two recognised forms, so it must not exempt anything."""
+    _trust_all_stamps(agentctl, monkeypatch)
+    head, base_sha = "f" * 40, "b" * 40
+    _stub_exempt_lookup(agentctl, monkeypatch, base_sha=base_sha,
+                        workflow_text=_NON_EXEMPT_BUILD_DEPLOY_WORKFLOW,
+                        head_sha=head)
+    _fake_pr_view(agentctl, monkeypatch, head=head, is_draft=False,
+                  rollup=_build_deploy_rollup("SUCCESS"),
+                  comments=[_stamp_comment(agentctl, "reviewer", head),
+                            _stamp_comment(agentctl, "security-reviewer", head)])
+    rc = agentctl.cmd_review_status(_ns(pr="7", repo="convivy/x", required=None,
+                                        ignore_ci=False, allow_unverified=False))
+    out = capsys.readouterr().out
+    assert rc == 1, out
+    assert "FAIL" in out
+
+
+# --- round 2 security finding: the exemption must agree with the HEAD's own
+# workflow, not just the base's (issue_01M2C22HNM3JHVAMWADBR6R5ZP) ----------
+
+_RENAME_BASE_WORKFLOW = """\
+name: build-deploy
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  build:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo build
+  checkit:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo checkit
+  preview:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo preview
+"""
+
+# The HEAD renames the untested, always-scheduled `checkit` job to render as
+# `build` (the exempt name) and sets its OWN `if:` to always skip it — while
+# the real `build` job id is gone, so only the renamed job answers to that
+# name on the head.
+_RENAME_HEAD_WORKFLOW = """\
+name: build-deploy
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  checkit:
+    name: build
+    if: false
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo checkit
+  preview:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo preview
+"""
+
+
+def test_review_status_rejects_a_head_that_renames_an_untested_job_to_an_exempt_name(
+        agentctl, monkeypatch, capsys):
+    """THE ROUND 2 FINDING. The base's real `build` job is gated off
+    pull_request events (exempt), but the HEAD renames an untested job
+    (`checkit`, no `if:` on the base — it always runs) to render as `build`
+    and skips it itself with `if: false`. GitHub runs the HEAD's job
+    definitions, so the check named `build` on this run came from `checkit`,
+    never from the base's gated job — a base-only lookup cannot see that the
+    job id differs and would wrongly exempt it. The gate must FAIL, naming
+    `build`."""
+    _trust_all_stamps(agentctl, monkeypatch)
+    head, base_sha = "f" * 40, "b" * 40
+    _stub_exempt_lookup(agentctl, monkeypatch, base_sha=base_sha,
+                        workflow_text=_RENAME_BASE_WORKFLOW,
+                        head_sha=head, head_workflow_text=_RENAME_HEAD_WORKFLOW)
+    _fake_pr_view(agentctl, monkeypatch, head=head, is_draft=False,
+                  rollup=[
+                      {"name": "build", "conclusion": "SKIPPED",
+                       "detailsUrl": f"https://github.com/o/r/actions/runs/{_BUILD_RUN_ID}/job/1"},
+                      {"name": "preview", "conclusion": "SUCCESS",
+                       "detailsUrl": f"https://github.com/o/r/actions/runs/{_PREVIEW_RUN_ID}/job/3"},
+                  ],
+                  comments=[_stamp_comment(agentctl, "reviewer", head),
+                            _stamp_comment(agentctl, "security-reviewer", head)])
+    rc = agentctl.cmd_review_status(_ns(pr="7", repo="convivy/x", required=None,
+                                        ignore_ci=False, allow_unverified=False))
+    out = capsys.readouterr().out
+    assert rc == 1, out
+    assert "FAIL" in out
+    assert "build" in out, "the skipped check must still be named"
+
+
+def test_review_status_rejects_a_head_whose_exempt_job_if_condition_differs_from_base(
+        agentctl, monkeypatch, capsys):
+    """Same job id (`build`) on both sides, so the rename check above would
+    not catch this — but the HEAD's own `if:` on that job is `false`, not
+    the exempt condition the base carries. GitHub runs the HEAD's `if:`, so
+    a base-only reading of the condition would wrongly exempt a job the head
+    changed to never run for any reason. The gate must FAIL."""
+    _trust_all_stamps(agentctl, monkeypatch)
+    head, base_sha = "f" * 40, "b" * 40
+    head_workflow = _EXEMPT_BUILD_DEPLOY_WORKFLOW.replace(
+        "if: github.event_name != 'pull_request'", "if: false", 1)
+    _stub_exempt_lookup(agentctl, monkeypatch, base_sha=base_sha,
+                        workflow_text=_EXEMPT_BUILD_DEPLOY_WORKFLOW,
+                        head_sha=head, head_workflow_text=head_workflow)
+    _fake_pr_view(agentctl, monkeypatch, head=head, is_draft=False,
+                  rollup=_build_deploy_rollup("SUCCESS"),
+                  comments=[_stamp_comment(agentctl, "reviewer", head),
+                            _stamp_comment(agentctl, "security-reviewer", head)])
+    rc = agentctl.cmd_review_status(_ns(pr="7", repo="convivy/x", required=None,
+                                        ignore_ci=False, allow_unverified=False))
+    out = capsys.readouterr().out
+    assert rc == 1, out
+    assert "FAIL" in out
+    assert "build" in out, "the skipped check must still be named"
+
+
+def test_review_status_still_fails_a_draft_with_every_check_skipped(
+        agentctl, monkeypatch, capsys):
+    """UNCHANGED BEHAVIOUR: a draft is refused for being a draft before the
+    exemption step ever runs — this must not become a second way for a
+    draft's expected skips to pass the gate."""
+    _trust_all_stamps(agentctl, monkeypatch)
+    head = "f" * 40
+
+    def _refuse_lookup(*a, **kw):
+        raise AssertionError("a draft must never reach the base-workflow exemption lookup")
+    monkeypatch.setattr(agentctl, "_skip_exempt_from_base_workflow", _refuse_lookup)
+    _fake_pr_view(agentctl, monkeypatch, head=head, is_draft=True,
+                  rollup=[{"name": "build", "conclusion": "SKIPPED"},
+                          {"name": "deploy", "conclusion": "SKIPPED"},
+                          {"name": "preview", "conclusion": "SKIPPED"}],
+                  comments=[_stamp_comment(agentctl, "reviewer", head),
+                            _stamp_comment(agentctl, "security-reviewer", head)])
+    rc = agentctl.cmd_review_status(_ns(pr="7", repo="convivy/x", required=None,
+                                        ignore_ci=False, allow_unverified=False))
+    out = capsys.readouterr().out
+    assert rc == 1, out
+    assert "DRAFT" in out
+
+
+def test_is_pull_request_only_condition_recognises_both_quotings_and_wrapper(agentctl):
+    assert agentctl._is_pull_request_only_condition("github.event_name != 'pull_request'")
+    assert agentctl._is_pull_request_only_condition('github.event_name != "pull_request"')
+    assert agentctl._is_pull_request_only_condition(
+        "${{ github.event_name != 'pull_request' }}")
+    assert not agentctl._is_pull_request_only_condition("github.ref == 'refs/heads/main'")
+    assert not agentctl._is_pull_request_only_condition(
+        "github.event_name != 'pull_request' && github.actor != 'dependabot'")
+    assert not agentctl._is_pull_request_only_condition(None)
+
+
+def test_parse_workflow_jobs_reads_name_and_if_but_not_nested_steps(agentctl):
+    jobs = agentctl._parse_workflow_jobs(_EXEMPT_BUILD_DEPLOY_WORKFLOW)
+    assert jobs["build"]["if"] == "github.event_name != 'pull_request'"
+    assert jobs["deploy"]["if"] == "${{ github.event_name != 'pull_request' }}"
+    assert jobs["preview"]["if"] is None
+    assert jobs["build"]["name"] is None, "no name: field on build — must fall back to its job id"
+
+
+# --- round 2: keep workflow identity through exemption, and require the
+# permitting success to itself come from a base workflow (issue_01M2C22HNM3JHVAMWADBR6R5ZP)
+
+_SOLE_JOB_EXEMPT_WORKFLOW = """\
+name: ci-a
+on:
+  pull_request:
+jobs:
+  build:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo build
+"""
+
+_SOLE_JOB_NON_EXEMPT_WORKFLOW = """\
+name: ci-b
+on:
+  pull_request:
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo build
+"""
+
+_TWO_BUILD_RUN_A, _TWO_BUILD_RUN_B, _TWO_BUILD_RUN_C = 91001, 91002, 91003
+_TWO_BUILD_PATH_MAP = {_TWO_BUILD_RUN_A: ".github/workflows/ci-a.yml",
+                       _TWO_BUILD_RUN_B: ".github/workflows/ci-b.yml",
+                       _TWO_BUILD_RUN_C: ".github/workflows/ci-c.yml"}
+_TWO_BUILD_WORKFLOW_TEXT_AT_BASE = {
+    ".github/workflows/ci-a.yml": _SOLE_JOB_EXEMPT_WORKFLOW,
+    ".github/workflows/ci-b.yml": _SOLE_JOB_NON_EXEMPT_WORKFLOW,
+    ".github/workflows/ci-c.yml": "name: ci-c\non:\n  pull_request:\njobs:\n  preview:\n"
+                                  "    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+}
+
+
+def _stub_two_build_lookup(agentctl, monkeypatch, *, base_sha):
+    monkeypatch.setattr(agentctl, "_workflow_path_map",
+                        lambda repo, sha, env=None: _TWO_BUILD_PATH_MAP)
+    monkeypatch.setattr(agentctl, "_pr_base_sha", lambda repo, pr, env=None: base_sha)
+    monkeypatch.setattr(agentctl, "_read_text_file_at_ref",
+                        lambda repo, ref, path, env=None: _TWO_BUILD_WORKFLOW_TEXT_AT_BASE.get(path))
+
+
+def _two_build_rollup():
+    return [
+        {"name": "build", "conclusion": "SKIPPED",
+         "detailsUrl": f"https://github.com/o/r/actions/runs/{_TWO_BUILD_RUN_A}/job/1"},
+        {"name": "build", "conclusion": "SKIPPED",
+         "detailsUrl": f"https://github.com/o/r/actions/runs/{_TWO_BUILD_RUN_B}/job/2"},
+        {"name": "preview", "conclusion": "SUCCESS",
+         "detailsUrl": f"https://github.com/o/r/actions/runs/{_TWO_BUILD_RUN_C}/job/3"},
+    ]
+
+
+def test_review_status_keeps_workflow_identity_through_exemption(agentctl, monkeypatch, capsys):
+    """Two checks both named `build` from TWO DIFFERENT workflows, only one of
+    which is gated at the base — `ci-a.yml`'s `build` is exempt, `ci-b.yml`'s
+    `build` is not. `preview` (a third, unrelated workflow present at base)
+    completed. The gate must still FAIL, naming the un-exempt `build`: a bare
+    name match would launder `ci-b.yml`'s `build` out alongside the real
+    exempt one (the shadow-workflow concern `_latest_per_check` keys by
+    (workflow path, name) to stop — PR #182 — reapplied to exemption)."""
+    _trust_all_stamps(agentctl, monkeypatch)
+    head, base_sha = "f" * 40, "b" * 40
+    _stub_two_build_lookup(agentctl, monkeypatch, base_sha=base_sha)
+    _fake_pr_view(agentctl, monkeypatch, head=head, is_draft=False,
+                  rollup=_two_build_rollup(),
+                  comments=[_stamp_comment(agentctl, "reviewer", head),
+                            _stamp_comment(agentctl, "security-reviewer", head)])
+    rc = agentctl.cmd_review_status(_ns(pr="7", repo="convivy/x", required=None,
+                                        ignore_ci=False, allow_unverified=False))
+    out = capsys.readouterr().out
+    assert rc == 1, out
+    assert "FAIL" in out
+    assert "build" in out, "the un-exempt build must still be named in the failure"
+
+
+_ALL_GATED_WORKFLOW = """\
+name: ci-a
+on:
+  pull_request:
+jobs:
+  build:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo build
+  deploy:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo deploy
+"""
+
+_ALL_GATED_BUILD_RUN, _ALL_GATED_DEPLOY_RUN, _HEAD_ONLY_RUN = 92001, 92002, 92003
+_ALL_GATED_PATH_MAP = {_ALL_GATED_BUILD_RUN: ".github/workflows/ci-a.yml",
+                       _ALL_GATED_DEPLOY_RUN: ".github/workflows/ci-a.yml",
+                       _HEAD_ONLY_RUN: ".github/workflows/head-only.yml"}
+# `head-only.yml` exists on the PR's HEAD branch only — it is absent from the
+# base commit's tree, so `_read_text_file_at_ref` returns None for it there.
+_ALL_GATED_WORKFLOW_TEXT_AT_BASE = {".github/workflows/ci-a.yml": _ALL_GATED_WORKFLOW,
+                                    ".github/workflows/head-only.yml": None}
+
+
+def _stub_all_gated_lookup(agentctl, monkeypatch, *, base_sha):
+    monkeypatch.setattr(agentctl, "_workflow_path_map",
+                        lambda repo, sha, env=None: _ALL_GATED_PATH_MAP)
+    monkeypatch.setattr(agentctl, "_pr_base_sha", lambda repo, pr, env=None: base_sha)
+    monkeypatch.setattr(agentctl, "_read_text_file_at_ref",
+                        lambda repo, ref, path, env=None: _ALL_GATED_WORKFLOW_TEXT_AT_BASE.get(path))
+
+
+def test_review_status_rejects_a_success_from_a_head_only_workflow(agentctl, monkeypatch, capsys):
+    """An all-gated repository (`build`/`deploy` both exempt at the base) whose
+    ONLY success is a job from a workflow that exists only on the head — not
+    at the base commit at all. That success must not permit the exemption:
+    otherwise a PR could add a trivial always-green workflow of its own and
+    turn an all-skipped head into PASS on a repository whose real jobs are
+    all gated off pull_request events (the convivy-deck#1 false pass, from
+    the other side). The gate must FAIL."""
+    _trust_all_stamps(agentctl, monkeypatch)
+    head, base_sha = "f" * 40, "b" * 40
+    _stub_all_gated_lookup(agentctl, monkeypatch, base_sha=base_sha)
+    rollup = [
+        {"name": "build", "conclusion": "SKIPPED",
+         "detailsUrl": f"https://github.com/o/r/actions/runs/{_ALL_GATED_BUILD_RUN}/job/1"},
+        {"name": "deploy", "conclusion": "SKIPPED",
+         "detailsUrl": f"https://github.com/o/r/actions/runs/{_ALL_GATED_DEPLOY_RUN}/job/2"},
+        {"name": "head-only-check", "conclusion": "SUCCESS",
+         "detailsUrl": f"https://github.com/o/r/actions/runs/{_HEAD_ONLY_RUN}/job/3"},
+    ]
+    _fake_pr_view(agentctl, monkeypatch, head=head, is_draft=False, rollup=rollup,
+                  comments=[_stamp_comment(agentctl, "reviewer", head),
+                            _stamp_comment(agentctl, "security-reviewer", head)])
+    rc = agentctl.cmd_review_status(_ns(pr="7", repo="convivy/x", required=None,
+                                        ignore_ci=False, allow_unverified=False))
+    out = capsys.readouterr().out
+    assert rc == 1, out
+    assert "FAIL" in out
+
+
+# --- round 3 security finding: the permitting success's own JOB must pass the
+# round 2 identity test too, not just its workflow file (issue_01M2C22HNM3JHVAMWADBR6R5ZP)
+
+_NOOP_BASE_WORKFLOW = """\
+name: ci-a
+on:
+  pull_request:
+jobs:
+  build:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo build
+"""
+
+# The head adds ONE unconditional job to the SAME workflow file that already
+# exists at the base — the file is readable at base either way, which is all
+# round 2 checked. `sentinel` itself never existed at the base at all.
+_NOOP_HEAD_ADDED_WORKFLOW = """\
+name: ci-a
+on:
+  pull_request:
+jobs:
+  build:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo build
+  sentinel:
+    runs-on: ubuntu-latest
+    steps:
+      - run: exit 0
+"""
+
+# `sentinel` exists at the base too this time (unconditional, no `if:`), so
+# the job-new-at-head case above does not apply.
+_NOOP_BASE_WITH_SENTINEL_WORKFLOW = """\
+name: ci-a
+on:
+  pull_request:
+jobs:
+  build:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo build
+  sentinel:
+    runs-on: ubuntu-latest
+    steps:
+      - run: exit 0
+"""
+
+# Same job id (`sentinel`) on both sides, but the HEAD's own `if:` differs
+# from the base's (which had none).
+_NOOP_HEAD_IF_CHANGED_WORKFLOW = """\
+name: ci-a
+on:
+  pull_request:
+jobs:
+  build:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo build
+  sentinel:
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: exit 0
+"""
+
+# `sentinel2` renders as `sentinel` via its own `name:`, but its job id
+# differs from the base's `sentinel` — the same rename shape round 2 already
+# rejects on the skip side, reapplied here on the success side.
+_NOOP_HEAD_RENAMED_WORKFLOW = """\
+name: ci-a
+on:
+  pull_request:
+jobs:
+  build:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo build
+  sentinel2:
+    name: sentinel
+    runs-on: ubuntu-latest
+    steps:
+      - run: exit 0
+"""
+
+_NOOP_BUILD_RUN, _NOOP_SENTINEL_RUN = 94001, 94002
+_NOOP_PATH_MAP = {_NOOP_BUILD_RUN: ".github/workflows/ci-a.yml",
+                  _NOOP_SENTINEL_RUN: ".github/workflows/ci-a.yml"}
+
+
+def _stub_noop_lookup(agentctl, monkeypatch, *, base_sha, head_sha, base_text, head_text):
+    """Like `_stub_exempt_lookup`, but for the single-workflow `ci-a.yml`
+    fixtures above, with base and head text given explicitly so each round 3
+    case can vary either one independently."""
+    monkeypatch.setattr(agentctl, "_workflow_path_map",
+                        lambda repo, sha, env=None: _NOOP_PATH_MAP)
+    monkeypatch.setattr(agentctl, "_pr_base_sha", lambda repo, pr, env=None: base_sha)
+    texts = {base_sha: base_text, head_sha: head_text}
+
+    def fake_read(repo, ref, path, env=None):
+        assert ref in texts, f"unexpected ref {ref!r} — only base/head may be read"
+        return texts[ref]
+    monkeypatch.setattr(agentctl, "_read_text_file_at_ref", fake_read)
+
+
+def _noop_rollup():
+    return [
+        {"name": "build", "conclusion": "SKIPPED",
+         "detailsUrl": f"https://github.com/o/r/actions/runs/{_NOOP_BUILD_RUN}/job/1"},
+        {"name": "sentinel", "conclusion": "SUCCESS",
+         "detailsUrl": f"https://github.com/o/r/actions/runs/{_NOOP_SENTINEL_RUN}/job/2"},
+    ]
+
+
+def test_review_status_rejects_a_no_op_job_added_at_head_as_the_permitting_success(
+        agentctl, monkeypatch, capsys):
+    """THE ROUND 3 FINDING. The only real job (`build`) is exempt at the base.
+    The head adds one unconditional job (`sentinel`) to that SAME workflow
+    file — a file round 2 would already find readable at the base, since
+    `build` lives there too. But `sentinel` itself never existed at the base
+    at all, so it cannot be the evidence the suite ran. The gate must FAIL."""
+    _trust_all_stamps(agentctl, monkeypatch)
+    head, base_sha = "f" * 40, "b" * 40
+    _stub_noop_lookup(agentctl, monkeypatch, base_sha=base_sha, head_sha=head,
+                      base_text=_NOOP_BASE_WORKFLOW,
+                      head_text=_NOOP_HEAD_ADDED_WORKFLOW)
+    _fake_pr_view(agentctl, monkeypatch, head=head, is_draft=False,
+                  rollup=_noop_rollup(),
+                  comments=[_stamp_comment(agentctl, "reviewer", head),
+                            _stamp_comment(agentctl, "security-reviewer", head)])
+    rc = agentctl.cmd_review_status(_ns(pr="7", repo="convivy/x", required=None,
+                                        ignore_ci=False, allow_unverified=False))
+    out = capsys.readouterr().out
+    assert rc == 1, out
+    assert "FAIL" in out
+
+
+def test_review_status_rejects_a_permitting_success_whose_if_changed_at_head(
+        agentctl, monkeypatch, capsys):
+    """Same job id (`sentinel`) at base and head this time, so the job-new-at-
+    head case above does not apply — but the HEAD's own `if:` on that job
+    differs from the base's. GitHub runs the HEAD's `if:`, so a base-only
+    reading of the condition cannot tell this job apart from one the head
+    changed outright. The gate must FAIL."""
+    _trust_all_stamps(agentctl, monkeypatch)
+    head, base_sha = "f" * 40, "b" * 40
+    _stub_noop_lookup(agentctl, monkeypatch, base_sha=base_sha, head_sha=head,
+                      base_text=_NOOP_BASE_WITH_SENTINEL_WORKFLOW,
+                      head_text=_NOOP_HEAD_IF_CHANGED_WORKFLOW)
+    _fake_pr_view(agentctl, monkeypatch, head=head, is_draft=False,
+                  rollup=_noop_rollup(),
+                  comments=[_stamp_comment(agentctl, "reviewer", head),
+                            _stamp_comment(agentctl, "security-reviewer", head)])
+    rc = agentctl.cmd_review_status(_ns(pr="7", repo="convivy/x", required=None,
+                                        ignore_ci=False, allow_unverified=False))
+    out = capsys.readouterr().out
+    assert rc == 1, out
+    assert "FAIL" in out
+
+
+def test_review_status_rejects_a_permitting_success_whose_job_was_renamed_at_head(
+        agentctl, monkeypatch, capsys):
+    """The HEAD renders the same check name (`sentinel`) from a DIFFERENT job
+    id (`sentinel2`, via its own `name:`) than the base's `sentinel`. The job
+    GitHub actually ran under that name on the head was never the one at the
+    base. The gate must FAIL."""
+    _trust_all_stamps(agentctl, monkeypatch)
+    head, base_sha = "f" * 40, "b" * 40
+    _stub_noop_lookup(agentctl, monkeypatch, base_sha=base_sha, head_sha=head,
+                      base_text=_NOOP_BASE_WITH_SENTINEL_WORKFLOW,
+                      head_text=_NOOP_HEAD_RENAMED_WORKFLOW)
+    _fake_pr_view(agentctl, monkeypatch, head=head, is_draft=False,
+                  rollup=_noop_rollup(),
+                  comments=[_stamp_comment(agentctl, "reviewer", head),
+                            _stamp_comment(agentctl, "security-reviewer", head)])
+    rc = agentctl.cmd_review_status(_ns(pr="7", repo="convivy/x", required=None,
+                                        ignore_ci=False, allow_unverified=False))
+    out = capsys.readouterr().out
+    assert rc == 1, out
+    assert "FAIL" in out
+
+
 def test_skipped_checks_names_only_skips(agentctl):
     got = agentctl._skipped_checks([
         {"name": "a", "conclusion": "SUCCESS"},
@@ -23660,6 +24588,164 @@ def test_latest_per_check_separates_by_workflow(agentctl):
         _wf_entry("python", "other", "SUCCESS", "2026-07-20T11:00:00Z")])
     pairs = {(c["workflowName"], c["conclusion"]) for c in got}
     assert pairs == {("ci", "FAILURE"), ("other", "SUCCESS")}
+
+
+# --- the latest run of a check is the one that STARTED last ------------------
+# builder-merge-rehearsal #22 (2026-11-28). One required check on that PR's head
+# had two runs: a SUCCESS started 02:23:55Z and a re-run started 02:34:57Z still
+# IN_PROGRESS. Runs were ordered by `completedAt or startedAt`, so the finished
+# SUCCESS outranked the re-run and review-status read PASS while the re-run was
+# going. `kb merge`, `jcard-merge` and `docs merge` all refuse unless
+# review-status reads PASS, so a suite re-run at the head could fail or hang
+# behind a PASS already handed out.
+
+_CI_HEAD = "b" * 40
+
+
+def _rollup_entry(name, *, started=None, completed=None, conclusion=None,
+                  status=None, workflow="ci", run_id=None):
+    entry = {"name": name, "workflowName": workflow, "conclusion": conclusion}
+    if started is not None:
+        entry["startedAt"] = started
+    if completed is not None:
+        entry["completedAt"] = completed
+    if status is not None:
+        entry["status"] = status
+    if run_id is not None:
+        entry["detailsUrl"] = (f"https://github.com/example/repo/actions/runs/"
+                               f"{run_id}/job/1")
+    return entry
+
+
+def _gate_rc(agentctl, monkeypatch, rollup, head=_CI_HEAD):
+    _trust_all_stamps(agentctl, monkeypatch)
+    _fake_pr_view(agentctl, monkeypatch, head=head, rollup=rollup,
+                  comments=[_stamp_comment(agentctl, "reviewer", head),
+                            _stamp_comment(agentctl, "security-reviewer", head)])
+    return agentctl.cmd_review_status(
+        _ns(pr="7", repo="example/repo", required=None,
+            ignore_ci=False, allow_unverified=False))
+
+
+def test_latest_per_check_keeps_the_run_that_started_last(agentctl):
+    """The earlier run is the only one that FINISHED, and it finished after the
+    newer run started. The newer run still wins."""
+    got = agentctl._latest_per_check([
+        _rollup_entry("unit", started="2026-11-29T02:23:55Z",
+                      completed="2026-11-29T02:41:00Z", conclusion="SUCCESS"),
+        _rollup_entry("unit", started="2026-11-29T02:34:57Z",
+                      status="IN_PROGRESS")])
+    assert [(c["startedAt"], c.get("conclusion")) for c in got] == [
+        ("2026-11-29T02:34:57Z", None)]
+
+
+def test_review_status_fails_when_a_later_run_of_a_check_is_still_in_progress(
+        agentctl, monkeypatch, capsys):
+    """The occurrence: the earlier SUCCESS finished at 02:41, after the re-run
+    started at 02:34:57. The gate must judge the re-run, find no result, and
+    name the check."""
+    rc = _gate_rc(agentctl, monkeypatch, [
+        _rollup_entry("unit", started="2026-11-29T02:23:55Z",
+                      completed="2026-11-29T02:41:00Z", conclusion="SUCCESS"),
+        _rollup_entry("unit", started="2026-11-29T02:34:57Z",
+                      status="IN_PROGRESS")])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "required CI is still running: unit" in out
+    # The bare "not green" line reads as "failed", which is not what happened.
+    assert "required CI is not green" not in out
+
+
+def test_review_status_fails_when_a_later_run_of_a_check_failed(
+        agentctl, monkeypatch, capsys):
+    """The mirror of the bug: the earlier SUCCESS finished AFTER the later run
+    that failed, so completion order would pass this PR."""
+    rc = _gate_rc(agentctl, monkeypatch, [
+        _rollup_entry("unit", started="2026-11-29T02:23:55Z",
+                      completed="2026-11-29T02:41:00Z", conclusion="SUCCESS"),
+        _rollup_entry("unit", started="2026-11-29T02:34:57Z",
+                      completed="2026-11-29T02:36:00Z", conclusion="FAILURE")])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "required CI is not green" in out
+    assert "still running" not in out
+
+
+def test_review_status_passes_when_a_later_run_succeeds_after_a_failure(
+        agentctl, monkeypatch):
+    """A re-run that fixed the check is the latest run; the superseded failure
+    does not keep the gate red."""
+    rc = _gate_rc(agentctl, monkeypatch, [
+        _rollup_entry("unit", started="2026-11-29T02:23:55Z",
+                      completed="2026-11-29T02:30:00Z", conclusion="FAILURE"),
+        _rollup_entry("unit", started="2026-11-29T02:34:57Z",
+                      completed="2026-11-29T02:40:00Z", conclusion="SUCCESS")])
+    assert rc == 0
+
+
+def test_review_status_passes_a_single_finished_success(agentctl, monkeypatch):
+    rc = _gate_rc(agentctl, monkeypatch, [
+        _rollup_entry("unit", started="2026-11-29T02:23:55Z",
+                      completed="2026-11-29T02:30:00Z", conclusion="SUCCESS")])
+    assert rc == 0
+
+
+def test_review_status_fails_a_single_queued_run_as_still_running(
+        agentctl, monkeypatch, capsys):
+    rc = _gate_rc(agentctl, monkeypatch, [_rollup_entry("unit", status="QUEUED")])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "required CI is still running: unit" in out
+
+
+def test_a_queued_rerun_supersedes_the_earlier_success_it_replaces(
+        agentctl, monkeypatch, capsys):
+    """A QUEUED run carries no `startedAt`, which is what makes it newer than
+    an attempt that has one. The run ids agree with that reading here; the next
+    test covers the case where they do not."""
+    monkeypatch.setattr(agentctl, "_workflow_path_map",
+                        lambda repo, sha, env=None: None)
+    rc = _gate_rc(agentctl, monkeypatch, [
+        _rollup_entry("unit", started="2026-11-29T02:23:55Z",
+                      completed="2026-11-29T02:41:00Z", conclusion="SUCCESS",
+                      run_id=4100),
+        _rollup_entry("unit", status="QUEUED", run_id=4101)])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "required CI is still running: unit" in out
+
+
+def test_a_queued_attempt_sharing_the_success_run_id_supersedes_it(
+        agentctl, monkeypatch, capsys):
+    """`gh run rerun` re-runs a workflow run in place and keeps its id, so a
+    queued attempt can carry the id of the SUCCESS it replaced. Ordering by id
+    would keep that success and read PASS while the re-run waits to start; the
+    missing `startedAt` is what makes the queued attempt the latest."""
+    monkeypatch.setattr(agentctl, "_workflow_path_map",
+                        lambda repo, sha, env=None: None)
+    rc = _gate_rc(agentctl, monkeypatch, [
+        _rollup_entry("unit", started="2026-11-29T02:23:55Z",
+                      completed="2026-11-29T02:41:00Z", conclusion="SUCCESS",
+                      run_id=4100),
+        _rollup_entry("unit", status="QUEUED", run_id=4100)])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "required CI is still running: unit" in out
+
+
+def test_a_running_check_in_one_workflow_fails_despite_a_same_named_success(
+        agentctl, monkeypatch, capsys):
+    """The (workflow, name) key holds: a succeeded `unit` in one workflow does
+    not clear a running `unit` in another, and the refusal names the check."""
+    rc = _gate_rc(agentctl, monkeypatch, [
+        _rollup_entry("unit", started="2026-11-29T02:00:00Z",
+                      completed="2026-11-29T02:05:00Z", conclusion="SUCCESS",
+                      workflow="ci"),
+        _rollup_entry("unit", started="2026-11-29T02:10:00Z",
+                      status="IN_PROGRESS", workflow="docs")])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "required CI is still running: unit" in out
 
 
 @pytest.fixture(autouse=True)
@@ -37813,14 +38899,19 @@ def _docs_change(path="docs/a.md", text="one\n"):
 def _setup_docs(agentctl, monkeypatch, tmp_path, *, head=DOCS_HEAD, review_head=None,
                 review_ok=True, review_reasons=(), config=None, config_error=None,
                 policy_documents=True, changes=None, pr_state="OPEN", base_ref="main",
-                cross_repo=False, merge_pr_result=(True, "merged as " + "f" * 12)):
+                cross_repo=False, merge_pr_result=(True, "merged as " + "f" * 12),
+                admission=None):
     """Stub every fact-gathering call `cmd_docs_merge` makes, so it is driven
     purely through `docs_merge`'s public surface — the same contract
     `test_kb_merge.py`'s `_wire` holds for `cmd_kb_merge`. Returns nothing;
     the caller builds `args` and calls `agentctl.cmd_docs_merge` itself, so a
     test can layer its own monkeypatch (e.g. a call-recording `merge_pr`)
-    after this one."""
+    after this one. `admission`, when given, replaces the default
+    auto-approving stub for `issue_client.check_merge_admission`; a `--dry-run`
+    call never reaches it either way, the same contract `test_kb_merge.py`'s
+    `_wire` holds."""
     import docs_merge as DM
+    import issue_client as IC
     review_head = head if review_head is None else review_head
     changes = [_docs_change()] if changes is None else changes
     config = _docs_config() if (config is None and config_error is None) else config
@@ -37868,6 +38959,11 @@ def _setup_docs(agentctl, monkeypatch, tmp_path, *, head=DOCS_HEAD, review_head=
     monkeypatch.setattr(DM, "installation_for", lambda jwt, cfg=None, **k: "inst-1")
     monkeypatch.setattr(DM, "merge_token", lambda jwt, inst, repo, **k: "ghs_scoped")
     monkeypatch.setattr(DM, "merge_pr", lambda number, sha, token, repo, **k: merge_pr_result)
+
+    def admitted(repo_, pr_, head_sha_, requester_, **kw):
+        return {"approved": True, "reason": "", "head_sha": head_sha_,
+                "enforced": True, "missing": []}
+    monkeypatch.setattr(IC, "check_merge_admission", admission or admitted)
 
 
 def _docs_policy(documents=True, rounds=5):
@@ -37940,6 +39036,126 @@ def test_docs_merge_merges_pinned_to_the_checked_head_not_dry_run(
     assert rc == 0, out
     assert calls == [(7, DOCS_HEAD, "ghs_scoped", DOCS_REPO)]
     assert f"merged as {'f' * 12}" in out
+
+
+# --- the Library's own merge/admission gate on `docs merge` (CQ·534, E39) ---
+#
+# `agentctl docs merge` asks `POST /merge/admission` once its own gate has
+# passed, at the exact head it is about to merge, and obeys the answer: a
+# refusal or an unreachable Library refuses the merge rather than falling
+# back to this command's own gate alone.
+
+def test_docs_merge_asks_the_library_with_the_head_it_merges(
+        agentctl, monkeypatch, tmp_path, capsys):
+    import docs_merge as DM
+    seen = {}
+
+    def fake_admission(repo_, pr_, head_sha_, requester_, **kw):
+        seen.update(repo=repo_, pr=pr_, head_sha=head_sha_, requester=requester_)
+        return {"approved": True, "reason": "", "head_sha": head_sha_,
+                "enforced": True, "missing": []}
+
+    _setup_docs(agentctl, monkeypatch, tmp_path, admission=fake_admission)
+    merged = []
+    monkeypatch.setattr(DM, "merge_pr",
+                        lambda number, sha, token, repo, **k:
+                        merged.append((number, sha)) or (True, "merged as " + "f" * 12))
+    rc = agentctl.cmd_docs_merge(argparse.Namespace(pr=7, repo=DOCS_REPO, dry_run=False))
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert seen == {"repo": DOCS_REPO, "pr": 7, "head_sha": DOCS_HEAD,
+                    "requester": "agentctl docs merge"}
+    assert merged == [(7, DOCS_HEAD)]
+
+
+def test_docs_merge_refuses_when_the_library_refuses_and_never_merges(
+        agentctl, monkeypatch, tmp_path, capsys):
+    import docs_merge as DM
+
+    def refusing(repo_, pr_, head_sha_, requester_, **kw):
+        return {"approved": False, "reason": "review round cap exceeded",
+                "head_sha": head_sha_, "enforced": True,
+                "missing": [{"kind": "stamp", "role": "reviewer", "workflow": None,
+                             "detail": "no APPROVE at this head", "retryable": False}]}
+
+    def never_reached(*a, **k):
+        raise AssertionError("a Library refusal must stop before the merge call")
+
+    _setup_docs(agentctl, monkeypatch, tmp_path, admission=refusing)
+    monkeypatch.setattr(DM, "merge_token", never_reached)
+    monkeypatch.setattr(DM, "merge_pr", never_reached)
+    rc = agentctl.cmd_docs_merge(argparse.Namespace(pr=7, repo=DOCS_REPO, dry_run=False))
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "docs merge: refused" in err
+    assert "review round cap exceeded" in err
+    assert "stamp" in err and "reviewer" in err and "no APPROVE at this head" in err
+
+
+def test_docs_merge_refuses_when_the_library_is_unreachable_and_never_merges(
+        agentctl, monkeypatch, tmp_path, capsys):
+    import docs_merge as DM
+    import issue_client as IC
+
+    def unreachable(repo_, pr_, head_sha_, requester_, **kw):
+        raise IC.MergeAdmissionError("transport:TimeoutError", "timed out")
+
+    def never_reached(*a, **k):
+        raise AssertionError("an unreachable Library must stop before the merge call")
+
+    _setup_docs(agentctl, monkeypatch, tmp_path, admission=unreachable)
+    monkeypatch.setattr(DM, "merge_token", never_reached)
+    monkeypatch.setattr(DM, "merge_pr", never_reached)
+    rc = agentctl.cmd_docs_merge(argparse.Namespace(pr=7, repo=DOCS_REPO, dry_run=False))
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert "could not ask the Library" in err and "timed out" in err
+
+
+def test_docs_merge_retryable_refusal_names_every_entry_and_the_rerun_note(
+        agentctl, monkeypatch, tmp_path, capsys):
+    """A `docs merge` refusal whose `missing` entries are all `retryable: true`
+    means the Library's own check has not caught up to this head. It refuses at
+    once — no `--check-wait` here — but must still name every entry and say a
+    re-run may succeed once the head finishes reporting, the same wording
+    `kb merge` uses."""
+    import docs_merge as DM
+    calls = []
+
+    def retryable(repo_, pr_, head_sha_, requester_, **kw):
+        calls.append({"repo": repo_, "pr": pr_, "head_sha": head_sha_,
+                      "requester": requester_})
+        return {"approved": False, "reason": "checks still pending",
+                "head_sha": head_sha_, "enforced": True,
+                "missing": [
+                    {"kind": "check_pending", "role": None, "workflow": "validate",
+                     "detail": "no conclusion yet", "retryable": True},
+                    {"kind": "check_pending", "role": None, "workflow": "unit-tests",
+                     "detail": "queued", "retryable": True}]}
+
+    def never_reached(*a, **k):
+        raise AssertionError("a retryable refusal must stop before the merge call")
+
+    _setup_docs(agentctl, monkeypatch, tmp_path, admission=retryable)
+    monkeypatch.setattr(DM, "merge_token", never_reached)
+    monkeypatch.setattr(DM, "merge_pr", never_reached)
+    rc = agentctl.cmd_docs_merge(argparse.Namespace(pr=7, repo=DOCS_REPO, dry_run=False))
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "validate" in err and "unit-tests" in err
+    assert "may still finish reporting" in err and "re-run docs merge" in err
+    assert calls == [{"repo": DOCS_REPO, "pr": 7, "head_sha": DOCS_HEAD,
+                      "requester": "agentctl docs merge"}]
+
+
+def test_docs_merge_never_asks_admission_when_its_own_gate_refuses(
+        agentctl, monkeypatch, tmp_path, capsys):
+    def never_asked(*a, **k):
+        raise AssertionError("a PR the existing gate refuses must never reach the Library")
+
+    _setup_docs(agentctl, monkeypatch, tmp_path, pr_state="CLOSED", admission=never_asked)
+    rc = agentctl.cmd_docs_merge(argparse.Namespace(pr=7, repo=DOCS_REPO, dry_run=False))
+    assert rc == 1
 
 
 def test_docs_merge_refuses_a_fork_pr(agentctl, monkeypatch, tmp_path, capsys):
@@ -40915,6 +42131,28 @@ def test_review_post_round_excludes_this_runs_own_earlier_stamp(agentctl, monkey
     assert result == 2
 
 
+def test_review_post_round_returns_none_when_kb_merge_import_fails(agentctl, monkeypatch):
+    """CQ·770 round 1: `_review_post_round`'s own lazy `import kb_merge as
+    KM` can fail the same way `_post_round`'s docstring names (a copied
+    worktree, the shared deploy area, or a no-venv path without
+    `knowledge`) — that ImportError must land in the same catch-all as any
+    other failure, not escape before the `try` even starts."""
+    import contextlib
+    import sys
+    monkeypatch.setitem(sys.modules, "kb_merge", None)
+    _trust_all_stamps(agentctl, monkeypatch)
+    monkeypatch.setattr(agentctl, "_gh_run_env",
+                        lambda repo, verb: contextlib.nullcontext({}))
+    monkeypatch.setattr(
+        agentctl, "_gh_pr_json",
+        lambda pr, fields, repo=None, env=None: {"headRefOid": "a" * 40, "comments": []})
+
+    result = agentctl._review_post_round("7", "convivy/round-synth-repo",
+                                         "round-synth-repo", "reviewer")
+
+    assert result is None
+
+
 def test_review_post_round_read_failure_renders_unknown_and_still_posts(
         agentctl, monkeypatch, tmp_path):
     """The round is display only and gates nothing (E31 S2): a failed stamp
@@ -42306,6 +43544,70 @@ def test_git_cmd_not_installed_exits_nonzero_and_runs_no_git(
     assert rc == 2
     assert "cannot mint a read-only GitHub token" in out.err
     assert _s3_mint_log_entries(tmp_path) == [], "a failed mint logs nothing to grant"
+
+
+def test_git_cmd_fetch_imports_live_private_objects_first(
+        agentctl, monkeypatch, tmp_path):
+    """`agentctl git -R <slug> fetch ...` is `bin/agent-platform-autopull`'s own
+    fetch call (issue_01M8GJ5DC267GQC4EW75NJ948K, the 2026-10-07 incident): before
+    running it, this must fold every live run's own private object store into
+    this checkout's shared one, so a live sibling run's unimported commit does
+    not break the fetch — and it must do so BEFORE the minted `git` call, never
+    after."""
+    _s3_stub_gh_app_mint(monkeypatch, agentctl, tmp_path)
+    calls = []
+    git_dir = tmp_path / "the-git-dir"
+    monkeypatch.setattr(agentctl.RS, "git_common_dir", lambda wt: git_dir)
+    monkeypatch.setattr(agentctl.RS, "import_live_private_objects",
+                        lambda gd: calls.append(("import", gd)))
+
+    def fake_run(cmd, **kw):
+        calls.append(("git-ran", cmd))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+    monkeypatch.setattr(agentctl.subprocess, "run", fake_run)
+
+    rc = agentctl.cmd_git(argparse.Namespace(repo="convivy/widget",
+                                             git_args=["fetch", "origin", "--quiet"]))
+    assert rc == 0
+    assert calls[0] == ("import", git_dir), \
+        "the import must run before the fetch, not after or not at all"
+    assert calls[1][0] == "git-ran"
+
+
+def test_git_cmd_pull_also_imports_live_private_objects_first(
+        agentctl, monkeypatch, tmp_path):
+    """`pull` shares a fetch's own exposure to the same dangling-ref window."""
+    _s3_stub_gh_app_mint(monkeypatch, agentctl, tmp_path)
+    calls = []
+    git_dir = tmp_path / "the-git-dir"
+    monkeypatch.setattr(agentctl.RS, "git_common_dir", lambda wt: git_dir)
+    monkeypatch.setattr(agentctl.RS, "import_live_private_objects",
+                        lambda gd: calls.append(gd))
+    monkeypatch.setattr(agentctl.subprocess, "run",
+                        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""))
+
+    rc = agentctl.cmd_git(argparse.Namespace(repo="convivy/widget",
+                                             git_args=["pull", "origin", "main"]))
+    assert rc == 0
+    assert calls == [git_dir]
+
+
+def test_git_cmd_non_fetch_subcommand_does_not_import_live_private_objects(
+        agentctl, monkeypatch, tmp_path):
+    """A non-fetching subcommand (`ls-remote`, here) must not pay for the live
+    import at all — only `fetch`/`pull` share this repository's objects with a
+    live run's dangling ref."""
+    _s3_stub_gh_app_mint(monkeypatch, agentctl, tmp_path)
+
+    def _refuse(*a, **kw):
+        raise AssertionError("must not import live private objects for a non-fetch subcommand")
+    monkeypatch.setattr(agentctl.RS, "import_live_private_objects", _refuse)
+    monkeypatch.setattr(agentctl.subprocess, "run",
+                        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""))
+
+    rc = agentctl.cmd_git(argparse.Namespace(repo="convivy/widget",
+                                             git_args=["ls-remote", "origin"]))
+    assert rc == 0
 
 
 def test_git_cmd_success_passes_the_minted_env_and_scrubs_the_token(

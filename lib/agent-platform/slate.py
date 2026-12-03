@@ -36,6 +36,17 @@ A CORRUPT FILE IS NEVER OVERWRITTEN. `load()` and `mutate()` both raise
 `SlateCorruptError` before yielding anything to write back, so the bad bytes
 stay on disk for the operator to look at rather than being silently replaced
 by a fresh empty board.
+
+ARCHIVING RESOLVED HISTORY. `_BOARD_MAX_BYTES` caps every write, and nothing
+ever removed a resolved ask, so a busy crew's board filled with history until
+every new ask was refused. When a write would take the board over that cap,
+`_fit_board` moves its oldest resolved asks — ordered by `resolved_at` — into
+`<key>.archive.json` beside the board, one at a time until the board fits. Only
+the size triggers this: there is no cap on the number of resolved asks. An open
+or answered ask and every note stay on the board. The archive is append-only
+and is written before the shrunken board, so a crash between the two writes can
+duplicate a card but never lose one. If the open asks and notes alone are over
+the cap, the write is refused exactly as it was before archiving existed.
 """
 from __future__ import annotations
 
@@ -102,8 +113,9 @@ class SlateTransitionError(SlateError):
 
 class SlateBoardTooLargeError(SlateError):
     """The write would leave the board over `_BOARD_MAX_BYTES`, which every
-    later read refuses. Raised by `_atomic_write` before anything is written,
-    so the board on disk is left as it was."""
+    later read refuses. Raised by `_atomic_write` when the board cannot fit
+    even with every resolved ask archived; in that case nothing is written and
+    the board on disk is left as it was."""
 
 
 def state_root() -> Path:
@@ -172,26 +184,59 @@ def _empty_board(key: str) -> dict:
 # not tight against legitimate use.
 _BOARD_MAX_BYTES = 1_048_576
 
+# The archive beside a board is append-only history, so it is expected to pass
+# this ceiling in time: an archive of ~400 cards already reaches 1 MiB. Its
+# reads opt out of the board ceiling deliberately. That ceiling exists because
+# `session_states()` reads every crew's board in one synchronous poll on each
+# rail tick; the archive is never on that path and is read only by the rare
+# trim, under the crew's own exclusive lock. A `None` ceiling reads the file in
+# `_READ_CHUNK`-sized pieces rather than one unbounded `os.read`.
+_READ_CHUNK = 65_536
 
-def _read_raw(path: Path) -> dict | None:
+_BOARD_SUFFIX = ".json"
+_ARCHIVE_SUFFIX = ".archive.json"
+
+
+def _archive_path_for_board(path: Path) -> Path:
+    """`path`'s archive, derived from the board's own filename so the pair
+    always sit together and share a key even if the state root moves."""
+    return path.with_name(path.name[: -len(_BOARD_SUFFIX)] + _ARCHIVE_SUFFIX)
+
+
+def _read_all(fd: int) -> bytes:
+    """Every byte left on `fd`, in bounded pieces — the unbounded counterpart
+    to `os.read(fd, max_bytes + 1)` for a file with no size ceiling."""
+    chunks = []
+    while True:
+        chunk = os.read(fd, _READ_CHUNK)
+        if not chunk:
+            return b"".join(chunks)
+        chunks.append(chunk)
+
+
+def _read_raw(path: Path, max_bytes: int | None = _BOARD_MAX_BYTES) -> dict | None:
     """The board at `path`, or `None` if it does not exist.
 
     Raises `SlateCorruptError` for anything else that stops this from being a
     valid board — unparseable JSON, JSON that isn't an object, an object with
     no `cards` list, a path that cannot be read as a plain file (a directory,
     a permission-denied file, anything else `OSError` covers), a file over
-    `_BOARD_MAX_BYTES`, or JSON nested deep enough to raise `RecursionError`
-    while it is parsed — so a caller can tell "nothing recorded yet" from
-    "something is wrong here" and never silently treat the second as the
-    first, and so that every one of those is this same documented refusal
-    rather than an uncaught traceback out of whatever called in.
+    `max_bytes`, or JSON nested deep enough to raise `RecursionError` while it
+    is parsed — so a caller can tell "nothing recorded yet" from "something is
+    wrong here" and never silently treat the second as the first, and so that
+    every one of those is this same documented refusal rather than an uncaught
+    traceback out of whatever called in.
+
+    `max_bytes=None` lifts the byte ceiling for a file that is meant to grow:
+    the archive beside a board (see `_BOARD_MAX_BYTES`'s comment), which is
+    only ever read by the trim and so never on the poll's hot path.
 
     Refuses anything that is not a regular file WITHOUT blocking on the open
     (round 3, `security-reviewer` finding on #752, the same class
     `security-reviewer` found against `telemetry.read_cost_partial` on
-    agent-platform#592): `load()` and `mutate()` are the two callers, and
-    both this directory (0700, writable by every process running as the
-    operator's account — the same threat model round 2 already accepts) and
+    agent-platform#592): `load()`, `mutate()` and the archive trim are the
+    callers, and both this directory (0700, writable by every process running
+    as the operator's account — the same threat model round 2 already accepts) and
     `mutate()`'s own exclusive flock mean a board replaced by a named pipe
     with no writer would otherwise hang `open(path, "rb")` forever, freezing
     `session_states()`'s whole poll of every crew it batches in one call
@@ -223,13 +268,13 @@ def _read_raw(path: Path) -> dict | None:
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise SlateCorruptError(f"{path}: not a regular file")
-        raw = os.read(fd, _BOARD_MAX_BYTES + 1)
+        raw = _read_all(fd) if max_bytes is None else os.read(fd, max_bytes + 1)
     except OSError as e:
         raise SlateCorruptError(f"{path}: unreadable ({e})") from e
     finally:
         os.close(fd)
-    if len(raw) > _BOARD_MAX_BYTES:
-        raise SlateCorruptError(f"{path}: over {_BOARD_MAX_BYTES} bytes")
+    if max_bytes is not None and len(raw) > max_bytes:
+        raise SlateCorruptError(f"{path}: over {max_bytes} bytes")
     try:
         value = json.loads(raw)
     except (ValueError, RecursionError) as e:
@@ -249,8 +294,9 @@ def load(key: str) -> dict:
 
 def _encode_board(path: Path, board: dict) -> str:
     """The text `_atomic_write` writes for `board`, refused if that text is over
-    `_BOARD_MAX_BYTES`. `prepare_send` calls this on the board with the send
-    applied, so a send that could not persist is refused before delivery."""
+    `_BOARD_MAX_BYTES`. `prepare_send` sizes its post-send board through
+    `_fit_board`, which calls this, so a send that could not persist is refused
+    before delivery."""
     data = json.dumps(board, indent=2) + "\n"
     size = len(data.encode("utf-8"))
     if size > _BOARD_MAX_BYTES:
@@ -260,22 +306,80 @@ def _encode_board(path: Path, board: dict) -> str:
     return data
 
 
-def _atomic_write(path: Path, board: dict) -> None:
-    """Write `board` to `path`: a temp file in the same directory, fsynced,
-    `os.replace`d into place, with the directory itself fsynced afterward so
-    the replace survives a crash, not merely looks atomic to a concurrent
-    reader. The temp file is created at 0600 explicitly (not via umask), and
-    `os.replace` carries that mode to the final path regardless of what mode
-    (if any) previously lived there — the mechanism that tightens a
-    pre-existing looser-permissioned board file on its next legitimate write.
+def _is_resolved_ask(card: dict) -> bool:
+    return card.get("kind") == "ask" and card.get("state") == "resolved"
 
-    Every write goes through here, so this is the one place the size ceiling
-    is enforced on the way out. A board over `_BOARD_MAX_BYTES` is refused
-    before the temp file is created, because `_read_raw` would refuse that
-    file on every later read and the crew's Slate would stay unreachable.
+
+def _resolved_at_key(card: dict) -> str:
+    """`card`'s `resolved_at` when it is a timestamp string, and "" otherwise.
+
+    Boards are hand-edited, so `resolved_at` can hold a non-string (an int, a
+    list). Comparing that with the ISO strings beside it raises `TypeError`
+    out of `list.sort()`, which nothing between here and `bin/session-agent`
+    catches, so every later write to that board would crash. Anything that is
+    not a string is not a timestamp: it sorts as unknown age, first.
+    """
+    value = card.get("resolved_at")
+    return value if isinstance(value, str) else ""
+
+
+def _archive_resolved_asks(board: dict) -> list[dict]:
+    """Move `board`'s oldest resolved asks off it, in place, until the board
+    serialises back to `_BOARD_MAX_BYTES` or under. Returns the removed cards
+    in the order they were removed.
+
+    "Oldest" is by `resolved_at`, with the card's position on the board as a
+    tiebreak for identical timestamps. A hand-edited resolved ask with no
+    `resolved_at`, or with a value that is not a string, sorts first, as
+    unknown age; see `_resolved_at_key`. An open or answered ask and every
+    note are never removed, whatever their position.
+    """
+    position = {id(card): index for index, card in enumerate(board["cards"])}
+    resolved = [card for card in board["cards"] if _is_resolved_ask(card)]
+    resolved.sort(key=lambda card: (_resolved_at_key(card),
+                                    position[id(card)]))
+    moved = []
+    for card in resolved:
+        if len((json.dumps(board, indent=2) + "\n").encode("utf-8")) <= _BOARD_MAX_BYTES:
+            break
+        board["cards"].remove(card)
+        moved.append(card)
+    return moved
+
+
+def _fit_board(path: Path, board: dict) -> tuple[str, list[dict]]:
+    """The text to write for `board`, plus the resolved cards moved into the
+    archive to get there.
+
+    An already-fitting board comes back unchanged; size is the only trigger.
+    Over the cap, it moves the oldest resolved asks one at a time until the
+    board fits.
+    Raises `SlateBoardTooLargeError`, with the existing message, when the board
+    still does not fit after every resolved ask is moved (open asks and notes
+    alone are over the cap). It mutates `board` in place; a caller that must
+    keep the original (for an exception's sake) passes a copy.
+    """
+    try:
+        return _encode_board(path, board), []
+    except SlateBoardTooLargeError:
+        pass
+    moved = _archive_resolved_asks(board)
+    return _encode_board(path, board), moved
+
+
+def _write_text_atomic(path: Path, data: str) -> None:
+    """Write already-serialised `data` to `path`: a temp file in the same
+    directory, fsynced, `os.replace`d into place, with the directory itself
+    fsynced afterward so the replace survives a crash, not merely looks atomic
+    to a concurrent reader. The temp file is created at 0600 explicitly (not
+    via umask), and `os.replace` carries that mode to the final path regardless
+    of what mode (if any) previously lived there — the mechanism that tightens
+    a pre-existing looser-permissioned file on its next legitimate write.
+
+    No size ceiling here: `_atomic_write` enforces the board's, and the archive
+    is deliberately unbounded.
     """
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    data = _encode_board(path, board)
     try:
         fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         # `fd` is owned by this call until `os.fdopen` below wraps it; past
@@ -302,6 +406,45 @@ def _atomic_write(path: Path, board: dict) -> None:
         os.fsync(dir_fd)
     finally:
         os.close(dir_fd)
+
+
+def _append_archive(path: Path, cards: list[dict]) -> None:
+    """Append `cards` to the board's archive, then leave the old archive's
+    bytes behind a completed `os.replace`.
+
+    Append-only: a missing archive starts empty; an existing one is read and
+    its `cards` extended, never rewritten from scratch. A file that exists but
+    is not a readable archive raises `SlateCorruptError` and is left alone,
+    the same rule the board follows. The write happens before the shrunken
+    board is written, so a crash between the two leaves a card duplicated,
+    never lost.
+    """
+    apath = _archive_path_for_board(path)
+    existing = _read_raw(apath, max_bytes=None)
+    archive = existing if existing is not None else {}
+    archive.setdefault("cards", []).extend(cards)
+    archive["key"] = path.name[: -len(_BOARD_SUFFIX)]
+    archive["schema_version"] = SCHEMA_VERSION
+    _write_text_atomic(apath, json.dumps(archive, indent=2) + "\n")
+
+
+def _atomic_write(path: Path, board: dict) -> None:
+    """Write `board` to `path`, archiving resolved asks first when it is over
+    the ceiling.
+
+    Every write goes through here, so this is the one place the size ceiling is
+    enforced on the way out. A board over `_BOARD_MAX_BYTES` has its oldest
+    resolved asks moved into `<key>.archive.json` until it fits; the archive is
+    written first, so a crash between the two writes duplicates a card rather
+    than losing one. A board that still cannot fit — open asks and notes alone
+    over the ceiling — is refused before anything is written, because
+    `_read_raw` would refuse that file on every later read and the crew's
+    Slate would stay unreachable.
+    """
+    data, moved = _fit_board(path, board)
+    if moved:
+        _append_archive(path, moved)
+    _write_text_atomic(path, data)
 
 
 @contextmanager
@@ -341,6 +484,11 @@ def get_card(key: str, card_id: str) -> dict:
 
     The read `session-agent`'s CQ-358 verbs use to return `{"card": {...}}`
     after a mutation.
+
+    Only the board is searched, never the archive, so a resolved ask that has
+    been archived (see `_atomic_write`) raises `SlateNotFoundError` here. That
+    is acceptable: archiving only moves cards long finished, and nothing that
+    reads a card back acts on a resolved one.
     """
     card = _find_card(load(key), card_id)
     if card is None:
@@ -597,9 +745,10 @@ def prepare_send(key: str, card_id: str) -> tuple[dict, str]:
     `answer_draft` has no usable text, the same check `answer_ask` already
     makes on that same transition, run here before a message ever reaches the
     pane rather than after. It also sizes the board with the send applied,
-    through the same `_encode_board` check `_atomic_write` makes, and raises
-    `SlateBoardTooLargeError` if that write would be refused, so a transition
-    that cannot be persisted is never delivered first.
+    through the same `_fit_board` check `_atomic_write` makes — resolved asks
+    it would archive are trimmed on this copy, not written — and raises
+    `SlateBoardTooLargeError` if that write would still be refused, so a
+    transition that cannot be persisted is never delivered first.
     """
     board = load(key)
     card = _find_card(board, card_id)
@@ -625,7 +774,7 @@ def prepare_send(key: str, card_id: str) -> tuple[dict, str]:
         _apply_answer(target, answer, now)
     # `mutate` writes the session key before it sizes the board, so this does too.
     after["session"] = key
-    _encode_board(board_path(key), after)
+    _fit_board(board_path(key), after)
     return card, message
 
 

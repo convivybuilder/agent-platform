@@ -3,6 +3,7 @@ aggregation, derived rates, regexes, and bucketing config."""
 
 import json
 from contextlib import contextmanager
+from pathlib import Path
 
 import pytest
 
@@ -41,11 +42,11 @@ def test_derived_none_on_zero_denominators(velocity_report):
 def test_add_sums_ints_and_concats_lists(velocity_report):
     m = velocity_report
     dst, src = m._blank_metrics(), m._blank_metrics()
-    dst.update(commits=5, no_gh_repos=["a"])
-    src.update(commits=3, no_gh_repos=["b"])
+    dst.update(commits=5, no_local_repos=["a"])
+    src.update(commits=3, no_local_repos=["b"])
     m._add(dst, src)
     assert dst["commits"] == 8
-    assert dst["no_gh_repos"] == ["a", "b"]
+    assert dst["no_local_repos"] == ["a", "b"]
 
 
 def test_feat_and_revert_regexes(velocity_report):
@@ -69,16 +70,42 @@ def test_build_alltime_aggregates_per_bucket_and_total(velocity_report, monkeypa
     monkeypatch.setattr(m, "BUCKETS", {"A": ["r1", "r2"], "B": ["r3"]})
     monkeypatch.setattr(m, "loc_now", lambda r: {"r1": 100, "r2": 50, "r3": 10}[r])
     monkeypatch.setattr(m, "commits_total", lambda r: {"r1": 5, "r2": 3, "r3": 1}[r])
-    monkeypatch.setattr(m, "prs_total", lambda r: {"r1": 4, "r2": None, "r3": 2}[r])  # r2 no gh
+    monkeypatch.setattr(m, "prs_total", lambda r: {"r1": 4, "r2": 0, "r3": 2}[r])
     monkeypatch.setattr(m, "repo_path", lambda r: __import__("pathlib").Path("/nope") / r)
 
     at = m.build_alltime()
     a = at["buckets"]["A"]
-    assert a["loc_now"] == 150 and a["commits_total"] == 8 and a["prs_total"] == 4  # None→0
+    assert a["loc_now"] == 150 and a["commits_total"] == 8 and a["prs_total"] == 4
     assert [r["repo"] for r in a["repos"]] == ["r1", "r2"]
-    assert a["repos"][1]["no_gh"] is True  # r2's prs_total was None
-    assert a["pr_stale"] is False          # a None (no-gh) is not a fetch failure
+    assert a["repos"][1]["prs_total"] == 0
+    assert a["pr_stale"] is False          # no fetch failed
     assert at["total"] == {"loc_now": 160, "commits_total": 9, "prs_total": 6, "pr_stale": False}
+
+
+def test_build_alltime_no_local_reads_the_counting_path_not_the_crew_checkout(
+        velocity_report, tmp_path, monkeypatch):
+    """`no_local` must read whichever path this run actually counts from
+    (`counting_path`), not the crew checkout `repo_path` always resolves to —
+    a GitHub repo with a real, populated owned mirror and NO crew checkout at
+    all must read `no_local: false`, since every other figure in its row
+    (`loc_now`, `commits_total`, `prs_total`) came from a real clone
+    (reviewer, round 1)."""
+    m = velocity_report
+    monkeypatch.setattr(m, "BUCKETS", {"Widget": ["widget"]})
+    monkeypatch.setattr(m, "loc_now", lambda r: 10)
+    monkeypatch.setattr(m, "commits_total", lambda r: 3)
+    monkeypatch.setattr(m, "prs_total", lambda r: 2)
+
+    mirror = tmp_path / "mirror.git"
+    mirror.mkdir()
+    (mirror / "HEAD").write_text("ref: refs/heads/main\n")
+    monkeypatch.setattr(m, "counting_path", lambda r: mirror)
+    monkeypatch.setattr(m, "repo_path", lambda r: tmp_path / "no-such-crew-checkout")
+
+    at = m.build_alltime()
+    row = at["buckets"]["Widget"]["repos"][0]
+    assert row["no_local"] is False, (
+        "a populated owned mirror with no crew checkout must not read as no_local")
 
 
 @pytest.mark.rich_registry
@@ -396,28 +423,8 @@ def test_repo_path_refuses_a_repo_string_shaped_like_a_path(velocity_report, rep
         velocity_report.repo_path(repo)
 
 
-def test_is_on_github_distinguishes_clone_remote_from_gh_only(velocity_report, monkeypatch, tmp_path):
+def test_gh_pr_metrics_raises_on_fetch_error_else_returns_the_counts(velocity_report, monkeypatch):
     m = velocity_report
-    # not cloned locally → assumed on GitHub (gh-only repos like finch); a failed query
-    # is then a transient error to carry forward, not a false "no remote".
-    monkeypatch.setattr(m, "repo_path", lambda r: tmp_path / "absent")
-    assert m._is_on_github("finch") is True
-    # cloned with a github origin → True
-    p = tmp_path / "widget"
-    (p / ".git").mkdir(parents=True)
-    monkeypatch.setattr(m, "repo_path", lambda r: p)
-    monkeypatch.setattr(m, "_git", lambda r, a: "git@github.com:convivy/widget.git")
-    assert m._is_on_github("widget") is True
-    # cloned, no github origin → False (a local-only *-commercial site)
-    monkeypatch.setattr(m, "_git", lambda r, a: None)
-    assert m._is_on_github("widget-commercial") is False
-
-
-def test_gh_pr_metrics_raises_on_fetch_error_but_none_for_no_gh(velocity_report, monkeypatch):
-    m = velocity_report
-    monkeypatch.setattr(m, "_is_on_github", lambda r: False)
-    assert m.gh_pr_metrics("commercial", "2026-06-01") is None          # no remote → None
-    monkeypatch.setattr(m, "_is_on_github", lambda r: True)
     monkeypatch.setattr(m.GA, "read_token_env", _fake_read_token_env)
     monkeypatch.setattr(m, "_gh_json", lambda *a, **k: None)             # retries exhausted
     with pytest.raises(m.FetchError):
@@ -445,7 +452,6 @@ def test_gh_pr_metrics_threads_the_minted_tokens_env_into_the_gh_call(
     from pathlib import Path
 
     m = velocity_report
-    monkeypatch.setattr(m, "_is_on_github", lambda r: True)
     monkeypatch.setattr(
         m.GA, "installed_app",
         lambda: m.GA.InstalledApp(app_id="1", key_path=Path("/dev/null"), slug=None))
@@ -482,7 +488,6 @@ def test_gh_pr_metrics_a_mint_failure_runs_no_gh_process(velocity_report, monkey
     carried forward by the caller rather than written as a false 0 — but
     naming the mint's reason rather than 'after retries'."""
     m = velocity_report
-    monkeypatch.setattr(m, "_is_on_github", lambda r: True)
 
     class _FailingReadTokenEnv:
         def __init__(self, repo_slug):
@@ -503,204 +508,191 @@ def test_gh_pr_metrics_a_mint_failure_runs_no_gh_process(velocity_report, monkey
     assert calls == [], "a mint failure must never fall back to running gh"
 
 
-def test_git_fetch_carries_the_minted_tokens_header_in_git_config_not_argv(
+def test_ensure_mirror_clones_on_first_use_then_fetches_on_later_calls(
         velocity_report, tmp_path, monkeypatch):
-    """`git_fetch` on a github.com repo authenticates with a minted convivy-
-    bosun read token (E10 S10a, platform/specs/github-credential-seam): the
-    extraHeader and an empty credential.helper land in `GIT_CONFIG_*`, never
-    in argv. Drives the real `GA.run_git_config_pairs` — only
-    `GA.installed_app` and `GA.mint_token` are stubbed. `gh_full` is also
-    stubbed here only as a canary: the slug comes from the `origin remote
-    get-url` probe below (round 2), so this mock must never be read.
-
-    The stubbed `mint_token` revokes its token the instant the `with` block
-    that yielded it exits; `fake_run` asserts the token it was handed is
-    still live, catching a fetch that ran after that block had already
-    closed (PR #1254's `publish_scan` shape)."""
-    import base64
-    from pathlib import Path
-
+    """`ensure_mirror` on a GitHub repo runs `agentctl git -R <owner/repo>`
+    (the install's own GitHub App token, minted and applied inside that
+    subprocess) — stubbed here the way every other velocity-report test
+    stubs a `subprocess.run` call, never a real network reach. First use
+    (no mirror on disk yet): a `--mirror` clone, run from the mirror's own
+    PARENT, since the destination does not exist yet. Every call after: a
+    plain `fetch`, run from INSIDE the mirror itself — `agentctl git -R`
+    takes no `-C` of its own (bin/agent-platform-autopull's
+    `fetch_shipwright`), hence `cwd` rather than `-C` either way."""
     m = velocity_report
-    repo_dir = tmp_path / "widget"
-    (repo_dir / ".git").mkdir(parents=True)
-    monkeypatch.setattr(m, "repo_path", lambda repo: repo_dir)
-    monkeypatch.setattr(m, "_is_on_github", lambda r: True)
-
-    def _unused_gh_full(r):
-        raise AssertionError("gh_full must not be read when the origin URL resolves a slug")
-
-    monkeypatch.setattr(m, "gh_full", _unused_gh_full)
-    monkeypatch.setattr(
-        m.GA, "installed_app",
-        lambda: m.GA.InstalledApp(app_id="1", key_path=Path("/dev/null"), slug=None))
-
-    ledger = RevocationLedger()
-
-    def _check(repo_slug, verb):
-        assert repo_slug == "convivy/widget"
-        assert verb == "read"
-
-    monkeypatch.setattr(m.GA, "mint_token",
-                        ledger.mint_token_stub(token="ghs_minted_token", check=_check))
-
-    captured: dict = {}
-
-    def fake_run(argv, **kwargs):
-        if "remote" in argv and "get-url" in argv:
-            return type("P", (), {"returncode": 0,
-                                   "stdout": "git@github.com:convivy/widget.git\n",
-                                   "stderr": ""})()
-        env = kwargs.get("env") or {}
-        pairs = {
-            env[k]: env[f"GIT_CONFIG_VALUE_{k.rsplit('_', 1)[-1]}"]
-            for k in env if k.startswith("GIT_CONFIG_KEY_")
-        }
-        header_key = "http.https://github.com/convivy/widget.git.extraHeader"
-        basic = pairs[header_key].rsplit(" ", 1)[-1]
-        token = base64.b64decode(basic).decode().split(":", 1)[-1]
-        ledger.assert_live(token)
-        captured["argv"] = list(argv)
-        captured["env"] = env
-        return type("P", (), {"returncode": 0, "stdout": "", "stderr": ""})()
-
-    monkeypatch.setattr(m.subprocess, "run", fake_run)
-    m.git_fetch("widget")
-
-    assert "ghs_minted_token" not in captured["argv"]
-    env = captured["env"]
-    pairs = {
-        env[k]: env[f"GIT_CONFIG_VALUE_{k.rsplit('_', 1)[-1]}"]
-        for k in env if k.startswith("GIT_CONFIG_KEY_")
-    }
-    assert pairs.get("credential.helper") == ""
-    header_key = "http.https://github.com/convivy/widget.git.extraHeader"
-    assert header_key in pairs
-    basic = pairs[header_key].rsplit(" ", 1)[-1]
-    assert base64.b64decode(basic).decode() == "x-access-token:ghs_minted_token"
-
-
-def test_git_fetch_a_failed_mint_fetches_nothing(velocity_report, tmp_path, monkeypatch, capsys):
-    """A failed mint never falls back to the ambient ssh key or `gh` login:
-    no `git fetch` runs, and the failure is named on stderr."""
-    from pathlib import Path
-
-    m = velocity_report
-    repo_dir = tmp_path / "widget"
-    (repo_dir / ".git").mkdir(parents=True)
-    monkeypatch.setattr(m, "repo_path", lambda repo: repo_dir)
-    monkeypatch.setattr(m, "_is_on_github", lambda r: True)
-    monkeypatch.setattr(
-        m.GA, "installed_app",
-        lambda: m.GA.InstalledApp(app_id="1", key_path=Path("/dev/null"), slug=None))
-
-    @contextmanager
-    def failing_mint_token(repo_slug, verb, *, key_path, app_id,
-                           label="the install's GitHub App", opener=None):
-        raise m.GA.Unreadable("no App key configured at .../app.pem")
-        yield  # pragma: no cover
-
-    monkeypatch.setattr(m.GA, "mint_token", failing_mint_token)
+    mirrors = tmp_path / "mirrors"
+    monkeypatch.setattr(m, "mirror_path", lambda r: mirrors / f"{r}.git")
+    monkeypatch.setattr(m, "gh_full", lambda r: "convivy/widget")
 
     calls: list = []
 
     def fake_run(argv, **kwargs):
-        if "remote" in argv and "get-url" in argv:
-            return type("P", (), {"returncode": 0,
-                                   "stdout": "git@github.com:convivy/widget.git\n",
-                                   "stderr": ""})()
-        calls.append((argv, kwargs))
-        return None
-
-    monkeypatch.setattr(m.subprocess, "run", fake_run)
-
-    m.git_fetch("widget")
-
-    assert calls == [], "a mint failure must never fall back to running git fetch"
-    assert "cannot mint a read-only GitHub token" in capsys.readouterr().err
-
-
-def test_git_fetch_resolves_the_slug_from_the_clones_own_origin_not_gh_full(
-        velocity_report, tmp_path, monkeypatch):
-    """The slug minted for a cloned repo comes from `_origin_github_slug`'s
-    own parse of that clone's `origin` remote, never from `gh_full`/`GH_OWNER`
-    (the registry) — E10 S10a revise round 2, mirroring `worktrees._github_fetch`
-    and `cmd_publish`. `gh_full` is stubbed to a DIFFERENT owner than the real
-    origin names, so a test that still passed with the registry's answer would
-    prove the regression this guards against."""
-    from pathlib import Path
-
-    m = velocity_report
-    repo_dir = tmp_path / "widget"
-    (repo_dir / ".git").mkdir(parents=True)
-    monkeypatch.setattr(m, "repo_path", lambda repo: repo_dir)
-    monkeypatch.setattr(m, "_is_on_github", lambda r: True)
-    monkeypatch.setattr(m, "gh_full", lambda r: "registry-owner/widget")
-    monkeypatch.setattr(
-        m.GA, "installed_app",
-        lambda: m.GA.InstalledApp(app_id="1", key_path=Path("/dev/null"), slug=None))
-
-    minted_for: list = []
-
-    @contextmanager
-    def fake_mint_token(repo_slug, verb, *, key_path, app_id,
-                        label="the install's GitHub App", opener=None):
-        minted_for.append(repo_slug)
-        yield "ghs_minted_token"
-
-    monkeypatch.setattr(m.GA, "mint_token", fake_mint_token)
-
-    def fake_run(argv, **kwargs):
-        if "remote" in argv and "get-url" in argv:
-            return type("P", (), {"returncode": 0,
-                                   "stdout": "git@github.com:origin-owner/widget.git\n",
-                                   "stderr": ""})()
+        calls.append((list(argv), kwargs.get("cwd")))
+        if "clone" in argv:
+            dest = Path(argv[-1])
+            dest.mkdir(parents=True, exist_ok=True)
+            (dest / "HEAD").write_text("ref: refs/heads/main\n")
         return type("P", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 
     monkeypatch.setattr(m.subprocess, "run", fake_run)
-    m.git_fetch("widget")
 
-    assert minted_for == ["origin-owner/widget"], \
-        "the minted slug came from the clone's own origin, not the registry-backed gh_full"
+    m.ensure_mirror("widget")
+    argv1, cwd1 = calls[0]
+    assert argv1 == [str(m.AGENTCTL), "git", "-R", "convivy/widget", "clone",
+                     "--mirror", "--quiet", "git@github.com:convivy/widget.git",
+                     str(mirrors / "widget.git")]
+    assert cwd1 == str(mirrors)
+
+    m.ensure_mirror("widget")
+    argv2, cwd2 = calls[1]
+    assert argv2 == [str(m.AGENTCTL), "git", "-R", "convivy/widget", "fetch", "--quiet"]
+    assert cwd2 == str(mirrors / "widget.git")
 
 
-def test_git_fetch_falls_back_to_gh_full_when_there_is_no_local_clone(
+def test_ensure_mirror_resolves_the_slug_from_the_registry_never_the_crew_checkouts_origin(
         velocity_report, tmp_path, monkeypatch):
-    """A repo with no local clone at all has no checkout URL for
-    `_origin_github_slug` to parse (`_git` short-circuits on the missing
-    `.git` before any subprocess runs) — `git_fetch` falls back to
-    `gh_full`/`GH_OWNER` in that one case, same as before this conversion.
-    `_git`'s own `.git`-existence check also means the fetch itself is a
-    no-op, so this only exercises the slug minted for it."""
-    from pathlib import Path
-
+    """The slug `ensure_mirror` mints for comes from the registry's own
+    `gh_full`/`GH_OWNER` table, never a parse of the CREW checkout's `origin`
+    remote. A crew's own sessions can rewrite that remote, and the install's
+    GitHub App can read every repository in the org, so a rewritten remote
+    must never pick which repository gets cloned into the mirrors directory
+    (security reviewer, round 1). The crew checkout here is a REAL clone
+    whose `origin` names a DIFFERENT owner/repo than the registry, so a test
+    that still passed with the origin's answer would prove the vulnerability
+    this guards against."""
+    import subprocess
     m = velocity_report
-    repo_dir = tmp_path / "widget"  # deliberately never created
-    monkeypatch.setattr(m, "repo_path", lambda repo: repo_dir)
-    monkeypatch.setattr(m, "_is_on_github", lambda r: True)
+    mirrors = tmp_path / "mirrors"
+    crew = tmp_path / "crew"
+    crew.mkdir()
+    subprocess.run(["git", "-C", str(crew), "init", "-q"], capture_output=True, check=True)
+    subprocess.run(["git", "-C", str(crew), "remote", "add", "origin",
+                    "https://github.com/rewritten-owner/unrelated-repo.git"],
+                   capture_output=True, check=True)
+    monkeypatch.setattr(m, "mirror_path", lambda r: mirrors / f"{r}.git")
+    monkeypatch.setattr(m, "repo_path", lambda r: crew)
     monkeypatch.setattr(m, "gh_full", lambda r: "registry-owner/widget")
-    monkeypatch.setattr(
-        m.GA, "installed_app",
-        lambda: m.GA.InstalledApp(app_id="1", key_path=Path("/dev/null"), slug=None))
 
-    minted_for: list = []
+    captured: list = []
 
-    @contextmanager
-    def fake_mint_token(repo_slug, verb, *, key_path, app_id,
-                        label="the install's GitHub App", opener=None):
-        minted_for.append(repo_slug)
-        yield "ghs_minted_token"
+    def fake_run(argv, **kwargs):
+        captured.append(list(argv))
+        return type("P", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 
-    monkeypatch.setattr(m.GA, "mint_token", fake_mint_token)
+    monkeypatch.setattr(m.subprocess, "run", fake_run)
+    m.ensure_mirror("widget")
 
+    assert captured[0][3] == "registry-owner/widget", (
+        "the minted slug must come from the registry, never the crew "
+        "checkout's rewritable origin remote")
+
+
+def test_ensure_mirror_raises_and_cleans_up_a_failed_clone(
+        velocity_report, tmp_path, monkeypatch):
+    """A failed clone's half-written destination is removed, naming why in
+    the raised `MirrorError` — otherwise the NEXT run's `(mp / 'HEAD').
+    exists()` check would misread a HEAD-less half-clone as already
+    mirrored, or git would refuse to clone again into a destination that
+    exists and is non-empty but incomplete (git-clone(1))."""
+    m = velocity_report
+    mirrors = tmp_path / "mirrors"
+    monkeypatch.setattr(m, "mirror_path", lambda r: mirrors / f"{r}.git")
+    monkeypatch.setattr(m, "gh_full", lambda r: "convivy/widget")
+
+    def fake_run(argv, **kwargs):
+        dest = Path(argv[-1])
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / "config").write_text("half-written\n")   # no HEAD: an incomplete clone
+        return type("P", (), {"returncode": 128, "stdout": "", "stderr": "fatal: boom"})()
+
+    monkeypatch.setattr(m.subprocess, "run", fake_run)
+
+    with pytest.raises(m.MirrorError, match=r"clone of convivy/widget.*boom"):
+        m.ensure_mirror("widget")
+    assert not (mirrors / "widget.git").exists(), (
+        "a failed clone's half-written destination must not survive, or the "
+        "next run would see a HEAD-less directory and refuse to clone again")
+
+
+def test_ensure_mirror_cleans_up_a_clone_that_raised_instead_of_exiting_nonzero(
+        velocity_report, tmp_path, monkeypatch):
+    """A clone that raises (`TimeoutExpired`, a `subprocess.SubprocessError`
+    subclass) after creating its destination must leave no partial mirror
+    behind, exactly like the nonzero-exit path above — otherwise the next
+    run's `(mp / 'HEAD').exists()` check misreads the half-written directory
+    as already mirrored, or git refuses to clone again into it (shadow
+    reviewer, round 1 suggestion)."""
+    m = velocity_report
+    mirrors = tmp_path / "mirrors"
+    monkeypatch.setattr(m, "mirror_path", lambda r: mirrors / f"{r}.git")
+    monkeypatch.setattr(m, "gh_full", lambda r: "convivy/widget")
+
+    def fake_run(argv, **kwargs):
+        dest = Path(argv[-1])
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / "config").write_text("half-written\n")   # no HEAD: an incomplete clone
+        raise m.subprocess.TimeoutExpired(cmd=argv, timeout=300)
+
+    monkeypatch.setattr(m.subprocess, "run", fake_run)
+
+    with pytest.raises(m.MirrorError, match=r"clone of convivy/widget.*failed to run"):
+        m.ensure_mirror("widget")
+    assert not (mirrors / "widget.git").exists(), (
+        "a clone that raised after creating its destination must not leave "
+        "a partial mirror behind")
+
+
+def test_ensure_mirror_raises_on_a_failed_fetch_without_touching_the_mirror(
+        velocity_report, tmp_path, monkeypatch):
+    """A failed `fetch` (the mirror already exists) names why, and leaves the
+    existing mirror exactly as it was — there is nothing to clean up, unlike
+    a failed first clone."""
+    m = velocity_report
+    mp = tmp_path / "mirrors" / "widget.git"
+    mp.mkdir(parents=True)
+    (mp / "HEAD").write_text("ref: refs/heads/main\n")
+    monkeypatch.setattr(m, "mirror_path", lambda r: mp)
+    monkeypatch.setattr(m, "gh_full", lambda r: "convivy/widget")
+
+    monkeypatch.setattr(m.subprocess, "run", lambda *a, **k: type(
+        "P", (), {"returncode": 1, "stdout": "", "stderr": "fatal: unreachable"})())
+
+    with pytest.raises(m.MirrorError, match=r"fetch of convivy/widget.*unreachable"):
+        m.ensure_mirror("widget")
+    assert (mp / "HEAD").exists(), "an existing mirror must survive a failed fetch"
+
+
+def test_git_fetch_delegates_every_repo_to_ensure_mirror_never_the_crew_checkout(
+        velocity_report, monkeypatch):
+    """`git_fetch` calls `ensure_mirror` and nothing else — in particular it
+    never calls `_git` (the crew checkout's own fetch), the exact write
+    issue_01M8KSK3ZGYVXJR0ZKKNF90D8C forbids against a crew's working
+    checkout."""
+    m = velocity_report
     calls: list = []
-    monkeypatch.setattr(m.subprocess, "run", lambda *a, **k: calls.append((a, k)) or
-                         type("P", (), {"returncode": 0, "stdout": "", "stderr": ""})())
+    monkeypatch.setattr(m, "ensure_mirror", lambda r: calls.append(r))
 
-    m.git_fetch("widget")
+    def _must_not_touch_crew_checkout(*a, **k):
+        raise AssertionError(
+            "git_fetch must never read/write the crew checkout")
+    monkeypatch.setattr(m, "_git", _must_not_touch_crew_checkout)
 
-    assert minted_for == ["registry-owner/widget"], \
-        "with no local clone to read an origin URL from, the registry's gh_full is the only slug available"
-    assert calls == [], "no local .git means _git is a no-op; no subprocess ever runs"
+    assert m.git_fetch("widget") is None
+    assert calls == ["widget"]
+
+
+def test_git_fetch_returns_the_mirror_errors_reason(velocity_report, monkeypatch):
+    """A `MirrorError` from `ensure_mirror` becomes `git_fetch`'s return
+    value — the string `main()` records into `degraded.mirror_errors`,
+    rather than an exception that would abort the whole `--fetch` pass over
+    every other bucket repo."""
+    m = velocity_report
+
+    def boom(r):
+        raise m.MirrorError("clone of convivy/widget's mirror failed: boom")
+    monkeypatch.setattr(m, "ensure_mirror", boom)
+
+    assert m.git_fetch("widget") == "clone of convivy/widget's mirror failed: boom"
 
 
 def _stub_window_deps(m, monkeypatch):
@@ -751,23 +743,10 @@ def test_build_alltime_carries_forward_prs_total_on_fetch_error(velocity_report,
     prev = {"alltime": {"buckets": {"Widget": {"repos": [{"repo": "widget", "prs_total": 600}]}}}}
     at = m.build_alltime(prev)
     row = at["buckets"]["Widget"]["repos"][0]
-    assert row["prs_total"] == 600         # carried forward, not flipped to 0/no_gh
-    assert row["pr_stale"] is True and row["no_gh"] is False
+    assert row["prs_total"] == 600         # carried forward, not flipped to 0
+    assert row["pr_stale"] is True
     # staleness propagates to the bucket + grand total (symmetric with build_window)
     assert at["buckets"]["Widget"]["pr_stale"] is True and at["total"]["pr_stale"] is True
-
-
-def test_is_on_github_rejects_lookalike_host(velocity_report, monkeypatch, tmp_path):
-    """github.com must be the URL host, not any substring — a look-alike like
-    github.com.evil.example is NOT GitHub (security review, PR #94)."""
-    m = velocity_report
-    p = tmp_path / "r"
-    (p / ".git").mkdir(parents=True)
-    monkeypatch.setattr(m, "repo_path", lambda r: p)
-    monkeypatch.setattr(m, "_git", lambda r, a: "https://github.com.evil.example/x/y.git")
-    assert m._is_on_github("r") is False
-    monkeypatch.setattr(m, "_git", lambda r, a: "ssh://git@github.com/convivy/widget.git")
-    assert m._is_on_github("r") is True
 
 
 # --- velocity index (weighted 0–100) ----------------------------------------
@@ -808,8 +787,8 @@ def test_velocity_index_weights_and_renormalizes_over_present(velocity_report):
 
 def test_velocity_index_none_when_no_basis(velocity_report):
     m = velocity_report
-    # no baseline, no activity, no quality rows → no basis to score (an unmeasurable
-    # local-only bucket), so the index is None (page shows "—"), not a misleading 0.
+    # no baseline, no activity, no quality rows → no basis to score (a freshly
+    # added bucket), so the index is None (page shows "—"), not a misleading 0.
     r = m.velocity_index({"prs_merged": 0, "features": 0}, 30, {})
     assert r["score"] is None and r["components"] == {}
     # but a real baseline that fell to zero IS a genuine stall → scores 0, not None.
@@ -899,7 +878,6 @@ def test_backfill_skips_existing_and_stale_weeks(velocity_report, monkeypatch, t
 
 def test_gh_pr_metrics_until_bounds_the_merged_range(velocity_report, monkeypatch):
     m = velocity_report
-    monkeypatch.setattr(m, "_is_on_github", lambda r: True)
     monkeypatch.setattr(m.GA, "read_token_env", _fake_read_token_env)
     seen = {}
 
@@ -948,6 +926,7 @@ def test_markdown_is_not_a_line_of_code(velocity_report, monkeypatch, tmp_path):
         "scripts/run.py": "x = 1\n" * 10,
     })
     monkeypatch.setattr(velocity_report, "repo_path", lambda r: p)
+    monkeypatch.setattr(velocity_report, "mirror_path", lambda r: p)
     monkeypatch.setattr(velocity_report, "main_ref", lambda r: "main")
 
     metrics = velocity_report.git_metrics("kb", "2000-01-01T00:00:00Z")
@@ -968,6 +947,7 @@ def test_the_exclusion_spares_code_that_merely_sits_beside_prose(velocity_report
         "docs/guide.md": "guide\n" * 80,
     })
     monkeypatch.setattr(velocity_report, "repo_path", lambda r: p)
+    monkeypatch.setattr(velocity_report, "mirror_path", lambda r: p)
     monkeypatch.setattr(velocity_report, "main_ref", lambda r: "main")
 
     assert velocity_report.git_metrics("widget", "2000-01-01T00:00:00Z")["loc_added"] == 30
@@ -1027,6 +1007,7 @@ def test_a_stale_base_branch_does_not_get_its_content_counted_twice(velocity_rep
     run("merge", "-q", "--no-ff", "-X", "ours", "-m", "merge stale", "stale")
 
     monkeypatch.setattr(velocity_report, "repo_path", lambda r: p)
+    monkeypatch.setattr(velocity_report, "mirror_path", lambda r: p)
     monkeypatch.setattr(velocity_report, "main_ref", lambda r: "main")
 
     tree = 1 + 100 + 1                      # a.py, main's big.py, small.py
@@ -1090,6 +1071,7 @@ def test_work_merged_inside_the_window_counts_even_if_its_commit_predates_it(
         "feature", when=NEW)
 
     monkeypatch.setattr(velocity_report, "repo_path", lambda r: p)
+    monkeypatch.setattr(velocity_report, "mirror_path", lambda r: p)
     monkeypatch.setattr(velocity_report, "main_ref", lambda r: "main")
 
     added = velocity_report.git_metrics("widget", "2026-06-01T00:00:00Z")["loc_added"]
@@ -1146,8 +1128,9 @@ def test_is_shallow_tells_a_grafted_clone_from_a_complete_one(velocity_report, t
                    capture_output=True, check=True)
 
     paths = {"deep-repo": deep, "shallow-repo": shallow}
-    original = m.repo_path
-    m.repo_path = lambda r: paths.get(r, original(r))
+    original_repo_path, original_mirror_path = m.repo_path, m.mirror_path
+    m.repo_path = lambda r: paths.get(r, original_repo_path(r))
+    m.mirror_path = lambda r: paths.get(r, original_mirror_path(r))
     try:
         assert m.is_shallow("shallow-repo") is True, "a --depth 1 clone must read as shallow"
         assert m.is_shallow("deep-repo") is False, (
@@ -1157,7 +1140,8 @@ def test_is_shallow_tells_a_grafted_clone_from_a_complete_one(velocity_report, t
             "a path that is not a git repo contributes nothing to the counts either "
             "way, so it must not be reported as truncated history")
     finally:
-        m.repo_path = original
+        m.repo_path = original_repo_path
+        m.mirror_path = original_mirror_path
 
 
 def test_build_reports_which_buckets_have_truncated_history(velocity_report, monkeypatch):
@@ -1186,9 +1170,177 @@ def test_build_reports_which_buckets_have_truncated_history(velocity_report, mon
         "swapping the two fields or filtering the wrong way round has to fail here")
 
     monkeypatch.setattr(m, "is_shallow", lambda r: False)
-    assert m.build(now)["degraded"] == {"shallow_repos": [], "shallow_buckets": []}, (
-        "the healthy state must be present as empty lists rather than a missing field — "
-        "a consumer has to be able to tell 'checked, all whole' from 'never checked'")
+    assert m.build(now)["degraded"] == {
+        "shallow_repos": [], "shallow_buckets": [],
+        "mirror_errors": {}, "mirror_error_buckets": [],
+    }, (
+        "the healthy state must be present as empty lists/dict rather than a missing "
+        "field — a consumer has to be able to tell 'checked, all whole' from 'never checked'")
+
+    # a GitHub bucket repo whose owned mirror couldn't be created/refreshed this
+    # run is named, with its reason, and its bucket flagged — same shape as a
+    # shallow repo, never silently skipped or folded into shallow_repos.
+    deg2 = m.build(now, mirror_errors={"c": "clone of convivy/c's mirror failed: boom"})["degraded"]
+    assert deg2["mirror_errors"] == {"c": "clone of convivy/c's mirror failed: boom"}
+    assert deg2["mirror_error_buckets"] == ["Whole"]
+    assert deg2["shallow_repos"] == [] and deg2["shallow_buckets"] == [], (
+        "a mirror failure must not be reported as a shallow repo")
+
+
+# --- a GitHub bucket repo is counted from velocity-report's OWN mirror, never
+# a crew's working checkout (issue_01M8KSK3ZGYVXJR0ZKKNF90D8C: the 2026-11-29
+# occurrence where <root>/knowledge and <root>/sous-chef were shallow crew
+# checkouts, under-counting commits and over-counting net LOC) ---------------
+
+def _repo_with_n_commits(path, n, *, branch="main"):
+    """A real git repo with `n` commits, one new file each — real history for
+    the counting functions to walk, rather than a stub that would agree with
+    whatever a test writes."""
+    import subprocess
+    path.mkdir(parents=True, exist_ok=True)
+
+    def run(*a):
+        subprocess.run(["git", "-C", str(path), *a], capture_output=True, check=True)
+
+    run("init", "-q", "-b", branch)
+    run("config", "user.email", "t@example.com")
+    run("config", "user.name", "T")
+    for i in range(n):
+        (path / f"f{i}.txt").write_text(f"{i}\n")
+        run("add", "-A")
+        run("commit", "-qm", f"commit {i}")
+    return run
+
+
+def test_counts_for_a_github_repo_come_from_the_owned_mirror_not_the_shallow_crew_checkout(
+        velocity_report, tmp_path, monkeypatch):
+    """The fixture the occurrence names: a crew checkout that is shallow (so
+    counting against it under-reports commits and over-reports net LOC at
+    the graft), and velocity-report's own full clone standing in for the
+    owned mirror this run must count from instead. Local `file://` remotes
+    throughout; no real GitHub reached.
+
+    RED against the pre-fix code: pointed at the crew checkout's own
+    `repo_path`, `is_shallow`/`commits_total`/`git_metrics` would read the
+    shallow clone's truncated history instead of the real one asserted
+    below — confirmed by running this assertion against the code as it
+    stood at f23fa471d, where `repo_path`/`main_ref` named the crew checkout
+    directly with no `counting_path` indirection to retarget."""
+    import subprocess
+
+    origin = tmp_path / "origin.git"
+    _repo_with_n_commits(origin, 5)
+
+    crew = tmp_path / "crew"
+    subprocess.run(["git", "clone", "-q", "--depth", "1", f"file://{origin}", str(crew)],
+                   capture_output=True, check=True)
+
+    mirror = tmp_path / "mirror.git"
+    subprocess.run(["git", "clone", "-q", "--mirror", f"file://{origin}", str(mirror)],
+                   capture_output=True, check=True)
+
+    m = velocity_report
+    monkeypatch.setattr(m, "repo_path", lambda r: crew)
+    monkeypatch.setattr(m, "mirror_path", lambda r: mirror)
+
+    assert m.counting_path("widget") == mirror
+    assert m.is_shallow("widget") is False, (
+        "the OWNED MIRROR is whole, even though the crew checkout is shallow")
+    assert m.commits_total("widget") == 5
+    metrics = m.git_metrics("widget", "2000-01-01T00:00:00Z")
+    assert metrics["commits"] == 5 and metrics["has_local"] is True
+
+    # the crew checkout was never touched: still shallow at its own clone depth
+    still_shallow = subprocess.run(
+        ["git", "-C", str(crew), "rev-parse", "--is-shallow-repository"],
+        capture_output=True, text=True, check=True).stdout.strip()
+    assert still_shallow == "true", (
+        "velocity-report must never fetch/unshallow the crew checkout")
+
+
+def test_a_failed_mirror_fetch_marks_the_repo_degraded_and_never_touches_the_crew_checkout(
+        velocity_report, monkeypatch):
+    """`git_fetch`'s own `MirrorError` handling (verified above) never reads
+    or writes `_git`/the crew checkout; this pins the other half — the
+    reason it returns is exactly what `main()` threads into
+    `degraded.mirror_errors`, naming the repo and its bucket rather than
+    silently skipping it or falling back to the crew checkout's own,
+    possibly-shallow, history."""
+    from datetime import datetime, timezone
+    m = velocity_report
+    monkeypatch.setattr(m, "BUCKETS", {"Widget": ["widget"]})
+
+    def boom(r):
+        raise m.MirrorError("clone of convivy/widget's mirror failed: network unreachable")
+    monkeypatch.setattr(m, "ensure_mirror", boom)
+
+    touched_crew_checkout: list = []
+    monkeypatch.setattr(m, "_git", lambda *a, **k: touched_crew_checkout.append(a) or None)
+
+    err = m.git_fetch("widget")
+    assert err == "clone of convivy/widget's mirror failed: network unreachable"
+    assert touched_crew_checkout == [], (
+        "a failed mirror fetch must never fall back to the crew checkout")
+
+    now = datetime(2026, 11, 29, tzinfo=timezone.utc)
+    monkeypatch.setattr(m, "build_window", lambda *a, **k: {"buckets": {}, "total": {}})
+    monkeypatch.setattr(m, "build_alltime", lambda *a, **k: {})
+    monkeypatch.setattr(m, "attach_index", lambda *a, **k: None)
+    monkeypatch.setattr(m, "is_shallow", lambda r: False)
+
+    deg = m.build(now, mirror_errors={"widget": err})["degraded"]
+    assert deg["mirror_errors"] == {"widget": err}
+    assert deg["mirror_error_buckets"] == ["Widget"]
+    assert deg["shallow_repos"] == [] and deg["shallow_buckets"] == []
+
+
+def test_counting_ignores_the_crew_checkouts_origin_remote_entirely(
+        velocity_report, tmp_path, monkeypatch):
+    """The finding this closes (security-reviewer, round 2 on PR #1301): a
+    repo's crew-writable checkout `origin` remote must never steer whether
+    counting reads the checkout or velocity-report's own mirror. A crew
+    session can rewrite its own checkout's `origin` to any URL, including a
+    non-GitHub one — that write must have zero effect, so every bucket repo
+    counts from its mirror regardless, and nothing in `counting_path`,
+    `commits_total` or `is_shallow` ever runs git against the checkout to
+    find out.
+
+    RED against fc864a41f: `counting_path` there calls the then-existing
+    `_is_on_github`, which runs `git remote get-url origin` INSIDE the
+    checkout (via `_git`) to decide, and on this non-GitHub origin returns
+    `repo_path` (the checkout) rather than the mirror — confirmed below by
+    running this test against that commit's `bin/velocity-report`, where it
+    fails on the `AssertionError` from the patched `_git` the moment
+    `counting_path` reads the checkout's remote."""
+    import subprocess
+
+    origin = tmp_path / "origin.git"
+    _repo_with_n_commits(origin, 5)
+
+    # The crew's own checkout — a full clone whose `origin` any session in
+    # the crew can rewrite, here to a synthetic, non-GitHub URL.
+    crew = tmp_path / "crew"
+    subprocess.run(["git", "clone", "-q", f"file://{origin}", str(crew)],
+                   capture_output=True, check=True)
+    subprocess.run(["git", "-C", str(crew), "remote", "set-url", "origin",
+                    "https://git.example.invalid/example-repo.git"],
+                   capture_output=True, check=True)
+
+    mirror = tmp_path / "mirror.git"
+    subprocess.run(["git", "clone", "-q", "--mirror", f"file://{origin}", str(mirror)],
+                   capture_output=True, check=True)
+
+    m = velocity_report
+    monkeypatch.setattr(m, "repo_path", lambda r: crew)
+    monkeypatch.setattr(m, "mirror_path", lambda r: mirror)
+
+    def _must_not_touch_crew_checkout(*a, **k):
+        raise AssertionError("counting must never run git against the crew checkout")
+    monkeypatch.setattr(m, "_git", _must_not_touch_crew_checkout)
+
+    assert m.counting_path("example-repo") == mirror
+    assert m.commits_total("example-repo") == 5
+    assert m.is_shallow("example-repo") is False
 
 
 def test_adrs_minted_counts_against_main_not_the_checkouts_head(velocity_report,
@@ -1215,6 +1367,7 @@ def test_adrs_minted_counts_against_main_not_the_checkouts_head(velocity_report,
     run("commit", "-qm", "an ADR that only exists on a branch", when="2026-09-02T00:00:00Z")
 
     monkeypatch.setattr(m, "repo_path", lambda r: kb)
+    monkeypatch.setattr(m, "mirror_path", lambda r: kb)
     monkeypatch.setattr(m, "main_ref", lambda r: "main")
 
     assert m.adrs_minted("2026-08-01T00:00:00Z") == {}, (
@@ -1259,6 +1412,7 @@ def test_arch_entries_counts_against_main_not_the_checkouts_head(velocity_report
     run("commit", "-qm", "an ARCH entry on a branch", when="2026-09-02T00:00:00Z")
 
     monkeypatch.setattr(m, "repo_path", lambda r: sub)
+    monkeypatch.setattr(m, "mirror_path", lambda r: sub)
     monkeypatch.setattr(m, "main_ref", lambda r: "main")
 
     assert m.arch_entries("2026-08-15T00:00:00Z") == 0, (
@@ -1275,6 +1429,99 @@ def test_arch_entries_counts_against_main_not_the_checkouts_head(velocity_report
     assert m.arch_entries("2026-08-15T00:00:00Z", "2026-09-01T12:00:00Z") == 0, (
         "the same upper-bound check as adrs_minted: the ref and --until must both "
         "apply, rather than the newly-inserted ref displacing the bound")
+
+
+# --- adrs_minted / arch_entries must count against the OWNED MIRROR, not the
+# crew checkout, when the mirror is ahead (shadow reviewer, round 1 blocking:
+# every other counting path moved to `_git_counted` on 24afb7cd7, but these
+# two kept reading `_git` — the crew checkout — while `main_ref` could already
+# name a commit that only exists in the mirror) -----------------------------
+
+def test_adrs_minted_counts_from_the_mirror_when_it_is_ahead_of_a_shallow_crew_checkout(
+        velocity_report, tmp_path, monkeypatch):
+    """An ADR committed to the knowledge repo AFTER the crew checkout was
+    taken (here, a shallow clone) must still be counted — `adrs_minted` has
+    to read `counting_path("knowledge")` (the owned mirror), not
+    `repo_path("knowledge")` (the crew checkout), for the same reason
+    `git_metrics`/`is_shallow`/`commits_total` already do.
+
+    `main_ref` is NOT stubbed here, deliberately: stubbing it is exactly what
+    let `adrs_minted` keep reading `_git` (the crew checkout) while every
+    other counting path in this file moved to `_git_counted` (the mirror),
+    with nothing catching the mismatch.
+
+    RED against 24afb7cd7: `_git("knowledge", ...)` runs `git log <mirror's
+    sha>` against the shallow crew checkout, which does not have that commit
+    at all, so the command fails and `adrs_minted` silently returns `{}`."""
+    import subprocess
+    m = velocity_report
+
+    origin = tmp_path / "origin"
+    run = _repo_with_real_history(origin)
+    (origin / "README.md").write_text("x\n")
+    run("add", "-A")
+    run("commit", "-qm", "root", when="2026-09-01T00:00:00Z")
+
+    # the crew checkout: a shallow clone taken BEFORE the ADR lands
+    crew = tmp_path / "crew"
+    subprocess.run(["git", "clone", "-q", "--depth", "1", f"file://{origin}", str(crew)],
+                   capture_output=True, check=True)
+
+    adr = origin / "projects" / "platform" / "decisions"
+    adr.mkdir(parents=True)
+    (adr / "0099-minted-after-the-crew-checkout.md").write_text("# decided\n")
+    run("add", "-A")
+    run("commit", "-qm", "an ADR minted after the crew checkout was taken",
+        when="2026-09-02T00:00:00Z")
+
+    # the owned mirror: a fresh, full clone taken AFTER the ADR landed
+    mirror = tmp_path / "mirror.git"
+    subprocess.run(["git", "clone", "-q", "--mirror", f"file://{origin}", str(mirror)],
+                   capture_output=True, check=True)
+
+    monkeypatch.setattr(m, "repo_path", lambda r: crew)
+    monkeypatch.setattr(m, "mirror_path", lambda r: mirror)
+
+    assert m.adrs_minted("2026-08-01T00:00:00Z") == {"Engineering-internal": 1}, (
+        "the ADR landed on the mirror after the crew checkout was taken; it "
+        "must still be counted from the mirror")
+
+
+def test_arch_entries_counts_from_the_mirror_when_it_is_ahead_of_a_shallow_crew_checkout(
+        velocity_report, tmp_path, monkeypatch):
+    """Same defect, same fix, the other call site: an ARCH entry committed to
+    substrate AFTER the crew checkout was taken must still be counted from
+    the owned mirror. `main_ref` is NOT stubbed, for the same reason as the
+    `adrs_minted` test above."""
+    import subprocess
+    m = velocity_report
+
+    origin = tmp_path / "origin"
+    run = _repo_with_real_history(origin)
+    (origin / "decisions.md").write_text("# log\n\n## ARCH-001 the first\n")
+    run("add", "-A")
+    run("commit", "-qm", "root", when="2026-01-01T00:00:00Z")
+
+    crew = tmp_path / "crew"
+    subprocess.run(["git", "clone", "-q", "--depth", "1", f"file://{origin}", str(crew)],
+                   capture_output=True, check=True)
+
+    (origin / "decisions.md").write_text(
+        "# log\n\n## ARCH-001 the first\n\n## ARCH-002 minted after the crew checkout\n")
+    run("add", "-A")
+    run("commit", "-qm", "an ARCH entry minted after the crew checkout was taken",
+        when="2026-09-02T00:00:00Z")
+
+    mirror = tmp_path / "mirror.git"
+    subprocess.run(["git", "clone", "-q", "--mirror", f"file://{origin}", str(mirror)],
+                   capture_output=True, check=True)
+
+    monkeypatch.setattr(m, "repo_path", lambda r: crew)
+    monkeypatch.setattr(m, "mirror_path", lambda r: mirror)
+
+    assert m.arch_entries("2026-08-15T00:00:00Z") == 1, (
+        "the ARCH entry landed on the mirror after the crew checkout was "
+        "taken; it must still be counted from the mirror")
 
 
 def test_out_redirects_the_history_and_baseline_too(velocity_report, monkeypatch, tmp_path):
@@ -1299,7 +1546,8 @@ def test_out_redirects_the_history_and_baseline_too(velocity_report, monkeypatch
     w = {"total": {"velocity_index": {"score": 1.0}, "pr_stale": False}, "buckets": {}}
     monkeypatch.setattr(m, "build", lambda *a, **k: {
         "generated_at": "2026-09-07T00:00:00",
-        "degraded": {"shallow_repos": [], "shallow_buckets": []},
+        "degraded": {"shallow_repos": [], "shallow_buckets": [],
+                     "mirror_errors": {}, "mirror_error_buckets": []},
         "windows": {str(m.INDEX_WINDOW): w},
     })
     monkeypatch.setattr(m.signal_client, "token", lambda: None)
@@ -1338,7 +1586,8 @@ def _stub_build_for_main(m, monkeypatch, generated_at="2026-11-07T06:45:00"):
     w = {"total": {"velocity_index": {"score": 1.0}, "pr_stale": False}, "buckets": {}}
     monkeypatch.setattr(m, "build", lambda *a, **k: {
         "generated_at": generated_at,
-        "degraded": {"shallow_repos": [], "shallow_buckets": []},
+        "degraded": {"shallow_repos": [], "shallow_buckets": [],
+                     "mirror_errors": {}, "mirror_error_buckets": []},
         "windows": {str(m.INDEX_WINDOW): w},
     })
     monkeypatch.setattr(m, "compute_baseline", lambda *a, **k: {

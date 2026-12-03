@@ -437,6 +437,50 @@ def test_verify_up_times_out_reporting_the_last_pane_text(monkeypatch):
     assert "still zsh" in text
 
 
+def _advancing_clock(start: float = 0.0, step: float = 2.0):
+    now = {"t": start}
+
+    def clock():
+        t = now["t"]
+        now["t"] += step
+        return t
+
+    return clock
+
+
+def test_verify_up_keeps_polling_past_the_old_30_second_deadline(monkeypatch):
+    """The 2026-11-28 occurrence: the successor's pane showed no banner for
+    its first 34 s while the knowledge pull and re-individuate ran before
+    `claude` started. The old 30 s deadline answered not-up about two
+    seconds before the banner landed; the 120 s default waits for it."""
+    captures = ["zsh\n"] * 17 + ["remote-control is active\n"]
+    seen = {"n": 0}
+
+    def fake_run(argv, timeout=10.0):
+        i = min(seen["n"], len(captures) - 1)
+        seen["n"] += 1
+        return captures[i]
+
+    monkeypatch.setattr(CR, "_run", fake_run)
+    ok, text = CR.verify_up("co-example-1810", 2, sleep=lambda s: None,
+                            clock=_advancing_clock())
+    assert ok is True
+    assert "remote-control is active" in text
+
+
+def test_verify_up_captures_once_more_at_the_deadline_before_answering_not_up(monkeypatch):
+    """The banner can land in the capture taken right as the deadline
+    passes, so that final capture is what tells a slow-but-healthy successor
+    from a dead one."""
+    outputs = iter(["zsh\n", "remote-control is active\n"])
+    monkeypatch.setattr(CR, "_run", lambda argv, timeout=10.0: next(outputs))
+    clock = iter([0.0, 40.0])  # second read is past the 30s deadline
+    ok, text = CR.verify_up("co-example-1810", 2, timeout=30.0, sleep=lambda s: None,
+                            clock=lambda: next(clock))
+    assert ok is True
+    assert "remote-control is active" in text
+
+
 # The pane text knowledge-ctx's live-claude refusal leaves behind when `co`
 # falls back to the predecessor's profile (bin/knowledge-ctx's pre-flight, then
 # bin/co `_co_reindividuate`). The session comes up after it.

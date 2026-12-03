@@ -132,8 +132,8 @@ CLAUDE_BIN = str(Path.home() / ".local" / "bin" / "claude")  # absolute: launchd
 # CI workflow file per repo (the "Frontend type check" + suite live here, ARCH-106):
 # every registry shared-coverage product, plus every own-coverage product (ARCH-290,
 # runs its own ci.yml — ruff + pytest — harvested GitHub-only, since its dev
-# crew runs via the Task tool, not agentctl, and so emits no run telemetry).
-# All of them run plain `ci.yml`
+# crew runs its own CI outside the platform's shared jobs, and so emits no run
+# telemetry into this ledger). All of them run plain `ci.yml`
 # today; a product needing a different workflow file here would need its own
 # entry.
 CI_WORKFLOW = {slug: "ci.yml" for slug
@@ -164,7 +164,11 @@ def is_close_loop(meta: dict) -> bool:
 # enumeration, so a newly named `<product>-coder` agent is counted in the
 # residual automatically instead of silently vanishing the way a hardcoded
 # finite set did (it never listed orient-coder / sel-coder / deck-coder).
-_REVIEWER_AGENT_RE = re.compile(r"(?:^|-)(?:security-)?reviewer$", re.IGNORECASE)
+#
+# Defined once in cost_join (CJ.REVIEWER_AGENT_RE), which build_outcome_table
+# also matches reviewer runs against — one copy so the two can't drift on
+# what counts as a reviewer-shaped agent name.
+_REVIEWER_AGENT_RE = CJ.REVIEWER_AGENT_RE
 
 
 def is_producer_shaped(meta: dict) -> bool:

@@ -879,4 +879,120 @@ leaked=$(grep -rl "PLACEHOLDER00000000000000000000000000000000000000000000000000
 assert_eq "" "$leaked" \
     "no file under a run's STATE directory contains the fixture's placeholder private key"
 
+echo "== Safari is left alone while the console is in use =="
+#
+# On 2026-11-28 at 15:41:37 MST the watchdog killed a Safari a person had opened
+# at the console. A running Safari looks the same in the process list whichever
+# way it got there, so the block now reads the console's HID idle time and backs
+# off below CONSOLE_IDLE_LIMIT. Everything here is synthetic: the idle values
+# are made up, and pgrep/killall are stubs, because the real killall would
+# signal a real Safari. The whole script runs as a COPY with only those two tool
+# paths rewritten (the idiom lib.sh's co_launch_config_copy uses), so every line
+# of the branch under test is the production line. The cases that must kill also
+# prove the rewrite took: a missed rewrite would stop the block running at all.
+
+_SAFARI_STUBS="$WORK/safari-stubs"; mkdir -p "$_SAFARI_STUBS"
+SAFARI_CALLS="$WORK/safari-calls"
+export SAFARI_CALLS
+
+cat > "$_SAFARI_STUBS/pgrep" <<'STUB'
+#!/bin/sh
+printf 'pgrep %s\n' "$*" >> "$SAFARI_CALLS"
+case "$*" in
+    -cf*) printf '2\n' ;;      # the WebKit process count the kill line logs
+esac
+exit 0                          # Safari is "running" throughout
+STUB
+cat > "$_SAFARI_STUBS/killall" <<'STUB'
+#!/bin/sh
+printf 'killall %s\n' "$*" >> "$SAFARI_CALLS"
+exit 0
+STUB
+chmod +x "$_SAFARI_STUBS/pgrep" "$_SAFARI_STUBS/killall"
+
+# <first HIDIdleTime in ns> [<second>]: an ioreg-shaped answer. The block reads
+# the FIRST value printed, so the two-value case would fail if it read the last.
+ioreg_answer() {
+    printf '%s\n' '+-o IOHIDSystem  <class IOHIDSystem, id 0x100000001>'
+    printf '%s\n' '    {'
+    printf '      "HIDIdleTime" = %s\n' "$1"
+    if [ -n "${2:-}" ]; then
+        printf '      "HIDIdleTime" = %s\n' "$2"
+    fi
+    printf '%s\n' '      "IOClass" = "IOHIDSystem"' '    }'
+}
+
+# <body>: make the ioreg stub print <body> verbatim.
+write_ioreg() {
+    printf '#!/bin/sh\ncat <<EOJ\n%s\nEOJ\n' "$1" > "$_SAFARI_STUBS/ioreg"
+    chmod +x "$_SAFARI_STUBS/ioreg"
+}
+
+_safari_watchdog="$WORK/safari-watchdog"
+sed -e "s#/usr/bin/pgrep#$_SAFARI_STUBS/pgrep#g" \
+    -e "s#/usr/bin/killall#$_SAFARI_STUBS/killall#g" \
+    "$WATCHDOG" > "$_safari_watchdog"
+chmod +x "$_safari_watchdog"
+
+run_safari_tick() { # <state-dir name> [<ioreg path>] -> prints the run's log
+    _st="$WORK/$1"; mkdir -p "$_st"
+    : > "$SAFARI_CALLS"
+    TAILSCALE_WATCHDOG_CLI="$WORK/ts-ok" \
+    TAILSCALE_WATCHDOG_APP_PATH="$WORK/no-such-app" \
+    TAILSCALE_WATCHDOG_STATE="$_st" \
+    TAILSCALE_WATCHDOG_IOREG="${2:-$_SAFARI_STUBS/ioreg}" \
+        /bin/sh "$_safari_watchdog" >/dev/null 2>&1
+    cat "$_st/watchdog.log" 2>/dev/null
+}
+
+expect_no_kill() { # <msg>
+    case "$(cat "$SAFARI_CALLS" 2>/dev/null)" in
+        *killall*) _killed=yes ;;
+        *)         _killed=no ;;
+    esac
+    assert_eq "no" "$_killed" "$1"
+}
+expect_kill() { # <msg>
+    assert_contains "$(cat "$SAFARI_CALLS" 2>/dev/null)" "killall -TERM Safari" "$1"
+}
+
+# -- somebody typed 30 seconds ago: leave it alone and say so.
+write_ioreg "$(ioreg_answer 30000000000 7200000000000)"
+log=$(run_safari_tick "safari-inuse")
+expect_no_kill "30 seconds of console idle: Safari is not killed"
+assert_contains "$log" "SAFARI LEFT RUNNING" \
+    "...and the log says Safari was left running"
+assert_contains "$log" "console idle 30s" \
+    "...naming the idle seconds, which also proves the first HIDIdleTime was the one read"
+assert_eq "1" "$(grep -c 'SAFARI LEFT RUNNING' "$WORK/safari-inuse/watchdog.log")" \
+    "...and it is one line"
+
+# -- nobody has touched the console for two hours: the old behaviour, a kill.
+write_ioreg "$(ioreg_answer 7200000000000)"
+log=$(run_safari_tick "safari-unattended")
+expect_kill "two hours of console idle: Safari is killed as before"
+assert_contains "$log" "nobody at the console" \
+    "...and the log says why it was killed"
+
+# -- no readable idle time means no evidence of a person: kill, as before. Each
+#    of these is a distinct way the read fails.
+printf '#!/bin/sh\nexit 1\n' > "$_SAFARI_STUBS/ioreg"; chmod +x "$_SAFARI_STUBS/ioreg"
+run_safari_tick "safari-ioreg-fails" >/dev/null
+expect_kill "an ioreg that fails: Safari is killed as before"
+
+write_ioreg '+-o IOHIDSystem  <class IOHIDSystem, id 0x100000001>
+    {
+      "IOClass" = "IOHIDSystem"
+    }'
+run_safari_tick "safari-ioreg-nokey" >/dev/null
+expect_kill "an ioreg with no HIDIdleTime: Safari is killed as before"
+
+write_ioreg '    "HIDIdleTime" = 0xdeadbeef'
+run_safari_tick "safari-ioreg-nonnumber" >/dev/null
+expect_kill "an ioreg whose HIDIdleTime is not a decimal number: Safari is killed as before"
+
+write_ioreg "$(ioreg_answer 30000000000)"
+run_safari_tick "safari-ioreg-missing" "$WORK/no-such-ioreg" >/dev/null
+expect_kill "an ioreg that is not there at all: Safari is killed as before"
+
 finish

@@ -103,6 +103,16 @@ def test_registry_token_path_is_the_fixed_installer_delivered_path(review_launch
         review_launch_bin.Path("/opt/builder/etc/registry-reader-token")
 
 
+def test_review_record_token_paths_are_the_fixed_installer_delivered_paths(review_launch_bin):
+    """E31 S3: same root-owned-fixed-path reasoning as `REGISTRY_TOKEN_PATH`
+    just above — this process's own `HOME` (`/var/root`) is never where an
+    install places either credential."""
+    assert review_launch_bin.REVIEW_RECORD_TOKEN_PATH == \
+        review_launch_bin.Path("/opt/builder/etc/review-record-token")
+    assert review_launch_bin.PRIVATE_REVIEW_TOKEN_DIR == \
+        review_launch_bin.Path("/opt/builder/etc/private-review-tokens")
+
+
 # --- issue_01M88B9M7CTPZ8G7Q58301QB2W: the App id and owner reach the gate -
 # --- as read from the install, never a hardcoded constant ------------------
 
@@ -421,6 +431,26 @@ def test_run_captures_stdout_and_extracts_the_verdict_from_it(
     assert kwargs.get("stdout") is subprocess.PIPE, "run must capture stdout to read the verdict from"
 
 
+def test_run_also_captures_the_full_review_text_for_last_review_text(
+        review_launch_bin, tmp_path, fake_pwent):
+    """E31 S3: `last_review_text()` reads the SAME terminal stdout `run`
+    already captured for the verdict (`extract_review_text`, factored
+    through the SAME `_final_result_text` `extract_verdict` uses) — never a
+    second subprocess read. Before any `.run()` call, it reads `None`."""
+    text = "This change looks correct.\n\nVERDICT: APPROVE"
+    proc = _FakeProc(io.BytesIO(_result_stdout(text)), returncode=0)
+    session = review_launch_bin.ClaudeSession(
+        oauth_token_path=tmp_path / "token", getpwnam=lambda name: fake_pwent,
+        popen=_RecordingPopen(proc), getgrouplist=_fake_getgrouplist(), select_fn=_always_ready)
+
+    assert session.last_review_text() is None
+
+    exit_code, verdict = session.run(cmd=["claude"], env={}, cwd=tmp_path / "run" / "worktree")
+
+    assert exit_code == 0 and verdict == "APPROVE"
+    assert session.last_review_text() == text
+
+
 def test_run_reassembles_a_result_delivered_across_several_chunks(
         review_launch_bin, tmp_path, fake_pwent):
     """The read loop must not assume one `read()` call returns the whole
@@ -486,6 +516,9 @@ def test_run_times_out_only_once_the_deadline_actually_passes(
     assert exit_code2 == 124
     assert verdict2 is None
     assert proc2.killed is True
+    # E31 S3: a timed-out run leaves nothing trustworthy to store as a
+    # Library record's prose either.
+    assert session2.last_review_text() is None
 
 
 def test_run_refuses_output_past_the_cap_without_holding_more_than_it(

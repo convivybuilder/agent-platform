@@ -10,6 +10,7 @@ touches a real tmux server, subprocess, or `~/.cache`.
 from __future__ import annotations
 
 import argparse
+import json
 
 import pytest
 
@@ -222,6 +223,73 @@ def test_a_pane_identity_failure_refuses_before_spawning_anything(
     rc = mod._cmd_spawn(argparse.Namespace(product="repo"))
     assert rc == 1
     assert spawned == [], "an unresolvable predecessor identity must refuse before spawning"
+
+
+def test_the_occurrences_late_successor_is_verified_up_and_writes_the_side_channel(
+        co_rollover_cli, monkeypatch, tmp_path):
+    """The 2026-11-28 occurrence, driven through `_cmd_spawn` with the REAL
+    `verify_up`: the successor's pane showed no banner until 34 s after the
+    spawn, and the old 30 s deadline parked the rollover about two seconds
+    before its first transcript event. The rollover must reach the success
+    path and write `co-rollover-state.json` beside the handoff."""
+    mod = co_rollover_cli
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "pred-1")
+    monkeypatch.setattr(mod.CR, "git_toplevel", lambda: str(tmp_path))
+
+    handoff_dir = tmp_path / "handoff"
+    handoff_dir.mkdir()
+    (handoff_dir / "handoff.md").write_text("# handoff\n")
+    monkeypatch.setattr(mod, "_handoff_dir", lambda product: handoff_dir)
+
+    monkeypatch.setattr(mod.CR, "current_session_and_pane", lambda: ("co-example-1810", "%1"))
+    monkeypatch.setattr(mod.CR, "pane_identity",
+                        lambda pane_id: {"pane_pid": 111, "tmux_session_id": "$0"})
+    monkeypatch.setattr(mod.CR, "predecessor_claude_pids", lambda pane_pid: [])
+    monkeypatch.setattr(mod.CR, "spawn_successor",
+                        lambda *a, **k: {"window_index": 2, "pane_id": "%2"})
+    monkeypatch.setattr(mod.CR, "select_window", lambda *a, **k: None)
+    monkeypatch.setattr(mod.CR, "clear_remain_on_exit", lambda *a, **k: True)
+    monkeypatch.setattr(mod.RP, "read_state", lambda *a, **k: {"permission_mode": None})
+    monkeypatch.setattr(mod.RP, "mark_rolling", lambda *a, **k: None)
+
+    # Every call `_cmd_spawn` makes on a failure path is stubbed too, so a
+    # pre-fix run of this test parks without touching the ops plane or the
+    # real cache directory.
+    monkeypatch.setattr(mod.CR, "pane_window_index", lambda pane_id: None)
+    monkeypatch.setattr(mod.SC, "post_alert", lambda *a, **k: "skip")
+    monkeypatch.setattr(mod.RP, "mark_parked", lambda *a, **k: {})
+    monkeypatch.setattr(mod, "private_home_for", lambda cwd: None)
+
+    # The REAL `verify_up`, given a deterministic clock and a stubbed capture:
+    # no banner for the first 34 s, then the banner.
+    real_verify_up = mod.CR.verify_up
+    now = {"t": 0.0}
+
+    def clock():
+        t = now["t"]
+        now["t"] += 2.0
+        return t
+
+    def verify_with_test_clock(session_name, window_index, **kwargs):
+        return real_verify_up(session_name, window_index, sleep=lambda s: None, clock=clock)
+
+    monkeypatch.setattr(mod.CR, "verify_up", verify_with_test_clock)
+
+    captures = {"n": 0}
+
+    def fake_run(argv, timeout=10.0):
+        captures["n"] += 1
+        return "zsh\n" if captures["n"] <= 17 else "remote-control is active\n"
+
+    monkeypatch.setattr(mod.CR, "_run", fake_run)
+
+    rc = mod._cmd_spawn(argparse.Namespace(product="repo"))
+
+    assert rc == 0
+    side = json.loads((handoff_dir / mod.CR.SIDE_CHANNEL_NAME).read_text())
+    assert side["successor"]["pane_id"] == "%2"
+    assert side["successor_window"] == 2
+    assert side["picked_up"] is False
 
 
 # --- Slice 6: a failed spawn parks and files one operator issue ------------

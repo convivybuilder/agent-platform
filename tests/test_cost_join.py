@@ -862,9 +862,11 @@ def test_build_outcomes_never_sums_an_unpriced_chain_as_zero(cj_root):
 def _mk_attributed_run(root, date, name, *, agent="coder", repo="widget",
                        model="claude-sonnet-4-6", billing_source="subscription_credit",
                        usd=1.0, by_model=None, issue=None, pr=None, pr_url=None,
-                       started="2026-06-10T08:00:00Z", task=""):
+                       started="2026-06-10T08:00:00Z", ended=None, task="",
+                       review_verdict=None, review_sha=None, trial=None):
     """A run dir carrying the work-item fields build_item_costs reads: meta.issue,
-    meta.pr, meta.repo, meta.billing_source, and pr-link.json for a PR URL."""
+    meta.pr, meta.repo, meta.billing_source, pr-link.json for a PR URL, and (for a
+    reviewer run) review_verdict/review_sha, plus a trial arm name."""
     d = root / "agent-runs" / date / name
     d.mkdir(parents=True)
     meta = {"run_id": name, "agent": agent, "model": model, "repo": repo, "task": task,
@@ -874,6 +876,14 @@ def _mk_attributed_run(root, date, name, *, agent="coder", repo="widget",
         meta["issue"] = issue
     if pr is not None:
         meta["pr"] = pr
+    if ended is not None:
+        meta["ended_at"] = ended
+    if review_verdict is not None:
+        meta["review_verdict"] = review_verdict
+    if review_sha is not None:
+        meta["review_sha"] = review_sha
+    if trial is not None:
+        meta["trial"] = trial
     (d / "meta.json").write_text(json.dumps(meta))
     (d / "cost.json").write_text(json.dumps(
         {"usd": usd, "by_model": by_model or {model: {"usd": usd}}}))
@@ -906,6 +916,24 @@ def test_load_node_carries_the_item_pr_repo_and_billing_lane(cj_root):
     assert node["pr"] == 7
     assert node["repo"] == "widget"
     assert node["billing_source"] == "provider_api:openai"
+
+
+def test_load_node_carries_review_verdict_sha_and_trial(cj_root):
+    _mk_attributed_run(cj_root, "2026-06-10", "run-rev", agent="reviewer",
+                       review_verdict="APPROVE", review_sha="d" * 40,
+                       trial="model-fit-corrections")
+    node = cj.load_node(cj_root / "agent-runs" / "2026-06-10" / "run-rev")
+    assert node["review_verdict"] == "APPROVE"
+    assert node["review_sha"] == "d" * 40
+    assert node["trial"] == "model-fit-corrections"
+
+
+def test_load_node_review_and_trial_fields_default_to_none(cj_root):
+    _mk_attributed_run(cj_root, "2026-06-10", "run-plain", agent="coder")
+    node = cj.load_node(cj_root / "agent-runs" / "2026-06-10" / "run-plain")
+    assert node["review_verdict"] is None
+    assert node["review_sha"] is None
+    assert node["trial"] is None
 
 
 def test_load_node_counts_a_black_box_crews_accounting_stub(cj_root):
@@ -1783,3 +1811,204 @@ def test_outcome_table_a_failed_queue_lookup_leaves_an_ambiguous_item_out_of_row
     assert table["reason"] == (
         "the corrections-queue lookup failed, so a parent that names a queue "
         "cannot be told apart from one that names an epic")
+
+
+# --- cost per outcome: review pass share, rounds to pass, duration (CQ·157) --
+
+
+def test_outcome_table_passes_after_a_request_changes_round_and_counts_two_rounds(cj_root):
+    """REQUEST_CHANGES at one commit, then APPROVE from both reviewer roles at
+    the next distinct commit: 2 rounds to pass."""
+    _mk_attributed_run(cj_root, "2026-06-10", "run-fix", agent="coder", issue="issue_A",
+                       usd=1.0, pr=7, repo="widget")
+    items = [_item("issue_A", type="task", parent_id=None, pr_repo="convivy/widget", pr=7)]
+    _mk_attributed_run(cj_root, "2026-06-10", "run-rev1", agent="reviewer", repo="widget",
+                       pr=7, usd=0.0, review_verdict="REQUEST_CHANGES", review_sha="a" * 40,
+                       started="2026-06-10T09:00:00Z")
+    _mk_attributed_run(cj_root, "2026-06-10", "run-rev2", agent="reviewer", repo="widget",
+                       pr=7, usd=0.0, review_verdict="APPROVE", review_sha="b" * 40,
+                       started="2026-06-10T10:00:00Z")
+    _mk_attributed_run(cj_root, "2026-06-10", "run-sec1", agent="security-reviewer",
+                       repo="widget", pr=7, usd=0.0, review_verdict="APPROVE",
+                       review_sha="b" * 40, started="2026-06-10T10:05:00Z")
+    table = cj.build_outcome_table(WIN_START, WIN_END, items, set())
+    [row] = [r for r in table["rows"] if r["agent"] == "coder"]
+    assert row["items"] == ["issue_A"]
+    assert row["reviewed_items"] == 1
+    assert row["passed_items"] == 1
+    assert row["review_pass_share"] == 1.0
+    assert row["median_rounds_to_pass"] == 2
+
+
+def test_outcome_table_approve_from_reviewer_alone_is_not_passed(cj_root):
+    _mk_attributed_run(cj_root, "2026-06-10", "run-fix", agent="coder", issue="issue_B",
+                       usd=1.0, pr=9, repo="widget")
+    items = [_item("issue_B", type="task", parent_id=None, pr_repo="convivy/widget", pr=9)]
+    _mk_attributed_run(cj_root, "2026-06-10", "run-rev1", agent="reviewer", repo="widget",
+                       pr=9, usd=0.0, review_verdict="APPROVE", review_sha="c" * 40,
+                       started="2026-06-10T09:00:00Z")
+    table = cj.build_outcome_table(WIN_START, WIN_END, items, set())
+    [row] = [r for r in table["rows"] if r["agent"] == "coder"]
+    assert row["reviewed_items"] == 1
+    assert row["passed_items"] == 0
+    assert row["review_pass_share"] == 0.0
+    assert row["median_rounds_to_pass"] is None
+
+
+def test_outcome_table_review_pass_share_is_null_when_nothing_in_the_row_was_reviewed(cj_root):
+    """An item with no reviewer runs is left out of the pass-share denominator
+    entirely — a row whose items are all like this reads null, never 0."""
+    _mk_attributed_run(cj_root, "2026-06-10", "run-fix", agent="coder", issue="issue_C", usd=1.0)
+    items = [_item("issue_C", type="task", parent_id=None)]
+    table = cj.build_outcome_table(WIN_START, WIN_END, items, set())
+    [row] = table["rows"]
+    assert row["items"] == ["issue_C"]
+    assert row["reviewed_items"] == 0
+    assert row["passed_items"] == 0
+    assert row["review_pass_share"] is None
+    assert row["median_rounds_to_pass"] is None
+
+
+def test_outcome_table_median_duration_for_an_odd_run_count(cj_root):
+    for name, started, ended in (
+            ("run-1", "2026-06-10T08:00:00Z", "2026-06-10T08:01:00Z"),    # 60s
+            ("run-2", "2026-06-10T08:00:00Z", "2026-06-10T08:03:00Z"),    # 180s
+            ("run-3", "2026-06-10T08:00:00Z", "2026-06-10T08:02:00Z")):   # 120s
+        _mk_attributed_run(cj_root, "2026-06-10", name, agent="coder", issue="issue_D",
+                           usd=1.0, started=started, ended=ended)
+    items = [_item("issue_D", type="task", parent_id=None)]
+    [row] = cj.build_outcome_table(WIN_START, WIN_END, items, set())["rows"]
+    assert row["median_duration_s"] == 120.0
+
+
+def test_outcome_table_median_duration_for_an_even_run_count(cj_root):
+    for name, started, ended in (
+            ("run-1", "2026-06-10T08:00:00Z", "2026-06-10T08:01:00Z"),    # 60s
+            ("run-2", "2026-06-10T08:00:00Z", "2026-06-10T08:02:00Z"),    # 120s
+            ("run-3", "2026-06-10T08:00:00Z", "2026-06-10T08:03:00Z"),    # 180s
+            ("run-4", "2026-06-10T08:00:00Z", "2026-06-10T08:05:00Z")):   # 300s
+        _mk_attributed_run(cj_root, "2026-06-10", name, agent="coder", issue="issue_E",
+                           usd=1.0, started=started, ended=ended)
+    items = [_item("issue_E", type="task", parent_id=None)]
+    [row] = cj.build_outcome_table(WIN_START, WIN_END, items, set())["rows"]
+    assert row["median_duration_s"] == 150.0  # (120 + 180) / 2
+
+
+def test_outcome_table_trial_filter_drops_runs_without_that_trial(cj_root):
+    _mk_attributed_run(cj_root, "2026-06-10", "run-in", agent="coder", issue="issue_F",
+                       usd=1.0, trial="model-fit-corrections")
+    _mk_attributed_run(cj_root, "2026-06-11", "run-out", agent="coder", issue="issue_F",
+                       usd=5.0, started="2026-06-11T08:00:00Z")
+    items = [_item("issue_F", type="task", parent_id=None)]
+    node_filter = lambda n: n.get("trial") == "model-fit-corrections"  # noqa: E731
+    table = cj.build_outcome_table(WIN_START, WIN_END, items, set(), node_filter=node_filter)
+    [row] = table["rows"]
+    assert row["runs"] == 1
+    assert row["lanes"]["subscription_credit"]["usd"] == 1.0
+
+
+def test_outcome_table_trial_filter_still_joins_the_unfiltered_reviewer_runs(cj_root):
+    """A reviewer run never carries a trial (agentctl refuses --trial for a
+    review agent, since reviewer and security-reviewer are the trial's own
+    judges) — the trial-filtered producer cohort must still join each item
+    against the reviewer runs in the window, unfiltered, or every trial
+    item's review stats read empty."""
+    _mk_attributed_run(cj_root, "2026-06-10", "run-fix", agent="coder", issue="issue_G",
+                       usd=1.0, pr=11, repo="widget", trial="model-fit-corrections")
+    items = [_item("issue_G", type="task", parent_id=None, pr_repo="convivy/widget", pr=11)]
+    _mk_attributed_run(cj_root, "2026-06-10", "run-rev1", agent="reviewer", repo="widget",
+                       pr=11, usd=0.0, review_verdict="APPROVE", review_sha="e" * 40,
+                       started="2026-06-10T09:00:00Z")
+    _mk_attributed_run(cj_root, "2026-06-10", "run-sec1", agent="security-reviewer",
+                       repo="widget", pr=11, usd=0.0, review_verdict="APPROVE",
+                       review_sha="e" * 40, started="2026-06-10T09:05:00Z")
+    node_filter = lambda n: n.get("trial") == "model-fit-corrections"  # noqa: E731
+    table = cj.build_outcome_table(WIN_START, WIN_END, items, set(), node_filter=node_filter)
+    [row] = table["rows"]
+    assert row["reviewed_items"] == 1
+    assert row["passed_items"] == 1
+    assert row["review_pass_share"] == 1.0
+
+
+def test_outcome_table_shadow_approve_does_not_substitute_for_the_reviewer_role(cj_root):
+    """`shadow-reviewer` (CQ·526) matches the reviewer-shaped name regex, but
+    it never gates the merge; its APPROVE must not stand in for the real
+    reviewer's REQUEST_CHANGES at the same commit."""
+    _mk_attributed_run(cj_root, "2026-06-10", "run-fix", agent="coder", issue="issue_H",
+                       usd=1.0, pr=13, repo="widget")
+    items = [_item("issue_H", type="task", parent_id=None, pr_repo="convivy/widget", pr=13)]
+    _mk_attributed_run(cj_root, "2026-06-10", "run-rev1", agent="reviewer", repo="widget",
+                       pr=13, usd=0.0, review_verdict="REQUEST_CHANGES", review_sha="f" * 40,
+                       started="2026-06-10T09:00:00Z")
+    _mk_attributed_run(cj_root, "2026-06-10", "run-sec1", agent="security-reviewer",
+                       repo="widget", pr=13, usd=0.0, review_verdict="APPROVE",
+                       review_sha="f" * 40, started="2026-06-10T09:05:00Z")
+    _mk_attributed_run(cj_root, "2026-06-10", "run-shadow1", agent="shadow-reviewer",
+                       repo="widget", pr=13, usd=0.0, review_verdict="APPROVE",
+                       review_sha="f" * 40, started="2026-06-10T09:10:00Z")
+    table = cj.build_outcome_table(WIN_START, WIN_END, items, set())
+    [row] = [r for r in table["rows"] if r["agent"] == "coder"]
+    assert row["reviewed_items"] == 1
+    assert row["passed_items"] == 0
+
+
+def test_outcome_table_shadow_only_item_is_not_counted_as_reviewed(cj_root):
+    _mk_attributed_run(cj_root, "2026-06-10", "run-fix", agent="coder", issue="issue_I",
+                       usd=1.0, pr=15, repo="widget")
+    items = [_item("issue_I", type="task", parent_id=None, pr_repo="convivy/widget", pr=15)]
+    _mk_attributed_run(cj_root, "2026-06-10", "run-shadow1", agent="shadow-reviewer",
+                       repo="widget", pr=15, usd=0.0, review_verdict="APPROVE",
+                       review_sha="g" * 40, started="2026-06-10T09:00:00Z")
+    table = cj.build_outcome_table(WIN_START, WIN_END, items, set())
+    [row] = [r for r in table["rows"] if r["agent"] == "coder"]
+    assert row["reviewed_items"] == 0
+    assert row["review_pass_share"] is None
+
+
+def test_outcome_table_interleaved_shas_pass_at_the_earlier_starting_one(cj_root):
+    """A later push's full approval can land, chronologically, before an
+    earlier push's second approval does; deciding while streaming would read
+    the later-resolving sha's round number instead of the earlier-starting
+    sha's, once that one is also fully approved."""
+    _mk_attributed_run(cj_root, "2026-06-10", "run-fix", agent="coder", issue="issue_J",
+                       usd=1.0, pr=17, repo="widget")
+    items = [_item("issue_J", type="task", parent_id=None, pr_repo="convivy/widget", pr=17)]
+    _mk_attributed_run(cj_root, "2026-06-10", "run-revA", agent="reviewer", repo="widget",
+                       pr=17, usd=0.0, review_verdict="APPROVE", review_sha="1" * 40,
+                       started="2026-06-10T09:00:00Z")
+    _mk_attributed_run(cj_root, "2026-06-10", "run-revB", agent="reviewer", repo="widget",
+                       pr=17, usd=0.0, review_verdict="APPROVE", review_sha="2" * 40,
+                       started="2026-06-10T09:05:00Z")
+    _mk_attributed_run(cj_root, "2026-06-10", "run-secB", agent="security-reviewer",
+                       repo="widget", pr=17, usd=0.0, review_verdict="APPROVE",
+                       review_sha="2" * 40, started="2026-06-10T09:10:00Z")
+    _mk_attributed_run(cj_root, "2026-06-10", "run-secA", agent="security-reviewer",
+                       repo="widget", pr=17, usd=0.0, review_verdict="APPROVE",
+                       review_sha="1" * 40, started="2026-06-10T09:15:00Z")
+    table = cj.build_outcome_table(WIN_START, WIN_END, items, set())
+    [row] = [r for r in table["rows"] if r["agent"] == "coder"]
+    assert row["passed_items"] == 1
+    assert row["median_rounds_to_pass"] == 1
+
+
+def test_outcome_table_reviewers_later_verdict_at_the_same_sha_wins(cj_root):
+    """The same role can review a sha twice (a correction after its own
+    earlier verdict at that commit); that role's own latest-started run
+    decides its verdict there, even after an earlier run at that sha already
+    paired with the other role's APPROVE."""
+    _mk_attributed_run(cj_root, "2026-06-10", "run-fix", agent="coder", issue="issue_K",
+                       usd=1.0, pr=19, repo="widget")
+    items = [_item("issue_K", type="task", parent_id=None, pr_repo="convivy/widget", pr=19)]
+    _mk_attributed_run(cj_root, "2026-06-10", "run-rev1", agent="reviewer", repo="widget",
+                       pr=19, usd=0.0, review_verdict="APPROVE", review_sha="3" * 40,
+                       started="2026-06-10T09:00:00Z")
+    _mk_attributed_run(cj_root, "2026-06-10", "run-sec1", agent="security-reviewer",
+                       repo="widget", pr=19, usd=0.0, review_verdict="APPROVE",
+                       review_sha="3" * 40, started="2026-06-10T09:05:00Z")
+    _mk_attributed_run(cj_root, "2026-06-10", "run-rev2", agent="reviewer", repo="widget",
+                       pr=19, usd=0.0, review_verdict="REQUEST_CHANGES", review_sha="3" * 40,
+                       started="2026-06-10T09:10:00Z")
+    table = cj.build_outcome_table(WIN_START, WIN_END, items, set())
+    [row] = [r for r in table["rows"] if r["agent"] == "coder"]
+    assert row["passed_items"] == 0
+    assert row["review_pass_share"] == 0.0

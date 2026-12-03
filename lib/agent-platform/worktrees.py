@@ -296,7 +296,20 @@ def _github_fetch(primary: Path, *args: str, check: bool = False) -> subprocess.
     mint failure in `stderr`, so every caller's own existing
     `.returncode`/`.stderr` handling (every call site here already inspects
     both rather than letting an exception propagate) reports it exactly as it
-    already reports any other fetch failure."""
+    already reports any other fetch failure.
+
+    Before either branch's fetch, folds every live run's own private object
+    store into `primary`'s shared one (`RS.import_live_private_objects`): a
+    fetch in a shared repository can otherwise die on a branch ref another
+    run just advanced, whose commit still lives only in that run's private
+    store (knowledge#793's window, narrowed here for every fetch this function
+    makes rather than only the next periodic tick — never closed: a run can
+    still commit after this call returns and before the fetch below runs). A
+    `primary` that is not a git checkout at all resolves no `git_dir`, and
+    nothing is imported."""
+    git_dir = RS.git_common_dir(primary)
+    if git_dir is not None:
+        RS.import_live_private_objects(git_dir)
     slug = _origin_github_slug(primary)
     if slug is None:
         return _git(primary, "fetch", *args, check=check)

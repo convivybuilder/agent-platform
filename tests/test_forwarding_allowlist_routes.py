@@ -294,6 +294,7 @@ CALL_SITE_ROUTES: dict[tuple[str, str], frozenset[_Route]] = {
 # what is really served).
 KNOWN_BOSUN_ROUTES: frozenset[_Route] = frozenset({
     ("POST", "/merge-reports"),
+    ("POST", "/merge-advice"),
 })
 
 # `vault_plane._forward_via_socket` reaches the Library only by forwarding a

@@ -41,6 +41,7 @@ from typing import Callable
 sys.path.insert(0, str(Path.home() / ".local" / "lib" / "agent-platform"))
 import projects  # noqa: E402
 import registry as R  # noqa: E402
+import review_protocol as RP  # noqa: E402
 import telemetry as T  # noqa: E402
 
 RUNS_ROOT = T.RUNS_ROOT
@@ -217,6 +218,14 @@ def load_node(run_dir: Path) -> dict | None:
         "issue": meta.get("issue"),
         "pr": meta.get("pr"),
         "repo": meta.get("repo") or "",
+        # A reviewer run's own posted verdict/pinned commit (`review-post`'s
+        # `T.update_meta`), and the trial arm a dispatch named (`--trial`,
+        # the model-fit plan's step 2) — read here so `build_outcome_table`
+        # can join a work item to the reviewer runs aimed at its PR without
+        # a second pass over the run directories.
+        "review_verdict": meta.get("review_verdict") or None,
+        "review_sha": meta.get("review_sha") or None,
+        "trial": meta.get("trial") or None,
         "billing_source": meta.get("billing_source") or "unknown",
         "worktree": meta.get("worktree") or "",
         "started_at": meta.get("started_at"),
@@ -1589,6 +1598,104 @@ def _median(values: list[float]) -> float | None:
     return round((values[mid - 1] + values[mid]) / 2, 6)
 
 
+# Reviewer-family agent names (`reviewer`, `security-reviewer`, or a
+# `<product>-` prefixed variant like `sel-reviewer`) — moved here from
+# `bin/model-scorecard` (which now imports this copy) so the skip-report's
+# bucketing there and the review-run join `build_outcome_table` does below
+# can't drift on what counts as a reviewer-shaped agent name. This also
+# matches a shadow review (`RP.SHADOW_REVIEW_AGENTS`, e.g. `shadow-reviewer`):
+# `model-scorecard` wants it bucketed as a reviewer-shaped cost, so the regex
+# stays as-is; `_review_role` below carries its own, narrower exclusion for
+# the outcome table instead of this shared regex picking up a role change.
+REVIEWER_AGENT_RE = re.compile(r"(?:^|-)(?:security-)?reviewer$", re.IGNORECASE)
+
+_SECURITY_REVIEWER_RE = re.compile(r"(?:^|-)security-reviewer$", re.IGNORECASE)
+
+# A shadow review (CQ·526) is authenticated like a real reviewer stamp but never
+# gates the merge (`RP.SHADOW_REVIEW_AGENTS`'s own docstring), so it must never
+# stand in for the real reviewer or security-reviewer verdict a pass needs — a
+# shadow APPROVE at the same sha as a REQUEST_CHANGES from the gating reviewer
+# must not read as a pass. Built from `RP.SHADOW_REVIEW_AGENTS` (never a literal
+# copy of the name) so the two can't drift, and from the same prefix shape
+# `REVIEWER_AGENT_RE` uses, for a `<product>-shadow-reviewer` variant.
+_SHADOW_REVIEWER_RE = re.compile(
+    r"(?:^|-)(?:" + "|".join(re.escape(a) for a in RP.SHADOW_REVIEW_AGENTS) + r")$",
+    re.IGNORECASE)
+
+
+def _review_role(agent: str | None) -> str | None:
+    """"reviewer" or "security-reviewer" for an agent name `REVIEWER_AGENT_RE`
+    matches (an internal-app crew's own prefixed variant included), EXCLUDING
+    a shadow review (`_SHADOW_REVIEWER_RE`); else None. `REVIEWER_AGENT_RE`
+    only says a name is reviewer-shaped; a pass needs an APPROVE from each of
+    the two gating roles at the same commit, so this tells them apart — and
+    leaves a shadow review out of both roles, since its verdict is observed,
+    never gating, and must never overwrite or stand in for one."""
+    if not REVIEWER_AGENT_RE.search(agent or "") or _SHADOW_REVIEWER_RE.search(agent or ""):
+        return None
+    return "security-reviewer" if _SECURITY_REVIEWER_RE.search(agent or "") else "reviewer"
+
+
+def _reviewer_runs_for_item(item_id: str, by_url: dict, by_number: dict,
+                           nodes: dict[str, dict]) -> list[tuple[str, dict]]:
+    """[(role, node), ...] for every reviewer-shaped node whose PR links to
+    `item_id`, matched the same way `_linked_items` matches a run's PR to an
+    item: via `pr_url`, or (repo, PR number)."""
+    out = []
+    for node in nodes.values():
+        role = _review_role(node["agent"])
+        if role is None:
+            continue
+        if item_id in _linked_items(node, by_url, by_number):
+            out.append((role, node))
+    return out
+
+
+def _review_outcome(item_id: str, by_url: dict, by_number: dict,
+                    nodes: dict[str, dict]) -> tuple[bool, bool, int | None]:
+    """(reviewed, passed, rounds_to_pass) for one work item.
+
+    `reviewed` is True iff some reviewer-shaped run is aimed at the item's own
+    linked PR, regardless of whether it has posted a verdict yet — an item
+    with no such run is left out of the pass-share denominator entirely
+    rather than counted as a review that never passed.
+
+    `passed`/`rounds_to_pass` aggregate that item's reviewer runs by
+    `review_sha` first — a round is a distinct sha, numbered by the order its
+    OWN earliest run started, never by which sha's double-APPROVE is found
+    first while streaming (two shas can interleave: a later round's first run
+    can start before an earlier round's last run does) — then return the
+    first sha, in that first-start order, carrying an APPROVE `review_verdict`
+    from both `reviewer` and `security-reviewer`; `rounds_to_pass` is that
+    sha's round number. When `reviewer` or `security-reviewer` reviews the
+    same sha more than once, the verdict from its own latest-started run at
+    that sha wins. A run with no `review_sha` (not yet posted) or no
+    `review_verdict` contributes to `reviewed` but decides no round."""
+    runs = _reviewer_runs_for_item(item_id, by_url, by_number, nodes)
+    if not runs:
+        return False, False, None
+    runs.sort(key=lambda rn: rn[1].get("started_at") or "")
+    sha_order: list[str] = []
+    verdict_at_sha: dict[str, dict[str, str]] = {}
+    for role, node in runs:
+        sha = node.get("review_sha")
+        if not sha:
+            continue
+        if sha not in verdict_at_sha:
+            verdict_at_sha[sha] = {}
+            sha_order.append(sha)
+        verdict = node.get("review_verdict")
+        if verdict:
+            # `runs` is sorted by start above, so this overwrite is always the
+            # latest-started run's verdict for this (role, sha) pair.
+            verdict_at_sha[sha][role] = verdict
+    for round_number, sha in enumerate(sha_order, start=1):
+        seen = verdict_at_sha[sha]
+        if seen.get("reviewer") == "APPROVE" and seen.get("security-reviewer") == "APPROVE":
+            return True, True, round_number
+    return True, False, None
+
+
 # Resolved-but-abandoned states, apart from fixed: a FINISHED item (any
 # `_FINISHED_STATES` member) that did not land as working code. Mirrors the
 # Library's own split of its terminal states; fixed is the only one whose
@@ -1626,7 +1733,15 @@ def build_outcome_table(start: datetime, end: datetime, items: list[dict],
     `node_filter`, passed straight through to `build_item_costs` and to this
     function's own `index_nodes` call, is checked before a run enters either
     `rows` or `coverage` — the same "never filter an already-summed total"
-    rule `index_nodes` itself states.
+    rule `index_nodes` itself states. It does NOT reach the reviewer-run join
+    below: a reviewer run never carries the fields a caller's filter usually
+    tests (a trial arm, an entity) — agentctl refuses `--trial` for a review
+    agent, since reviewer and security-reviewer are the trial's own judges —
+    so threading the producer-run filter through would zero every item's
+    review stats under it. The join instead scopes itself the way every
+    producer join here already does: by matching a reviewer run's own PR
+    against `by_url`/`by_number`, which are built from this call's own
+    (already filtered) `items`, never from `node_filter`.
 
     Grouped at (agent, model, class). Lanes are never summed within a group:
     each carries `runs`, `usd`, `unpriced_models`, `cost_missing_runs`,
@@ -1660,15 +1775,34 @@ def build_outcome_table(start: datetime, end: datetime, items: list[dict],
     `rows` entry whose lane totals a measured $0.
 
     Returns {"window", "rows": [{"agent", "model", "class", "runs",
-    "lanes": {billing_source: {...}}}], "coverage": {"by_agent": {...},
-    "by_model": {...}}, "cannot_be_measured", "reason"}. A row exists only for
-    a combination some run actually produced — there is no zero-filled cross
-    product."""
+    "lanes": {billing_source: {...}}, "items", "reviewed_items",
+    "passed_items", "review_pass_share", "median_rounds_to_pass",
+    "median_duration_s"}], "coverage": {"by_agent": {...}, "by_model": {...}},
+    "cannot_be_measured", "reason"}. A row exists only for a combination some
+    run actually produced — there is no zero-filled cross product.
+
+    `items` is the row's own work-item ids (every item some run in this
+    (agent, model, class) bucket belongs to). `reviewed_items`/`passed_items`/
+    `review_pass_share`/`median_rounds_to_pass` are computed over exactly
+    that set, via `_review_outcome` (reviewer runs matched to each item's own
+    linked PR the way `_linked_items` already matches a producer run, over
+    EVERY reviewer run in the window regardless of `node_filter` — see the
+    `node_filter` paragraph above) — `review_pass_share` is
+    `passed_items / reviewed_items`, or None when `reviewed_items` is 0 (never
+    a false $0-style zero for "nothing in this row was reviewed").
+    `median_duration_s` is the median `duration_s` over this bucket's own runs
+    (every lane), skipping a run with no recorded duration."""
     item_costs = build_item_costs(start, end, items, node_filter=node_filter)
     nodes = index_nodes(start, end, node_filter=node_filter)
+    # Reviewer runs are never scoped by `node_filter` (see the docstring); when
+    # a filter was given, the review join needs its own, unfiltered node index
+    # rather than `nodes` above, which `node_filter` already thinned out.
+    review_nodes = nodes if node_filter is None else index_nodes(start, end)
     item_lane_totals = {row["id"]: row["by_billing_source"] for row in item_costs["items"]}
     by_item_id = {it["id"]: it for it in items}
     resolved_queue_ids = queue_ids if queue_ids is not None else set()
+    by_url, by_number = _index_prs(items)
+    review_cache: dict[str, tuple[bool, bool, int | None]] = {}
 
     buckets: dict[tuple[str, str, str], dict] = {}
     covered_run_ids: set[str] = set()
@@ -1692,8 +1826,12 @@ def build_outcome_table(start: datetime, end: datetime, items: list[dict],
             covered_run_ids.add(rid)
             bucket = buckets.setdefault(
                 (node["agent"], node["model"], item_class),
-                {"runs": 0, "lanes": {}, "fixed_item_ids": {}, "abandoned_item_ids": {}})
+                {"runs": 0, "lanes": {}, "fixed_item_ids": {}, "abandoned_item_ids": {},
+                 "item_ids": set(), "durations": []})
             bucket["runs"] += 1
+            bucket["item_ids"].add(row["id"])
+            if node["duration_s"] is not None:
+                bucket["durations"].append(node["duration_s"])
             lane = node["billing_source"]
             lb = bucket["lanes"].setdefault(lane, {
                 "runs": 0, "usd": 0.0, "unpriced_models": set(), "cost_missing_runs": 0})
@@ -1733,8 +1871,31 @@ def build_outcome_table(start: datetime, end: datetime, items: list[dict],
                 "abandoned_items": len(abandoned_ids),
                 "abandoned_usd": abandoned_usd,
             }
-        rows.append({"agent": agent, "model": model, "class": item_class,
-                    "runs": bucket["runs"], "lanes": lanes})
+        item_ids = sorted(bucket["item_ids"])
+        reviewed_items = 0
+        passed_items = 0
+        rounds_to_pass: list[float] = []
+        for iid in item_ids:
+            if iid not in review_cache:
+                review_cache[iid] = _review_outcome(iid, by_url, by_number, review_nodes)
+            reviewed, passed, rtp = review_cache[iid]
+            if not reviewed:
+                continue
+            reviewed_items += 1
+            if passed:
+                passed_items += 1
+                if rtp is not None:
+                    rounds_to_pass.append(rtp)
+        rows.append({
+            "agent": agent, "model": model, "class": item_class,
+            "runs": bucket["runs"], "lanes": lanes,
+            "items": item_ids,
+            "reviewed_items": reviewed_items,
+            "passed_items": passed_items,
+            "review_pass_share": (passed_items / reviewed_items) if reviewed_items else None,
+            "median_rounds_to_pass": _median(rounds_to_pass),
+            "median_duration_s": _median(bucket["durations"]),
+        })
 
     coverage_by_agent: dict[str, dict] = {}
     coverage_by_model: dict[str, dict] = {}

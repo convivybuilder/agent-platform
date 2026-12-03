@@ -2454,8 +2454,7 @@ unset _co_self_contained_match _co_sc
 
 # writing-guide path: a self-contained crew for Convivy's own internal style
 # guide (ARCH-101): its own crew lives in .claude/agents/ and is dispatched
-# via the Task tool, NOT the substrate KB index — no knowledge-ctx profile,
-# no KB pull, no agent individuation. The repo's CLAUDE.md supplies the
+# via `agentctl spawn`. The repo's CLAUDE.md supplies the
 # orchestrating role. co here is the launch ergonomic + handoff muscle
 # memory; -r with no prompt resumes the latest handoff. Editor's-ink green
 # styling (ARCH-077); the iTerm DynamicProfile deploys laptop-side (ARCH-078)

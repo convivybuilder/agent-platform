@@ -41,13 +41,19 @@ def token_file(tmp_path, monkeypatch):
 
 def _stub_github(monkeypatch, *, merged=True, merge_commit_sha=COMMIT,
                  merged_at="2026-11-08T00:00:00Z", merged_by="octocat",
-                 pr_code=200):
+                 pr_code=200, head_sha=None):
     """Stubs every github_app primitive confirm_merge_on_github calls,
     short of the final GET itself: installed_app/key_problem/app_jwt/
     installation_for_owner/installation_token are faked identically to
     bin/pr-state-capture's own tests, and the pull-request GET is answered
     by `GA.request` returning the (status, payload) shape that function
-    already returns on a real call."""
+    already returns on a real call.
+
+    `head_sha`, when given, is put at `payload["head"]["sha"]` — the shape
+    `confirm_merge_on_github` reads its own `head_sha` field from. Left out
+    by default, so a test that never asks for one exercises the payload
+    GitHub sends on a PR this function has no reason to read a head from
+    (the shape `_COMMIT_SHA_RE`'s own callers never construct)."""
     monkeypatch.setattr(GA, "installed_app",
                         lambda: GA.InstalledApp(app_id="1", key_path=Path("/dev/null"), slug="test-app"))
     monkeypatch.setattr(GA, "key_problem", lambda *a, **k: None)
@@ -59,6 +65,8 @@ def _stub_github(monkeypatch, *, merged=True, merge_commit_sha=COMMIT,
     if merged:
         payload.update({"merge_commit_sha": merge_commit_sha, "merged_at": merged_at,
                         "merged_by": {"login": merged_by}})
+    if head_sha is not None:
+        payload["head"] = {"sha": head_sha}
 
     captured = {}
 
@@ -701,6 +709,24 @@ def test_confirm_merge_on_github_reads_the_merge_fields(monkeypatch):
     assert state.merged_by == "example-merger"
 
 
+def test_confirm_merge_on_github_reads_head_sha_on_a_merged_pr(monkeypatch):
+    _stub_github(monkeypatch, merged=True, head_sha=OTHER_COMMIT)
+    state = BMR.confirm_merge_on_github(REPO, PR)
+    assert state.head_sha == OTHER_COMMIT
+
+
+def test_confirm_merge_on_github_reads_head_sha_on_an_unmerged_pr(monkeypatch):
+    _stub_github(monkeypatch, merged=False, head_sha=OTHER_COMMIT)
+    state = BMR.confirm_merge_on_github(REPO, PR)
+    assert state.head_sha == OTHER_COMMIT
+
+
+def test_confirm_merge_on_github_head_sha_is_none_without_a_head_key(monkeypatch):
+    _stub_github(monkeypatch, merged=False)
+    state = BMR.confirm_merge_on_github(REPO, PR)
+    assert state.head_sha is None
+
+
 def test_confirm_merge_on_github_raises_on_a_bad_key(monkeypatch):
     monkeypatch.setattr(GA, "installed_app",
                         lambda: GA.InstalledApp(app_id="1", key_path=Path("/dev/null"), slug=None))
@@ -874,3 +900,26 @@ def test_find_pr_open_item_refuses_a_different_repos_same_numbered_pr(monkeypatc
     item = _pr_open_item(repo=REPO, pr=PR)
     monkeypatch.setattr(BMR.IC, "list_issues_by_state", lambda state, tok=None: [item])
     assert BMR.find_pr_open_item("some-other-org/some-other-repo", PR, tok="t") is None
+
+
+def test_find_pr_open_issue_passes_a_given_deadline_through(monkeypatch):
+    captured = {}
+
+    def fake_list(state, tok=None, deadline=None):
+        captured["deadline"] = deadline
+        return [_pr_open_item()]
+
+    monkeypatch.setattr(BMR.IC, "list_issues_by_state", fake_list)
+    deadline = BMR.IC.deadline_in(5.0)
+    assert BMR._find_pr_open_issue(REPO, PR, tok="t", deadline=deadline) is not None
+    assert captured["deadline"] == deadline
+
+
+def test_find_pr_open_issue_without_a_deadline_calls_list_issues_by_state_unchanged(monkeypatch):
+    """No `deadline` keyword at all reaches `list_issues_by_state` when this
+    function's own caller gives none — the exact call every caller before
+    this parameter existed already made, so a stub with that strict
+    signature (as the other test_find_pr_open_item_* tests above use) still
+    works unmodified."""
+    monkeypatch.setattr(BMR.IC, "list_issues_by_state", lambda state, tok=None: [_pr_open_item()])
+    assert BMR._find_pr_open_issue(REPO, PR, tok="t") is not None

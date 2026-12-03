@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import os
+import threading
+import time
 
 import pytest
 import telemetry as T
@@ -514,6 +516,130 @@ def test_update_meta_validates_cost_cap_source(tmp_path):
     assert json.loads((tmp_path / "meta.json").read_text())["cost_cap_source"] == "env"
     with pytest.raises(ValueError, match="invalid cost_cap_source"):
         T.update_meta(tmp_path, cost_cap_source="sneaky")
+
+
+def test_update_meta_concurrent_writers_do_not_lose_an_update(tmp_path, monkeypatch):
+    """`switch-model` writing a run's meta.json (via `model_switch.record`)
+    races the live dispatcher's own bookkeeping into the same file — the
+    retry/fail-over fields and the live cost-ledger checkpoint, both also
+    through `update_meta`. Forces the interleave with a monkeypatched read
+    that pauses the first caller between its read and its write; the second
+    caller's own update_meta call, for a different key, is made from a
+    second thread while the first is paused there. Without a lock around
+    the read-modify-write, the first caller's write — built from the `cur`
+    it read before the second caller wrote — clobbers the second caller's
+    key. Both keys must survive."""
+    T.write_meta(tmp_path, **_META_REQUIRED)
+
+    orig_loads = json.loads
+    paused = threading.Event()
+
+    def paced_loads(s, *a, **k):
+        result = orig_loads(s, *a, **k)
+        if isinstance(result, dict) and "run_id" in result and not paused.is_set():
+            paused.set()
+            time.sleep(0.3)
+        return result
+
+    monkeypatch.setattr(T.json, "loads", paced_loads)
+
+    def writer_a():
+        T.update_meta(tmp_path, dispatcher_pid=111)
+
+    def writer_b():
+        assert paused.wait(timeout=5), "writer_a never reached its paused read"
+        T.update_meta(tmp_path, pid=222)
+
+    t_a = threading.Thread(target=writer_a)
+    t_b = threading.Thread(target=writer_b)
+    t_a.start()
+    t_b.start()
+    t_a.join(timeout=5)
+    t_b.join(timeout=5)
+    assert not t_a.is_alive() and not t_b.is_alive(), "a writer did not finish in time"
+
+    meta = json.loads((tmp_path / "meta.json").read_text())
+    assert meta.get("dispatcher_pid") == 111
+    assert meta.get("pid") == 222
+
+
+def test_update_meta_reader_never_sees_a_truncated_file(tmp_path):
+    """A reader polling meta.json while update_meta rewrites it repeatedly
+    (as `agentctl status` and the ledger checkpoint do against a live run)
+    must see either the old or the new JSON on every read — never an empty
+    or partial file. `update_meta` writes through a same-directory temp
+    file and `os.replace`s it into place, so the real path is never
+    truncated in place."""
+    T.write_meta(tmp_path, **_META_REQUIRED)
+    path = tmp_path / "meta.json"
+    stop = threading.Event()
+    bad_reads = []
+
+    def reader():
+        while not stop.is_set():
+            try:
+                parsed = json.loads(path.read_text())
+            except (OSError, ValueError) as e:
+                bad_reads.append(e)
+                continue
+            if "run_id" not in parsed:
+                bad_reads.append(parsed)
+
+    def writer():
+        for i in range(300):
+            T.update_meta(tmp_path, dispatcher_pid=i)
+
+    reader_thread = threading.Thread(target=reader)
+    writer_thread = threading.Thread(target=writer)
+    reader_thread.start()
+    writer_thread.start()
+    writer_thread.join(timeout=20)
+    stop.set()
+    reader_thread.join(timeout=5)
+
+    assert not bad_reads, bad_reads
+
+
+def test_update_meta_unlinks_tmp_file_and_leaves_meta_unchanged_on_write_failure(tmp_path, monkeypatch):
+    """A write failure (e.g. ENOSPC) partway through `_update_meta_locked`'s
+    temp-file write must not strand the temp file beside meta.json, and
+    must not touch meta.json itself — the write only ever lands via
+    `os.replace`, which this failure happens before reaching (round 3
+    finding, PR #1295: the same unlink-before-raise gap `write_cost_partial`
+    already closed for cost-partial.json's own temp-file write)."""
+    T.write_meta(tmp_path, **_META_REQUIRED)
+    before = (tmp_path / "meta.json").read_text()
+
+    def _raise(fd, data):
+        raise OSError("ENOSPC: no space left on device")
+
+    monkeypatch.setattr(os, "write", _raise)
+    with pytest.raises(OSError):
+        T.update_meta(tmp_path, dispatcher_pid=999)
+    monkeypatch.undo()
+
+    assert (tmp_path / "meta.json").read_text() == before
+    leftover = [p for p in tmp_path.iterdir() if p.name not in ("meta.json", T.META_LOCK_FILENAME)]
+    assert leftover == [], leftover
+
+
+def test_update_meta_unlinks_tmp_file_and_leaves_meta_unchanged_on_replace_failure(tmp_path, monkeypatch):
+    """Same guarantee as the write-failure case above, for a failure in the
+    `os.replace` call itself — mid-replace, not mid-write."""
+    T.write_meta(tmp_path, **_META_REQUIRED)
+    before = (tmp_path / "meta.json").read_text()
+
+    def _raise(src, dst):
+        raise OSError("simulated os.replace failure")
+
+    monkeypatch.setattr(os, "replace", _raise)
+    with pytest.raises(OSError):
+        T.update_meta(tmp_path, dispatcher_pid=999)
+    monkeypatch.undo()
+
+    assert (tmp_path / "meta.json").read_text() == before
+    leftover = [p for p in tmp_path.iterdir() if p.name not in ("meta.json", T.META_LOCK_FILENAME)]
+    assert leftover == [], leftover
 
 
 def test_resolve_pricing_normalizes_model_variants():

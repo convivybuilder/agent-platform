@@ -299,6 +299,25 @@ def test_a_stamp_with_no_run_id_makes_the_round_count_unreadable():
     assert len(why) == 1 and "round count cannot be read" in why[0]
 
 
+# --- round_from_stamps (E31 S3: the shared round arithmetic `_review_post_ --
+# --- round` and `review_launch`'s own round count both count through) ------
+
+
+def test_round_from_stamps_counts_the_roles_prior_runs_plus_one():
+    stamps = [_stamp("reviewer", "run-synth-1"), _stamp("reviewer", "run-synth-2"),
+             _stamp("security-reviewer", "run-synth-3")]
+    assert KM.round_from_stamps(stamps, role="reviewer") == 3
+
+
+def test_round_from_stamps_excludes_the_given_run_id():
+    stamps = [_stamp("reviewer", "run-synth-1"), _stamp("reviewer", "run-synth-2")]
+    assert KM.round_from_stamps(stamps, role="reviewer", run_id="run-synth-2") == 2
+
+
+def test_round_from_stamps_with_no_stamps_is_round_one():
+    assert KM.round_from_stamps([], role="reviewer") == 1
+
+
 def test_an_internal_app_reviewer_counts_toward_its_role():
     """The gate counts `synthcrew-reviewer` as the reviewer role
     (review_protocol._review_base), so the round cap must too. Otherwise a PR
